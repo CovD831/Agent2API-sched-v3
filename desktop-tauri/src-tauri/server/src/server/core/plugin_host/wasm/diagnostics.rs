@@ -85,7 +85,7 @@ impl Invocation {
         };
         let level = if matches!(reason, Some("cancelled" | "unavailable")) { "info" }
             else if error.is_some() { "warn" }
-            else if self.method == proto::methods::gateway::CONVERSATION { "info" }
+            else if self.method == proto::methods::gateway::CONVERSATION { "debug" }
             else { "debug" };
         let data = json!({ "provider": self.provider, "action": self.method, "moduleDigest": self.module,
             "account": state.account, "requestId": state.request, "phase": state.phase,

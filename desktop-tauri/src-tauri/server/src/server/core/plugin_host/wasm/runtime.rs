@@ -118,7 +118,6 @@ impl Runtime {
                     let grant = caller.data_mut().budget.replenish(remaining, upstream_bytes);
                     if grant > 0 { caller.set_fuel(remaining.saturating_add(grant))?; }
                 }
-                caller.data().capture(caller.get_fuel().ok(), None);
                 drop(input);
                 drop(bytes);
                 drop(allocation);

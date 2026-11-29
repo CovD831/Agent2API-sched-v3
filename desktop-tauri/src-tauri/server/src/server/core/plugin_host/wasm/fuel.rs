@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 pub(super) const BASE_FUEL: u64 = 2_000_000_000;
 pub(super) const MAX_INPUT_FUEL: u64 = 8_000_000_000;
 pub(super) const INPUT_FUEL_PER_BYTE: u64 = 2048;
-pub(super) const YIELD_INTERVAL: u64 = 100_000;
+pub(super) const YIELD_INTERVAL: u64 = 2_000_000;
 
 pub(super) struct Budget {
     adaptive: bool,

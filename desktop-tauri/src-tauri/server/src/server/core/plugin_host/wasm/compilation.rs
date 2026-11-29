@@ -35,8 +35,8 @@ fn engine() -> Result<Engine, String> {
             let mut pool = PoolingAllocationConfig::default();
             pool.total_core_instances(count).total_memories(count).total_tables(count * 2).total_stacks(count)
                 .max_memory_size(MAX_WASM_MEMORY_BYTES).max_tables_per_module(2).table_elements(100_000)
-                .max_unused_warm_slots(8).linear_memory_keep_resident(0)
-                .table_keep_resident(0).async_stack_keep_resident(0).decommit_batch_size(1);
+                .max_unused_warm_slots(32).linear_memory_keep_resident(4 * 1024 * 1024)
+                .table_keep_resident(0).async_stack_keep_resident(64 * 1024).decommit_batch_size(32);
             config.memory_reservation(MAX_WASM_MEMORY_BYTES as u64).memory_guard_size(64 * 1024)
                 .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         }

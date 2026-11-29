@@ -207,7 +207,8 @@ fn run_gateway(
     mut report: impl FnMut(GatewayEvent) -> Result<(), String>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(64 * 1024 * 1024)
+        .thread_stack_size(8 * 1024 * 1024)
+        .max_blocking_threads(128)
         .enable_all()
         .build()
         .map_err(|error| format!("创建 Tokio 运行时失败: {error}"))?;
