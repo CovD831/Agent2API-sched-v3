@@ -582,19 +582,33 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::CredentialDead {
             reason: msg.chars().take(160).collect(),
         }
-    } else if error.status_code == 402
-        || msg.contains("余额不足")
-        || msg.contains("积分不足")
-        || msg.contains("配额耗尽")
-        || msg.contains("quota exceeded")
-        || msg.contains("TM.00001050")
-        || msg.contains("credits have been exhausted")
-        || msg.contains("免费额度已用完")
-    {
-        service.scheduler.inner.update_quota(node_id, 0.0, None);
-        let reset = errors::parse_quota_reset_at(msg);
-        AttemptFeedbackKind::QuotaExhausted {
-            reset_at_ms: (reset > now_ms).then_some(reset),
+    } else if let Some(scope) = quota_error_scope(error.status_code, msg) {
+        match scope {
+            QuotaScope::Model => {
+                // 模型级额度耗尽（如「GLM-5.4 免费额度已用完」）：不得调用 update_quota 清零账号，
+                // 否则整号 band=Exhausted 会拦掉该账号的其他模型。改为按模型记退避——
+                // `RateLimited { reset_at_ms: Some(..) }` 在 llm-pool-scheduler 中只写
+                // `model_cooldowns[model]`，账号 health 保持 Active，其他模型照常可调度。
+                // reset：优先用文案里解析出的重置时刻；解析不出则默认 30 分钟。
+                // 30 分钟是有界探活间隔：免费档通常按小时/日重置，足够停掉对死档的无效重试，
+                // 又能让当日恢复的额度自愈；与本函数既有 401 APIG.1009 分支的 1_800_000ms 先例一致。
+                let parsed = errors::parse_quota_reset_at(msg);
+                let reset = if parsed > now_ms {
+                    parsed
+                } else {
+                    now_ms + 1_800_000
+                };
+                AttemptFeedbackKind::RateLimited {
+                    reset_at_ms: Some(reset),
+                }
+            }
+            QuotaScope::Account => {
+                service.scheduler.inner.update_quota(node_id, 0.0, None);
+                let reset = errors::parse_quota_reset_at(msg);
+                AttemptFeedbackKind::QuotaExhausted {
+                    reset_at_ms: (reset > now_ms).then_some(reset),
+                }
+            }
         }
     } else if error.status_code == 401
         && (msg.contains("APIG.1009") || msg.contains("credentialScope"))
@@ -680,6 +694,50 @@ pub(super) fn report_attempt_failure(
     action
 }
 
+/// Scope of a quota/credit exhaustion signature parsed from an upstream error.
+///
+/// `Model` means only the specific model's free allowance is used up (the account itself still
+/// has credit for other models); `Account` means the whole account is out of balance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuotaScope {
+    Account,
+    Model,
+}
+
+/// Account-wide exhaustion signatures (whole-account balance / credit exhaustion).
+/// `402` is handled separately below and conservatively treated as account scope.
+fn has_account_quota_signature(msg: &str) -> bool {
+    msg.contains("余额不足")
+        || msg.contains("积分不足")
+        || msg.contains("配额耗尽")
+        || msg.contains("quota exceeded")
+        || msg.contains("TM.00001050")
+        || msg.contains("credits have been exhausted")
+}
+
+/// Classifies a quota/credit exhaustion error as model-scoped or account-scoped.
+///
+/// Returns `None` when the error carries no exhaustion signature at all (falls through to the
+/// other branches in [`report_attempt_failure`]).
+///
+/// Ordering rules (see the isolation task):
+/// - A model-level signature ("免费额度已用完") wins **only** when no account signature is present.
+/// - A bare `402` with no recognizable text is conservatively `Account` (we cannot tell account
+///   from model without wording, so we must not let a true account exhaustion through).
+pub(crate) fn quota_error_scope(status: i32, msg: &str) -> Option<QuotaScope> {
+    let account_sig = has_account_quota_signature(msg);
+    if account_sig {
+        return Some(QuotaScope::Account);
+    }
+    if msg.contains("免费额度已用完") {
+        return Some(QuotaScope::Model);
+    }
+    if status == 402 {
+        return Some(QuotaScope::Account);
+    }
+    None
+}
+
 fn is_dead_account_error(status: i32, msg: &str) -> bool {
     if msg.contains("\"credentialScope\":\"model\"") || msg.contains("\"credentialScope\": \"model\"") {
         return false;
@@ -748,6 +806,10 @@ impl SchedulerSettleContext {
         if account_id.is_empty() {
             return;
         }
+        // NOTE: a bare 402 must NOT zero the account quota in this settle callback.
+        // 每次失败 attempt 都已先经 `report_attempt_failure`（带完整上游文案）分级，settle 只是
+        // 整请求收尾回调；账号耗尽的判定以那里的文案分级为准（账号级才清零，模型级只记模型退避）。
+        // 仅凭状态码、无文案的清零会绕过该分级，让模型级 402 在收尾时毒化整个账号。
         if (200..300).contains(&status) {
             self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
@@ -764,8 +826,6 @@ impl SchedulerSettleContext {
                 },
                 now_ms,
             });
-        } else if status == 402 {
-            let _ = self.scheduler.inner.update_quota(account_id, 0.0, Some(100.0));
         } else if status == 408 && ttft_ms.is_none() && duration_ms >= 15_000 {
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
@@ -782,7 +842,46 @@ impl SchedulerSettleContext {
 
 #[cfg(test)]
 mod tests {
-    use super::is_dead_account_error;
+    use super::{is_dead_account_error, quota_error_scope, QuotaScope};
+
+    #[test]
+    fn model_level_free_quota_exhausted_is_model_scoped() {
+        assert_eq!(
+            quota_error_scope(429, "GLM-5.4 免费额度已用完,开通连续包月会员继续使用"),
+            Some(QuotaScope::Model)
+        );
+    }
+
+    #[test]
+    fn account_level_signatures_are_account_scoped() {
+        assert_eq!(quota_error_scope(402, "余额不足"), Some(QuotaScope::Account));
+        assert_eq!(quota_error_scope(0, "积分不足"), Some(QuotaScope::Account));
+        assert_eq!(quota_error_scope(429, "TM.00001050"), Some(QuotaScope::Account));
+        assert_eq!(
+            quota_error_scope(429, "credits have been exhausted"),
+            Some(QuotaScope::Account)
+        );
+    }
+
+    #[test]
+    fn bare_402_without_text_is_conservatively_account_scoped() {
+        assert_eq!(quota_error_scope(402, ""), Some(QuotaScope::Account));
+        assert_eq!(quota_error_scope(402, "upstream error"), Some(QuotaScope::Account));
+    }
+
+    #[test]
+    fn account_signature_takes_precedence_over_model_level_text() {
+        assert_eq!(
+            quota_error_scope(429, "GLM-5.4 免费额度已用完；账户余额不足"),
+            Some(QuotaScope::Account)
+        );
+    }
+
+    #[test]
+    fn unrelated_errors_have_no_quota_scope() {
+        assert_eq!(quota_error_scope(500, "connection timeout"), None);
+        assert_eq!(quota_error_scope(429, "rate limited"), None);
+    }
 
     #[test]
     fn tm_00001005_account_banned_is_classified_as_dead_account() {

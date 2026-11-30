@@ -1112,7 +1112,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 }
                 if reset_at_ms.is_some() {
                     let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
-                    h.record_backoff(reset_at_ms, "", feedback.now_ms, &cfg.health);
+                    // Band 仍是账号级 `Exhausted`（真耗尽应有之义），但 reset 退避按出事模型记录，
+                    // 避免把 reset 时间写成无差别账号级 backoff。
+                    h.record_backoff(reset_at_ms, &feedback.model, feedback.now_ms, &cfg.health);
                 }
                 self.sticky.remove(&feedback.sticky_key, &feedback.model);
                 HostAction::None
@@ -2255,5 +2257,111 @@ mod tests {
             );
             drop(lease);
         }
+    }
+
+    #[test]
+    fn model_scoped_rate_limit_keeps_account_schedulable_for_other_models() {
+        let scheduler = Scheduler::default();
+        let mut node = NodeDescriptor::new("acct-autoclaw", "autoclaw");
+        node.initial_remaining_quota = Some(90.0);
+        node.initial_total_quota = Some(100.0);
+        scheduler.sync_nodes(&[node], 1_000);
+
+        let now = 1_000i64;
+        let reset = now + 1_800_000;
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "acct-autoclaw".into(),
+            model: "glm-5.4".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::RateLimited {
+                reset_at_ms: Some(reset),
+            },
+            now_ms: now,
+        });
+
+        let providers = ["autoclaw"];
+        // (a) A different model on the same account is still schedulable, and the account
+        //     quota band is untouched (still Full) — the account was NOT exhausted.
+        let req_other = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: now,
+        };
+        let (dec_other, lease_other) =
+            scheduler.schedule(&req_other).expect("other model still schedulable");
+        assert_eq!(dec_other.node_id, "acct-autoclaw");
+        assert_eq!(dec_other.telemetry.quota_band, QuotaBand::Full);
+        drop(lease_other);
+
+        // (b) The failing model is rejected while inside its backoff window.
+        let req_same = ScheduleRequest {
+            model: "glm-5.4",
+            ..req_other
+        };
+        assert!(
+            matches!(
+                scheduler.schedule(&req_same).unwrap_err(),
+                RejectReason::AllCoolingDown { earliest_reset_ms } if earliest_reset_ms == reset
+            ),
+            "glm-5.4 should be cooled down until its reset"
+        );
+
+        // (c) After the reset window the same model becomes schedulable again.
+        let req_same_after = ScheduleRequest {
+            now_ms: reset + 1,
+            ..req_same
+        };
+        let (dec_after, lease_after) =
+            scheduler.schedule(&req_same_after).expect("model recovers after reset");
+        assert_eq!(dec_after.node_id, "acct-autoclaw");
+        drop(lease_after);
+    }
+
+    #[test]
+    fn quota_exhausted_still_exhausts_account_for_all_models() {
+        let scheduler = Scheduler::default();
+        let mut node = NodeDescriptor::new("acct-autoclaw", "autoclaw");
+        node.initial_remaining_quota = Some(90.0);
+        node.initial_total_quota = Some(100.0);
+        scheduler.sync_nodes(&[node], 1_000);
+
+        let now = 1_000i64;
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "acct-autoclaw".into(),
+            model: "glm-5.4".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::QuotaExhausted {
+                reset_at_ms: Some(now + 1_800_000),
+            },
+            now_ms: now,
+        });
+
+        let providers = ["autoclaw"];
+        let req_other = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: now + 1,
+        };
+        assert_eq!(
+            scheduler.schedule(&req_other).unwrap_err(),
+            RejectReason::AllQuotaExhausted,
+            "account-level exhaustion must block every model on the account"
+        );
     }
 }
