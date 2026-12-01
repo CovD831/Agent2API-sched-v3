@@ -400,7 +400,7 @@ impl DailyCapTracker {
         self.ensure_day(now_ms);
         match self.last_cap_log_ms.get_mut(account_id) {
             Some((last_ts, suppressed))
-                if now_ms.saturating_sub(*last_ts) < LOG_THROTTLE_MS && now_ms >= *last_ts =>
+                if now_ms.abs_diff(*last_ts) < LOG_THROTTLE_MS as u64 =>
             {
                 *suppressed = suppressed.saturating_add(1);
                 None
@@ -1471,5 +1471,42 @@ mod tests {
         crate::server::core::usage_records::set_balance_fact_for_test(&oa_sub, None);
         crate::server::core::usage_records::set_balance_fact_for_test(&oa_unsub, None);
         crate::server::core::usage_records::set_balance_fact_for_test(&oa_tok, None);
+    }
+
+    #[test]
+    fn log_throttle_ignores_small_backward_clock_skew_and_tracks_suppressed() {
+        let now = 1_764_600_000_000_i64;
+        let mut tracker = DailyCapTracker::new(now);
+        let block = CapBlock {
+            usage: DailyUsage {
+                requests: 50,
+                tokens: 1_000,
+            },
+            req_cap: 50,
+            tok_cap: 0,
+            is_unsubscribed: true,
+            hit_requests: true,
+            hit_tokens: false,
+        };
+        let first = tracker
+            .maybe_format_block_log("oa-1", "officeace", block, now)
+            .expect("首次日志必须输出");
+        assert!(first.contains("折叠同类提示 0 次"));
+        assert!(
+            tracker
+                .maybe_format_block_log("oa-1", "officeace", block, now - 50)
+                .is_none(),
+            "并发 50ms 逆序时间戳不得重复打印"
+        );
+        assert!(
+            tracker
+                .maybe_format_block_log("oa-1", "officeace", block, now + 500)
+                .is_none(),
+            "节流窗内正序不得重复打印"
+        );
+        let after = tracker
+            .maybe_format_block_log("oa-1", "officeace", block, now + LOG_THROTTLE_MS)
+            .expect("节流窗到期后应恢复输出并汇报折叠次数");
+        assert!(after.contains("折叠同类提示 2 次"), "{after}");
     }
 }

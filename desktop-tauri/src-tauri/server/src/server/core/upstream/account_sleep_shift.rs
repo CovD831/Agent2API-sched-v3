@@ -382,15 +382,17 @@ fn account_eligible_for_sleep_pool(account: &Value) -> bool {
         && !matches!(account.get("needsRelogin"), Some(Value::Bool(true)))
 }
 
+fn should_emit_throttled_log(last_ts: Option<i64>, now_ms: i64) -> bool {
+    last_ts.is_none_or(|last| now_ms.abs_diff(last) >= LOG_THROTTLE_MS as u64)
+}
+
 fn maybe_log_sleep_summary(provider: &str, total: usize, sleeping: usize, now_ms: i64) {
     if sleeping == 0 {
         return;
     }
     let line = {
         let mut map = last_log_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let allow = map
-            .get(provider)
-            .is_none_or(|&last| now_ms < last || now_ms.saturating_sub(last) >= LOG_THROTTLE_MS);
+        let allow = should_emit_throttled_log(map.get(provider).copied(), now_ms);
         if allow {
             map.insert(provider.to_string(), now_ms);
             Some(format!(
@@ -843,5 +845,15 @@ mod tests {
         let picked = routing::pick_account_by_priority(&accts, &keys, &HashMap::new(), &[], now_real)
             .expect("should pick awake account");
         assert_eq!(picked["id"].as_str(), Some(awake_now.as_str()));
+    }
+
+    #[test]
+    fn log_throttle_ignores_small_backward_clock_skew() {
+        let t0 = 1_764_600_000_000_i64;
+        assert!(should_emit_throttled_log(None, t0));
+        assert!(!should_emit_throttled_log(Some(t0), t0 - 50));
+        assert!(!should_emit_throttled_log(Some(t0), t0 + 50));
+        assert!(should_emit_throttled_log(Some(t0), t0 + LOG_THROTTLE_MS));
+        assert!(should_emit_throttled_log(Some(t0), t0 - LOG_THROTTLE_MS));
     }
 }

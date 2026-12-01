@@ -483,7 +483,9 @@ fn apply_model_gate_quarantines(service: &UpstreamService) {
 /// 接丢弃（试探中的号若持续慢，试探评估与下一轮触发会处理）。
 /// 落盘失败只记日志不抛错——保护层故障不能打断正常转发。
 fn apply_account_health_cooldowns(service: &UpstreamService) {
-    for (account_id, decision) in super::account_health::drain_cooldowns() {
+    for (account_id, decision) in
+        super::account_health::drain_ready_cooldowns(|id| service.connections.count_of(id) == 0)
+    {
         let now = logging::now_ms();
         let applied = crate::server::core::blocking::in_place(|| {
             let Some(account) = service.store.route_account(&account_id) else {

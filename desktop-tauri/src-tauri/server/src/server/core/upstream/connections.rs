@@ -87,6 +87,17 @@ impl Connections {
         crate::server::core::panel_events::notify(crate::server::core::panel_events::Change::Connections);
     }
 
+    /// 查询单个账号当前的活跃连接数（0 表示空闲，无在途请求）。
+    pub fn count_of(&self, account_id: &str) -> usize {
+        if account_id.is_empty() {
+            return 0;
+        }
+        lock_counts(&self.inner)
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(super) fn changed_notify(&self) -> Arc<tokio::sync::Notify> { self.changed.clone() }
 }
 
@@ -206,5 +217,32 @@ impl Drop for ConnectionGuard {
         if let Some(account_id) = self.account_id.as_deref() {
             self.connections.sub(account_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_of_tracks_active_guards_and_drops_to_zero() {
+        let conns = Connections::new();
+        assert_eq!(conns.count_of(""), 0);
+        assert_eq!(conns.count_of("acc-a"), 0);
+
+        let mut g1 = ConnectionGuard::new(conns.clone());
+        g1.rebind(Some("acc-a".to_string()));
+        let mut g2 = ConnectionGuard::new(conns.clone());
+        g2.rebind(Some("acc-a".to_string()));
+        assert_eq!(conns.count_of("acc-a"), 2);
+
+        g2.rebind(Some("acc-b".to_string()));
+        assert_eq!(conns.count_of("acc-a"), 1);
+        assert_eq!(conns.count_of("acc-b"), 1);
+
+        drop(g1);
+        drop(g2);
+        assert_eq!(conns.count_of("acc-a"), 0);
+        assert_eq!(conns.count_of("acc-b"), 0);
     }
 }

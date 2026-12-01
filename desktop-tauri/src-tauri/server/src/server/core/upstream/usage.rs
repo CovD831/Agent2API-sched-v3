@@ -1246,9 +1246,15 @@ impl RequestTelemetry {
     /// 第二次及以后的首帧都该把阶段推回来（`enter_phase` 对同阶段是空操作，
     /// 所以流式路径每帧的调用不会造成重复写库）。
     pub fn note_first_frame(&self) {
+        let now = logging::now_ms();
         let mut guard = self.lock();
         if guard.first_response_at.is_none() {
-            guard.first_response_at = Some(logging::now_ms());
+            guard.first_response_at = Some(now);
+        }
+        if let Some(last) = guard.current_attempt_mut() {
+            if last.response_at.is_none() {
+                last.response_at = Some(now);
+            }
         }
         // 阶段：首帧到了 → 响应中
         self.enter_phase(&mut guard, LogPhase::Streaming);
@@ -1623,6 +1629,62 @@ mod account_health_wiring {
             .and_then(|detail| detail.notice.clone())
             .unwrap_or_default();
         assert!(notice.contains("将进入冷却"), "明细提示应含冷却文案，实际：{notice}");
+        account_health::shared().forget(account);
+    }
+
+    #[test]
+    fn note_first_frame_preserves_attempt_frt_through_completion() {
+        let account = "acct-health-frt-first-frame";
+        let telemetry = telemetry_for(account, "loomy");
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        telemetry.note_first_frame();
+        let first_resp = telemetry
+            .snapshot()
+            .attempts_detail
+            .last()
+            .and_then(|d| d.response_at)
+            .expect("note_first_frame 必须记录本轮 attempt.response_at");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        telemetry.finish_last_attempt(Some(200), None);
+        let final_resp = telemetry
+            .snapshot()
+            .attempts_detail
+            .last()
+            .and_then(|d| d.response_at);
+        assert_eq!(
+            final_resp,
+            Some(first_resp),
+            "聚合结束时的 finish_last_attempt 不得覆盖首帧 response_at"
+        );
+        account_health::shared().forget(account);
+    }
+
+    #[test]
+    fn note_first_frame_then_midstream_error_does_not_mark_no_response() {
+        let account = "acct-health-midstream-err";
+        account_health::shared().forget(account);
+        let now = logging::now_ms();
+        // 14 条正常有首响 + 5 条真无首响 = 19 条；若第 20 条被误标 no_response=true 会达到 6/20=30% 触发冷却
+        for i in 0..14 {
+            account_health::shared().record_attempt(account, now - (20 - i) * 1000, Some(500), false);
+        }
+        for i in 14..19 {
+            account_health::shared().record_attempt(account, now - (20 - i) * 1000, None, true);
+        }
+        let telemetry = telemetry_for(account, "loomy");
+        telemetry.note_first_frame();
+        telemetry.finish_last_attempt(Some(200), Some("流式传输中断"));
+        let resp = telemetry
+            .snapshot()
+            .attempts_detail
+            .last()
+            .and_then(|d| d.response_at);
+        assert!(resp.is_some(), "已收到首帧后中途报错应保留 response_at");
+        let drained = account_health::drain_cooldowns();
+        assert!(
+            drained.iter().all(|(id, _)| id != account),
+            "已收到首帧的中断 attempt 不应计作 no_response 触发无首响冷却"
+        );
         account_health::shared().forget(account);
     }
 }

@@ -294,12 +294,50 @@ pub fn stash_cooldown(account_id: &str, decision: CooldownDecision) {
     guard.insert(account_id.to_string(), decision);
 }
 
-/// 取走全部待落盘的冷却决定（取后暂存区清空）。
-pub fn drain_cooldowns() -> Vec<(String, CooldownDecision)> {
+/// 该账号是否有待落盘的冷却决定（等待在途连接结束后再写入 `enabled=false`）。
+pub fn is_pending_cooldown(account_id: &str) -> bool {
+    pending_cooldowns()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(account_id)
+}
+
+/// 仅取走已满足 `is_idle` 条件（如无在途活跃连接）的待落盘冷却决定；
+/// 仍在运行请求的账号保留在暂存区并由 `is_rate_capped` 立即避让新请求。
+pub fn drain_ready_cooldowns(
+    is_idle: impl Fn(&str) -> bool,
+) -> Vec<(String, CooldownDecision)> {
+    let candidate_ids: Vec<String> = {
+        let guard = pending_cooldowns()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        guard.keys().cloned().collect()
+    };
+    let ready_ids: Vec<String> = candidate_ids
+        .into_iter()
+        .filter(|id| is_idle(id))
+        .collect();
+    if ready_ids.is_empty() {
+        return Vec::new();
+    }
     let mut guard = pending_cooldowns()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.drain().collect()
+    let mut ready = Vec::with_capacity(ready_ids.len());
+    for id in ready_ids {
+        if let Some(decision) = guard.remove(&id) {
+            ready.push((id, decision));
+        }
+    }
+    ready
+}
+
+/// 取走全部待落盘的冷却决定（取后暂存区清空）。
+pub fn drain_cooldowns() -> Vec<(String, CooldownDecision)> {
+    drain_ready_cooldowns(|_| true)
 }
 
 /// 该 provider 是否在模块 3 首期生效范围内。
@@ -309,8 +347,8 @@ pub fn provider_in_scope(provider: &str) -> bool {
 
 /// 速率天花板谓词：该账号此刻是否应被选号层暂时跳过。
 ///
-/// 只读内存计数、不改任何状态——跳过是一次性的，下个窗口自动
-/// 回来，不需要任何人清理（与限额冷却的本质区别）。
+/// 只读内存计数与待冷却队列、不改任何状态——跳过是一次性的，下个窗口
+/// 自动回来（若为待冷却账号，则会随在途连接排空后由状态机落盘摘除）。
 pub fn is_rate_capped(account: &Value, now_ms: i64) -> bool {
     if !provider_in_scope(routing::provider_of(account)) {
         return false;
@@ -318,7 +356,7 @@ pub fn is_rate_capped(account: &Value, now_ms: i64) -> bool {
     let Some(id) = routing::account_id(account) else {
         return false;
     };
-    shared().attempts_in_rate_window(id, now_ms) >= RATE_MAX_ATTEMPTS
+    is_pending_cooldown(id) || shared().attempts_in_rate_window(id, now_ms) >= RATE_MAX_ATTEMPTS
 }
 
 /// 一批候选里被速率天花板挡住的账号（以 attempt_key 为键，与
@@ -642,5 +680,41 @@ mod tests {
         assert_eq!(mine[0].1.samples, 8);
         let again = drain_cooldowns();
         assert!(again.iter().all(|(id, _)| id != "acct-health-stash"));
+    }
+
+    #[test]
+    fn pending_cooldown_waits_for_idle_and_blocks_new_routes() {
+        let busy_id = "acct-health-pending-busy";
+        let idle_id = "acct-health-pending-idle";
+        let decision = CooldownDecision {
+            samples: 20,
+            responded: 20,
+            p95_ms: 40_000,
+            no_response: 0,
+            duration_ms: COOLDOWN_BASE_MS,
+            offense: 1,
+        };
+        stash_cooldown(busy_id, decision);
+        stash_cooldown(idle_id, decision);
+
+        let busy_acc = json!({ "id": busy_id, "provider": "loomy", "enabled": true });
+        let idle_acc = json!({ "id": idle_id, "provider": "loomy", "enabled": true });
+        assert!(is_pending_cooldown(busy_id));
+        assert!(is_rate_capped(&busy_acc, T0));
+        let capped = rate_capped_ids(&[busy_acc.clone(), idle_acc.clone()], T0);
+        assert!(capped.contains(busy_id));
+        assert!(capped.contains(idle_id));
+
+        let ready = drain_ready_cooldowns(|id| id == idle_id);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, idle_id);
+        assert!(!is_pending_cooldown(idle_id));
+        assert!(is_pending_cooldown(busy_id), "在途连接未结束的账号应留在暂存区");
+        assert!(is_rate_capped(&busy_acc, T0), "留存期间选路必须继续避让");
+
+        let finished = drain_ready_cooldowns(|id| id == busy_id);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].0, busy_id);
+        assert!(!is_pending_cooldown(busy_id));
     }
 }
