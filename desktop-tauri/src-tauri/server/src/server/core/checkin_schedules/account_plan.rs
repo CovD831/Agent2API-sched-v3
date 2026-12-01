@@ -141,6 +141,20 @@ pub fn prepare(
         } else {
             random_time(lower, end)?
         };
+        // 小浣熊周期抖动（调度加固 R1）：raccoon 的签到时刻在随机
+        // 分配之上再叠一层**逐号确定性**抖动（账号 id 哈希种子，
+        // 同号每天稳定、号与号之间错开），避免随机分布下仍可能
+        // 出现的局部扎堆；抖动后不越窗末（periodic_jitter 上限
+        // 10 分钟，且受 R4 约束 < 陈旧阈值的一半，不会把正常数据
+        // 龄抖出阈值）。其他 provider 不进此分支。
+        let at = if provider == "raccoon" {
+            let cfg = crate::server::core::upstream::raccoon_guard::RaccoonGuardConfig::default();
+            let slot = (at / 86_400_000) as i64;
+            let jitter = crate::server::core::upstream::raccoon_guard::periodic_jitter_ms(&cfg, id, slot);
+            (at + jitter).min(end)
+        } else {
+            at
+        };
         plan.accounts.insert(
             id.to_string(),
             PlannedAccount {

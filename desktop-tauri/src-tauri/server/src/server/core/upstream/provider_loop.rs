@@ -433,16 +433,123 @@ fn retry_log_line(reason: &str, delay_ms: u64, used: usize, total: usize) -> Str
 
 /// 转发入口：在候选家的全部账号里按全局优先级逐个尝试。
 ///
+/// 模型门控隔离决定的统一落盘点（调度加固模块 2）。
+///
+/// 判定发生在响应处理路径（telemetry），决定先暂存；本函数由转发主
+/// 循环在每条请求的入口与成功出口调用，把暂存区排空：逐个账号写
+/// `enabled=false` + `lifecycleState=quarantined_spark` 并清掉它的
+/// 计数窗口。落盘失败只记日志不抛错 —— 门控是保护层，自己的故障
+/// 不能反过来打断正常转发。
+fn apply_model_gate_quarantines(service: &UpstreamService) {
+    for (account_id, decision) in super::model_gate::drain_quarantine() {
+        let patch = Value::Object(super::model_gate::quarantine_patch(&decision, logging::now_ms()));
+        let applied = crate::server::core::blocking::in_place(|| {
+            service.store.update_account(&account_id, &patch)
+        });
+        match applied {
+            Ok(_) => {
+                super::model_gate::shared_tracker().forget(&account_id);
+                logging::log(
+                    "[ModelGate]",
+                    &format!(
+                        "账号 {account_id} 偷换率达阈值（窗口内 {} 次偷换 / {} 次尝试），已自动停用并标记 quarantined_spark",
+                        decision.substitutions, decision.total
+                    ),
+                );
+            }
+            Err(error) => {
+                logging::log(
+                    "[ModelGate]",
+                    &format!("账号 {account_id} 隔离落盘失败：{error:?}（决定已丢弃，窗口计数保留，后续偷换会重新触发）"),
+                );
+            }
+        }
+    }
+}
+
 /// `slot` 是在途槽位凭证（`&mut` 是因为它只在**成功转为流式**时才被取走，
 /// 失败重试时仍由本函数持有；见 `InFlightGuard` 的说明）。
 /// `connections` 同理是账号级活跃连接的凭证：本函数按选中的账号改绑它，
 /// 成功转流式时移交给响应流。
+/// 健康冷却决定的统一落盘点（调度加固模块 3）。
+///
+/// 触发判定在遥测层（`finish_last_attempt` 喂滚动窗），决定先暂
+/// 存；本函数与模型门控的落盘点并排（请求入口＋成功出口），排空
+/// 后逐个经模块 4 状态机转入 Cooled：`enabled=false` 是摘除的生
+/// 效手段（两条选号路都认它），到期排期写进
+/// `lifecycleNextVerifyAt`，到期后由状态机的周期复验转入
+/// Reverify 试探——复出不归本函数管。只摘 Active 的号：状态已
+/// 被状态机接管（隔离 / 停用 / 试探中）的号不重复动它，决定直
+/// 接丢弃（试探中的号若持续慢，试探评估与下一轮触发会处理）。
+/// 落盘失败只记日志不抛错——保护层故障不能打断正常转发。
+fn apply_account_health_cooldowns(service: &UpstreamService) {
+    for (account_id, decision) in super::account_health::drain_cooldowns() {
+        let now = logging::now_ms();
+        let applied = crate::server::core::blocking::in_place(|| {
+            let Some(account) = service.store.route_account(&account_id) else {
+                return Err(format!("账号不存在: {account_id}"));
+            };
+            if crate::server::core::account_lifecycle::state_of(&account).0
+                != crate::server::core::account_lifecycle::LifecycleState::Active
+            {
+                return Ok(false);
+            }
+            let mut extra = serde_json::Map::new();
+            extra.insert("enabled".to_string(), json!(false));
+            extra.insert(
+                "lifecycleNextVerifyAt".to_string(),
+                json!(now.saturating_add(decision.duration_ms)),
+            );
+            crate::server::core::account_lifecycle::apply_transition_ex(
+                &service.store,
+                &account_id,
+                crate::server::core::account_lifecycle::LifecycleState::Cooled,
+                crate::server::core::account_lifecycle::REASON_SLOW_RESPONSE,
+                &decision.reason_text(),
+                now,
+                extra,
+            )
+            .map(|_| true)
+        });
+        match applied {
+            Ok(true) => {
+                super::account_health::shared().forget(&account_id);
+                logging::log(
+                    "[AccountHealth]",
+                    &format!(
+                        "账号 {account_id} 已进入冷却（{} 分钟）：{}",
+                        decision.duration_ms / 60_000,
+                        decision.reason_text()
+                    ),
+                );
+            }
+            Ok(false) => {
+                logging::log(
+                    "[AccountHealth]",
+                    &format!("账号 {account_id} 的冷却决定已丢弃：账号状态已由生命周期接管，不重复摘除"),
+                );
+            }
+            Err(error) => {
+                logging::log(
+                    "[AccountHealth]",
+                    &format!("账号 {account_id} 冷却落盘失败：{error}（决定已丢弃，窗口计数保留，后续超标会重新触发）"),
+                );
+            }
+        }
+    }
+}
+
 pub(super) async fn forward_with_providers(
     service: &UpstreamService,
     ctx: ProviderContext<'_>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
+    // 模型门控：先把此前响应处理中暂存的隔离决定落盘（流式响应在
+    // 转发返回后才判出的决定靠下一条请求的入口消费，见模块 2 说明）。
+    apply_model_gate_quarantines(service);
+    // 健康冷却：同点消费此前暂存的冷却决定（见上面函数说明）。
+    apply_account_health_cooldowns(service);
     let model = model_of(ctx.body);
     if ctx.routing.group.is_some() {
         ctx.telemetry.set_route_decision(json!({ "scope": ctx.routing.scope, "configSnapshot": ctx.routing.json(),
@@ -537,6 +644,28 @@ pub(super) async fn forward_with_providers(
     // 错误，所以返回 Result）。
     let candidates = filter_by_key_scope(candidates, ctx.key_scope, &model)?;
     let candidates = super::native_payload::filter_candidates(&ctx, candidates)?;
+    // ── 小浣熊份额闸门（调度加固 R3）──────────────────────────
+    // raccoon 在全池 attempt 占比达到生效上限（软上限 70%，或全池
+    // 1 小时 200109 计数超阈值后的健康收窄值，两者共用 ShareGate
+    // 一个执行点）时，本轮把 raccoon 从候选链摘下、保第二条腿
+    // 温热。只在还有其他家可走时摘（raccoon 是唯一候选时照常放
+    // 行，与 readiness 闸门「全被挡住照旧返回原池」同一哲学）；
+    // 计数来自遥测喂入的滚动 1 小时全池窗，冷启动空窗放行。
+    let candidates = if candidates.len() > 1
+        && candidates.iter().any(|provider| provider == "raccoon")
+        && !super::raccoon_guard_state::share_allows_group(logging::now_ms())
+    {
+        logging::verbose(
+            "[RaccoonGuard]",
+            &format!("模型 {model} 本轮 raccoon 份额已达上限，候选链摘除 raccoon（份额闸门）"),
+        );
+        candidates
+            .into_iter()
+            .filter(|provider| provider != "raccoon")
+            .collect::<Vec<_>>()
+    } else {
+        candidates
+    };
     // 候选链已是 id 空间（`route_for_forward` 的返回值，见 router 的模块头）：
     // 内置家与自定义家的 id 同列，自定义 id 直接透传给选路与分派。
     let provider_ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
@@ -1430,6 +1559,11 @@ async fn attempt_queue(
                     // 口径，见 `RequestEntry::is_success` 的说明。
                     ctx.telemetry
                         .finish_last_attempt(Some(i64::from(response.status().as_u16())), None);
+                    // 模型门控：本次尝试若已判出隔离决定（聚合路径 / 首帧
+                    // 判定），在成功出口就地落盘，不等下一条请求入口。
+                    apply_model_gate_quarantines(service);
+                    // 健康冷却（模块 3）：同点消费本轮可能触发的冷却决定。
+                    apply_account_health_cooldowns(service);
                     // ── 路由状态的成功钩子（route_state.rs）───────────────
                     // 熔断恢复计数 / 清退避 / 放出垫底 / 绑粘性。粘性只在
                     // 「配置开着且有会话键」时绑 —— Turn / Off 档 ttl 为 None。

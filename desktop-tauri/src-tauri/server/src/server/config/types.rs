@@ -495,6 +495,8 @@ pub const KEY_REPORT_AUTO_REFRESH: &str = "reportAutoRefresh";
 pub const KEY_UPDATE_CHECK: &str = "updateCheck";
 /// Magpie 插件清单与更新检查在 `scheduledTasks` 下的子键
 pub const KEY_MAGPIE_PLUGIN_CHECK: &str = "magpiePluginCheck";
+/// 账号生命周期复验（停用/隔离号到期验活复出）在 `scheduledTasks` 下的子键
+pub const KEY_LIFECYCLE_REVERIFY: &str = "lifecycleReverify";
 
 /// 凭证维护默认间隔（分钟）：与改造前的硬编码 600 秒一致
 pub const DEFAULT_CREDENTIAL_MAINTENANCE_MINUTES: i64 = 10;
@@ -520,6 +522,10 @@ pub const DEFAULT_REPORT_AUTO_REFRESH_SECONDS: i64 = 1;
 pub const DEFAULT_UPDATE_CHECK_MINUTES: i64 = 240;
 /// Magpie 插件清单与更新检查默认间隔（分钟）：6 小时。
 pub const DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES: i64 = 360;
+/// 账号生命周期复验默认扫描间隔（分钟）：30 分钟。这里只是「多久
+/// 扫一次到期名单」的节拍，单个号的复验节奏由其 lifecycleNextVerifyAt
+/// 决定（初始 24 小时、验死退避），扫描密不等于验活密。
+pub const DEFAULT_LIFECYCLE_REVERIFY_MINUTES: i64 = 30;
 
 /// 间隔型任务的取值范围。上下限分两套（分钟 / 秒），因为两类任务的合理区间
 /// 差着量级：后端维护任务按分钟（1 分钟～1 天），前端刷新按秒（1 秒～10 分钟）。
@@ -543,7 +549,7 @@ pub struct IntervalTask {
     pub interval: i64,
 }
 
-/// 六条间隔型任务的配置（设置页「定时任务」区域）。
+/// 间隔型任务的配置（设置页「定时任务」区域）。
 ///
 /// 与 `RetentionSettings` 同一取舍：几个值总是一起用（GET 一次返回、各自循环
 /// 各取所需），打包成一个 `Copy` 值让调用方一次拿到、不必多次读锁。
@@ -556,6 +562,7 @@ pub struct ScheduledSettings {
     pub report_auto_refresh: IntervalTask,
     pub update_check: IntervalTask,
     pub magpie_plugin_check: IntervalTask,
+    pub lifecycle_reverify: IntervalTask,
 }
 
 impl Default for ScheduledSettings {
@@ -588,6 +595,10 @@ impl Default for ScheduledSettings {
             magpie_plugin_check: IntervalTask {
                 enabled: true,
                 interval: DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES,
+            },
+            lifecycle_reverify: IntervalTask {
+                enabled: true,
+                interval: DEFAULT_LIFECYCLE_REVERIFY_MINUTES,
             },
         }
     }

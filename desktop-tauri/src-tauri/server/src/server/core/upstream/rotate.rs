@@ -320,6 +320,10 @@ fn select_target_account_sync(
     } else {
         (None, None)
     };
+    // 模块 3 的两份选号事实（速率天花板＋紧迫度）：与 limiter 剔除
+    // 同一时机、按同一候选全集算出，下面两次 plan_route 共用一份。
+    let rate_capped = super::account_health::rate_capped_ids(&accounts, now);
+    let urgency = super::account_health::urgency_map(&accounts, now);
     let mut plan = routing::plan_route(
         &accounts, keys, &counts, tried_ids, now,
         &routing::PlanMeta {
@@ -328,6 +332,8 @@ fn select_target_account_sync(
             resting: &snap.resting,
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
+            rate_capped: &rate_capped,
+            urgency: &urgency,
             cursor,
             provider_cursors: provider_cursors.as_ref(),
             sticky_account: snap.sticky_hit.as_deref(),
@@ -348,6 +354,8 @@ fn select_target_account_sync(
                 resting: &snap.resting,
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
+                rate_capped: &rate_capped,
+                urgency: &urgency,
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
                 sticky_account: snap.sticky_hit.as_deref(),
@@ -794,12 +802,18 @@ pub(super) fn pick_next_account(
     // 空会话键使 sticky_lookup 直接返回 None，其余快照（垫底 / 休息 / 熔断）
     // 照常参与排序
     let snap = service.route.snapshot("", now, 0);
+    // 顺延与第一级选路同一套模块 3 事实：刚把上一个号打到天花板
+    // 的请求，不该顺延回来再敲它一次
+    let rate_capped = super::account_health::rate_capped_ids(&candidates, now);
+    let urgency = super::account_health::urgency_map(&candidates, now);
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
         sunk: &snap.sunk,
         resting: &snap.resting,
         open: &snap.open,
         limiter_blocked: &balance_blocked_ids,
+        rate_capped: &rate_capped,
+        urgency: &urgency,
         cursor: None,
         provider_cursors: None,
         sticky_account: None,

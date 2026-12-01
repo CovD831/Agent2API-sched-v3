@@ -245,6 +245,9 @@ pub fn pick_account_by_priority(
                 // 并发过滤放在 usability 之后：先答「这个账号让不让你用」，
                 // 再答「它忙不忙」—— 禁用 / 限流的原因不变，这里只追加一条。
                 && !at_concurrency_limit(account, id, counts)
+                // 速率天花板（模块 3）：与 plan_route 同一谓词，暂时
+                // 跳过、不改状态（谓词自带 provider 生效范围判定）。
+                && !super::upstream::account_health::is_rate_capped(account, now)
         })
         .cloned()
         .collect();
@@ -489,6 +492,18 @@ pub struct RoutePlan {
     pub sticky_hit: bool,
 }
 
+/// 紧迫度排序事实（调度加固模块 3）：临期积分的「烧完紧迫度」。
+///
+/// `tier` 是档位（2 = 一天内到期、1 = 三天内到期；不临期的账号
+/// 根本不进表），`score` 是余额÷剩余天数（同档内分先后的分数）。
+/// 产出在 `upstream::account_health::urgency_map`（事实来自 usage
+/// 读数），本模块只消费——保持 plan_route「纯函数读快照」的形态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrgencyRank {
+    pub tier: u8,
+    pub score: f64,
+}
+
 /// 策略排序要读的**全部外部事实**（一次快照，纯函数不写任何状态）。
 pub struct PlanMeta<'a> {
     pub strategy: RouteStrategy,
@@ -500,6 +515,14 @@ pub struct PlanMeta<'a> {
     pub open: &'a std::collections::HashSet<String>,
     /// 被限制器软跳过的账号（余额不足 / Token 限额，调用方判好传入）
     pub limiter_blocked: &'a std::collections::HashSet<String>,
+    /// 被单号速率天花板暂时跳过的账号（模块 3；以 attempt_key 为
+    /// 键，与 limiter_blocked 同口径。只是「这一分钟别再敲它」，
+    /// 不落任何账号状态，窗口滑过自动回来）
+    pub rate_capped: &'a std::collections::HashSet<String>,
+    /// 紧迫度表（模块 3；键＝账号 id，只有临期号进表，见
+    /// [`UrgencyRank`]）。排序里是最弱的一层修饰：只把临期号往
+    /// 前提，垫底 / 休息 / 熔断都压过它（见 plan_route 排序段）。
+    pub urgency: &'a HashMap<String, UrgencyRank>,
     /// 轮转**计数**（`None` = 不轮转 —— 顺序优先策略）。取模由 `base_order` 做，
     /// 用的是过滤后的长度（理由见 `RouteState::rotate_take`）。
     pub cursor: Option<usize>,
@@ -654,6 +677,25 @@ pub fn plan_route(
             blocked.push(entry("tried", "本轮已试过，不再回试".to_string()));
             continue;
         }
+        // 冷却（模块 3＋4）：长尾/慢首字超标被摘出休息的账号。它在
+        // 记录上同时是 enabled=false（摘除的生效手段），但原因必须
+        // 说清是「冷却」而不是「禁用」——恢复路径完全不同（到期
+        // 自动进试探，不需要人工启用），排障时混为一谈会误事。
+        if super::account_lifecycle::state_of(account).0
+            == super::account_lifecycle::LifecycleState::Cooled
+        {
+            let until = account
+                .get("lifecycleNextVerifyAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let reason = if until > now {
+                format!("冷却休息中（长尾/慢首字超标），{} 到期进试探", clock_text(until, now))
+            } else {
+                "冷却休息中（长尾/慢首字超标），等待到期进试探".to_string()
+            };
+            blocked.push(entry("cooled", reason));
+            continue;
+        }
         if matches!(account.get("enabled"), Some(Value::Bool(false))) {
             blocked.push(entry("disabled", "已禁用，不参与转发".to_string()));
             continue;
@@ -662,6 +704,16 @@ pub fn plan_route(
             blocked.push(entry(
                 "limiter",
                 "被限制器拦下（余额不足或 Token 周期用量到顶），自动恢复后回来".to_string(),
+            ));
+            continue;
+        }
+        // 速率天花板（模块 3）：这一分钟敲得太密，暂时跳过——与
+        // limiter 的区别是它不读余额/用量事实、纯粹是节律整形，
+        // 且不落任何状态，窗口滑过（≤1 分钟）自动回来。
+        if meta.rate_capped.contains(&candidate_id) {
+            blocked.push(entry(
+                "rate-capped",
+                "单号速率已达天花板（短时请求过密），暂时跳过，稍后自动回来".to_string(),
             ));
             continue;
         }
@@ -735,6 +787,31 @@ pub fn plan_route(
             arranged.insert(0, hit_account);
             sticky_hit = true;
         }
+    }
+
+    // ── 紧迫度提前（模块 3）：最弱的一层修饰 ──────────────────
+    // 只把「积分临期」的号往前提（档位优先、同档按余额÷剩余天数
+    // 的分数），平常号根本不进表、彼此相对次序原样保留。它排在
+    // 垫底 / 休息 / 熔断三层**之前**应用——稳定排序下后应用的才
+    // 是主键，所以那三层照旧压过它：一个正在垫底的临期号不会
+    // 因为积分要过期就被重新顶上来撞 429，熔断的号更是绝对垫
+    // 底。这正是与既有因子的合成口径：紧迫度只在「其余状态都
+    // 正常」的账号之间改序，不覆盖任何保护状态。
+    if !meta.urgency.is_empty() {
+        arranged.sort_by(|left, right| {
+            let rank = |account: &Value| {
+                account_id(account).and_then(|id| meta.urgency.get(id))
+            };
+            match (rank(left), rank(right)) {
+                (Some(a), Some(b)) => b
+                    .tier
+                    .cmp(&a.tier)
+                    .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+        });
     }
 
     let rank_of = |account: &Value, table: &HashMap<String, i64>| -> bool {
@@ -825,6 +902,13 @@ pub fn plan_route(
             if meta.open.contains(id.as_str()) {
                 reason.push_str("；熔断打开中（连续失败到阈值），到点放行试一次");
             }
+            if let Some(rank) = meta.urgency.get(&id) {
+                reason.push_str(if rank.tier >= 2 {
+                    "；积分一天内到期，按紧迫度提前先烧"
+                } else {
+                    "；积分三天内到期，按紧迫度提前"
+                });
+            }
             PlanEntry {
                 name: account_name(&account, &id),
                 provider: provider_of(&account).to_string(),
@@ -859,6 +943,7 @@ mod tests {
         cursors: &'a HashMap<String, usize>,
         empty_numbers: &'a HashMap<String, i64>,
         empty_ids: &'a std::collections::HashSet<String>,
+        empty_urgency: &'a HashMap<String, UrgencyRank>,
     ) -> PlanMeta<'a> {
         PlanMeta {
             strategy: RouteStrategy::Provider,
@@ -866,6 +951,8 @@ mod tests {
             resting: empty_numbers,
             open: empty_ids,
             limiter_blocked: empty_ids,
+            rate_capped: empty_ids,
+            urgency: empty_urgency,
             cursor: None,
             provider_cursors: Some(cursors),
             sticky_account: None,
@@ -888,9 +975,10 @@ mod tests {
     fn provider_order_rotates_inside_a_family_but_keeps_families_in_priority_order() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         // A 家轮到第 1 位（a2）；B 家没有游标，从第 0 位起
         let cursors: HashMap<String, usize> = HashMap::from([("A".to_string(), 1usize)]);
-        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids);
+        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids, &empty_urgency);
         // 传进来的已是「按优先级升序」的线（plan_route 的输入形态）
         let sorted = vec![
             account("a1", "A", 100),
@@ -905,8 +993,9 @@ mod tests {
     fn provider_order_without_a_cursor_starts_at_each_familys_top() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let cursors: HashMap<String, usize> = HashMap::new();
-        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids);
+        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids, &empty_urgency);
         let sorted = vec![
             account("a1", "A", 100),
             account("a2", "A", 110),
@@ -920,8 +1009,9 @@ mod tests {
     fn provider_cursor_wraps_instead_of_going_out_of_range() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let cursors: HashMap<String, usize> = HashMap::from([("A".to_string(), 7usize)]);
-        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids);
+        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids, &empty_urgency);
         let sorted = vec![account("a1", "A", 100), account("a2", "A", 110)];
         // 7 % 2 = 1 → 从 a2 起
         assert_eq!(ordered_ids(&sorted, &meta), vec!["a2", "a1"]);
@@ -958,9 +1048,10 @@ mod tests {
     fn a_sibling_in_the_same_family_is_not_explained_by_a_higher_priority_family() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let cursors: HashMap<String, usize> = HashMap::new();
-        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids);
+        let meta = provider_meta(&cursors, &empty_numbers, &empty_ids, &empty_urgency);
         let accounts = vec![
             account("a1", "A", 100),
             account("a2", "A", 110),
@@ -996,6 +1087,7 @@ mod tests {
     fn sticky_pinning_survives_the_base_order_sort() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let keys = CooldownKeys::new("test-model");
         let accounts = vec![
@@ -1010,6 +1102,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            rate_capped: &empty_ids,
+            urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a3"),
@@ -1032,6 +1126,7 @@ mod tests {
     fn sticky_pinning_survives_under_the_provider_strategy() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let keys = CooldownKeys::new("test-model");
         let cursors: HashMap<String, usize> = HashMap::from([("A".to_string(), 1usize)]);
@@ -1046,6 +1141,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            rate_capped: &empty_ids,
+            urgency: &empty_urgency,
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: Some("b1"),
@@ -1062,6 +1159,7 @@ mod tests {
     #[test]
     fn a_sticky_account_that_is_sunk_says_so_instead_of_claiming_it_will_be_used() {
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let keys = CooldownKeys::new("test-model");
         let accounts = vec![account("a1", "A", 100), account("a2", "A", 110)];
@@ -1074,6 +1172,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            rate_capped: &empty_ids,
+            urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
             sticky_account: Some("a2"),
@@ -1104,6 +1204,7 @@ mod tests {
     fn the_provider_strategy_keeps_families_in_priority_order_and_rotates_inside() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let keys = CooldownKeys::new("test-model");
         // B 家最优账号的优先级（120）低于 A 家（100）⇒ 整段 B 排在整段 A 之后
@@ -1122,6 +1223,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            rate_capped: &empty_ids,
+            urgency: &empty_urgency,
             cursor: None,
             provider_cursors: Some(&cursors),
             sticky_account: None,
@@ -1143,6 +1246,7 @@ mod tests {
     fn the_provider_strategy_without_cursors_shows_each_family_from_its_top() {
         let empty_numbers: HashMap<String, i64> = HashMap::new();
         let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let empty_urgency: HashMap<String, UrgencyRank> = HashMap::new();
         let counts: HashMap<String, usize> = HashMap::new();
         let keys = CooldownKeys::new("test-model");
         let accounts = vec![
@@ -1157,6 +1261,8 @@ mod tests {
             resting: &empty_numbers,
             open: &empty_ids,
             limiter_blocked: &empty_ids,
+            rate_capped: &empty_ids,
+            urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
             sticky_account: None,
@@ -1164,6 +1270,145 @@ mod tests {
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(order, vec!["a1", "a2", "b1", "b2"]);
+    }
+
+    // ── 模块 3：速率天花板 / 冷却 / 紧迫度 ──────────────────────
+
+    fn order_meta<'a>(
+        numbers: &'a HashMap<String, i64>,
+        ids: &'a std::collections::HashSet<String>,
+        rate_capped: &'a std::collections::HashSet<String>,
+        urgency: &'a HashMap<String, UrgencyRank>,
+        open: &'a std::collections::HashSet<String>,
+    ) -> PlanMeta<'a> {
+        PlanMeta {
+            strategy: RouteStrategy::Order,
+            sunk: numbers,
+            resting: numbers,
+            open,
+            limiter_blocked: ids,
+            rate_capped,
+            urgency,
+            cursor: None,
+            provider_cursors: None,
+            sticky_account: None,
+        }
+    }
+
+    #[test]
+    fn rate_capped_account_is_blocked_with_its_own_state() {
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let accounts = vec![account("a1", "A", 100), account("a2", "A", 110)];
+        let capped: std::collections::HashSet<String> =
+            std::collections::HashSet::from(["a2".to_string()]);
+        let urgency: HashMap<String, UrgencyRank> = HashMap::new();
+        let open: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let numbers: HashMap<String, i64> = HashMap::new();
+        let ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = order_meta(&numbers, &ids, &capped, &urgency, &open);
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a1"]);
+        let blocked = plan.blocked.iter().find(|entry| entry.id == "a2").expect("a2 应被拦下");
+        assert_eq!(blocked.state, "rate-capped");
+    }
+
+    #[test]
+    fn cooled_account_is_blocked_as_cooled_not_disabled() {
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let now = 1_700_000_000_000i64;
+        let cooled = json!({
+            "id": "a2", "provider": "A", "priority": 110, "enabled": false,
+            "lifecycleState": "cooled", "lifecycleNextVerifyAt": now + 30 * 60_000,
+        });
+        let accounts = vec![account("a1", "A", 100), cooled];
+        let capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let urgency: HashMap<String, UrgencyRank> = HashMap::new();
+        let open: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let numbers: HashMap<String, i64> = HashMap::new();
+        let ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = order_meta(&numbers, &ids, &capped, &urgency, &open);
+        let plan = plan_route(&accounts, &keys, &counts, &[], now, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a1"]);
+        let blocked = plan.blocked.iter().find(|entry| entry.id == "a2").expect("a2 应被拦下");
+        assert_eq!(blocked.state, "cooled", "冷却号的原因必须是 cooled 而不是 disabled");
+        assert!(blocked.reason.contains("冷却休息中"), "实际：{}", blocked.reason);
+    }
+
+    #[test]
+    fn urgency_promotes_the_expiring_account() {
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let accounts = vec![account("a1", "A", 100), account("a2", "A", 110)];
+        let capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // a2 位次靠后但积分一天内到期：紧迫度把它提到队首
+        let urgency: HashMap<String, UrgencyRank> =
+            HashMap::from([("a2".to_string(), UrgencyRank { tier: 2, score: 900.0 })]);
+        let open: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let numbers: HashMap<String, i64> = HashMap::new();
+        let ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = order_meta(&numbers, &ids, &capped, &urgency, &open);
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a2", "a1"]);
+        assert!(plan.ordered[0].reason.contains("紧迫度"), "实际：{}", plan.ordered[0].reason);
+    }
+
+    #[test]
+    fn urgency_orders_by_tier_then_score_and_keeps_others_relative() {
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let accounts = vec![
+            account("a1", "A", 100),
+            account("a2", "A", 110),
+            account("a3", "A", 120),
+            account("a4", "A", 130),
+            account("a5", "A", 140),
+        ];
+        let capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let urgency: HashMap<String, UrgencyRank> = HashMap::from([
+            ("a2".to_string(), UrgencyRank { tier: 1, score: 100.0 }),
+            ("a3".to_string(), UrgencyRank { tier: 2, score: 50.0 }),
+            ("a4".to_string(), UrgencyRank { tier: 2, score: 200.0 }),
+        ]);
+        let open: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let numbers: HashMap<String, i64> = HashMap::new();
+        let ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = order_meta(&numbers, &ids, &capped, &urgency, &open);
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        // tier2 在前（内按 score 降序 a4＞a3），tier1 次之，
+        // 无 rank 的 a1/a5 保持原相对次序垫后
+        assert_eq!(order, vec!["a4", "a3", "a2", "a1", "a5"]);
+    }
+
+    #[test]
+    fn urgency_never_lifts_a_breaker_open_account() {
+        let counts: HashMap<String, usize> = HashMap::new();
+        let keys = CooldownKeys::new("test-model");
+        let accounts = vec![account("a1", "A", 100), account("a2", "A", 110)];
+        let capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let urgency: HashMap<String, UrgencyRank> =
+            HashMap::from([("a2".to_string(), UrgencyRank { tier: 2, score: 900.0 })]);
+        // a2 同时熔断打开：熔断号在收集阶段就进 blocked（state
+        // breaker），紧迫度只在可用队列内部改序，不许把它捞回来
+        let open: std::collections::HashSet<String> =
+            std::collections::HashSet::from(["a2".to_string()]);
+        let numbers: HashMap<String, i64> = HashMap::new();
+        let ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let meta = order_meta(&numbers, &ids, &capped, &urgency, &open);
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
+        let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(order, vec!["a1"]);
+        let blocked: Vec<(&str, &str)> = plan
+            .blocked
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.state))
+            .collect();
+        assert_eq!(blocked, vec![("a2", "breaker")]);
     }
 }
 

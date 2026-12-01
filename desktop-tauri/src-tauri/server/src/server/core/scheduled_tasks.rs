@@ -80,11 +80,12 @@ pub const TASK_MODEL_REFRESH: &str = config::KEY_MODEL_REFRESH;
 pub const TASK_UPDATE_CHECK: &str = config::KEY_UPDATE_CHECK;
 pub const TASK_PLUGIN_CATALOG: &str = crate::server::core::maintenance::PLUGIN_CATALOG;
 pub const TASK_MAGPIE_PLUGIN: &str = config::KEY_MAGPIE_PLUGIN_CHECK;
+pub const TASK_LIFECYCLE_REVERIFY: &str = config::KEY_LIFECYCLE_REVERIFY;
 pub const TASK_LOGS_AUTO_REFRESH: &str = config::KEY_LOGS_AUTO_REFRESH;
 pub const TASK_REQUESTS_AUTO_REFRESH: &str = config::KEY_REQUESTS_AUTO_REFRESH;
 pub const TASK_REPORT_AUTO_REFRESH: &str = config::KEY_REPORT_AUTO_REFRESH;
 
-pub const TASKS: [TaskDef; 8] = [
+pub const TASKS: [TaskDef; 9] = [
     TaskDef {
         id: TASK_CREDENTIAL_MAINTENANCE,
         label: "凭证维护",
@@ -136,6 +137,16 @@ pub const TASKS: [TaskDef; 8] = [
         default_interval: config::DEFAULT_MAGPIE_PLUGIN_CHECK_MINUTES,
     },
     TaskDef {
+        id: TASK_LIFECYCLE_REVERIFY,
+        label: "账号生命周期复验",
+        description: "定期扫描停用/隔离账号：到期的在停用态直连验活，通过的进试探档观察后自动复出，连续验死或上游封禁的退役留档。间隔只是扫描节拍，单号复验节奏由其下次复验时间决定（初始 24 小时、验死退避）。",
+        unit: "minutes",
+        runner: Runner::Backend,
+        min: config::INTERVAL_MIN_MINUTES,
+        max: config::INTERVAL_MAX_MINUTES,
+        default_interval: config::DEFAULT_LIFECYCLE_REVERIFY_MINUTES,
+    },
+    TaskDef {
         id: TASK_LOGS_AUTO_REFRESH,
         label: "日志页自动刷新",
         description: "停留在「日志」页时按此间隔重新拉取系统事件；页面不可见时不请求。",
@@ -184,6 +195,7 @@ fn settings_of(settings: config::ScheduledSettings, id: &str) -> config::Interva
             }
         }
         TASK_MAGPIE_PLUGIN => settings.magpie_plugin_check,
+        TASK_LIFECYCLE_REVERIFY => settings.lifecycle_reverify,
         TASK_LOGS_AUTO_REFRESH => settings.logs_auto_refresh,
         TASK_REQUESTS_AUTO_REFRESH => settings.requests_auto_refresh,
         TASK_REPORT_AUTO_REFRESH => settings.report_auto_refresh,
@@ -403,6 +415,10 @@ async fn run_backend(
     if task.id == TASK_MAGPIE_PLUGIN {
         let detail = crate::server::core::maintenance::tasks::execute_magpie_plugin_check(manual).await?;
         return Ok(crate::server::core::maintenance::summary(&detail));
+    }
+    if task.id == TASK_LIFECYCLE_REVERIFY {
+        let results = crate::server::core::account_lifecycle::run_due_reverify(store).await;
+        return Ok(crate::server::core::account_lifecycle::summarize_reverify(&results));
     }
     if matches!(task.id, TASK_CREDENTIAL_MAINTENANCE | TASK_MODEL_REFRESH) {
         let detail = crate::server::core::maintenance::execute(

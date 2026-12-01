@@ -315,6 +315,12 @@ pub fn mark_attempt(account_id: &str) {
 pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str, request_id: &str) -> bool {
     let Some(db) = database() else { return false };
     let written = write_result_in(&db, cache::global(), account_id, outcome, query_config, request_id);
+    // 小浣熊加固 R4 喂入：每次余额刷新结果（成/败）喂进程内状态
+    // 表——成功刷新该号的新鲜度时刻，全池滚动 15 分钟成功率跌破
+    // 告警线时状态表记一条告警日志（只告警，不动路由）。
+    if let Some((ok, _)) = written {
+        crate::server::core::upstream::raccoon_guard_state::note_refresh_result(account_id, ok);
+    }
     if matches!(written, Some((true, _))) {
         if let Some(usage) = &outcome.usage {
             crate::server::core::limiter::sources::note(account_id, usage, query_config);

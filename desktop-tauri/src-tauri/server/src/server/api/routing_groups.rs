@@ -127,8 +127,11 @@ fn preview_json(state: &ServerState, payload: Preview) -> Value {
     let counters = crate::server::core::limiter::counter::facts();
     let limiter = candidates.iter().filter(|account| crate::server::core::limiter::evaluate::blocked(account, &keys.for_account(account), &facts, &counters, now))
         .map(routing_groups::attempt_key).collect();
+    let rate_capped = crate::server::core::upstream::account_health::rate_capped_ids(&candidates, now);
+    let urgency = crate::server::core::upstream::account_health::urgency_map(&candidates, now);
     let meta = routing::PlanMeta { strategy: settings.strategy, sunk: &sunk, resting: &resting, open: &open,
-        limiter_blocked: &limiter, cursor: None, provider_cursors: None, sticky_account: None };
+        limiter_blocked: &limiter, rate_capped: &rate_capped, urgency: &urgency,
+        cursor: None, provider_cursors: None, sticky_account: None };
     let mut plan = routing::plan_route(&candidates, &keys, &counts, &[], now, &meta);
     if payload.fail_first {
         if let Some(first) = plan.ordered.first() {

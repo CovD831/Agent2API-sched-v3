@@ -62,6 +62,7 @@
 //! api/ 里的 handler 负责把 HTTP 输入转成 core 调用、再把结果转成响应。
 
 pub(crate) mod panel_events;
+pub mod account_lifecycle;
 pub mod account_order;
 pub mod advertisements;
 pub mod accounts_list;

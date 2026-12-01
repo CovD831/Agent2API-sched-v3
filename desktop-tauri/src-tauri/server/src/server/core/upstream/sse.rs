@@ -236,6 +236,13 @@ pub struct ReasoningCoalescer {
     /// false = 帧的字节与接入前逐字一致。
     strip_newline_chunks: bool,
     native_tools: super::native_tools::Repair,
+    /// 模型门控（调度加固模块 1）：本响应是否已判定过首个带 model 的帧。
+    model_gate_checked: bool,
+    /// 模型门控已终止本响应：后续行一律丢弃（见 `handle_line` 的拦截分支）。
+    model_gate_terminated: bool,
+    /// 是否已有帧下发过（以 `push` 批次为界）：一旦下发就无法收回，
+    /// 门控对迟到的 model 只能落账计数、不能再拦截。
+    content_emitted: bool,
 }
 
 impl Default for ReasoningCoalescer {
@@ -255,6 +262,9 @@ impl ReasoningCoalescer {
             rewrite: None,
             strip_newline_chunks: false,
             native_tools: Default::default(),
+            model_gate_checked: false,
+            model_gate_terminated: false,
+            content_emitted: false,
         }
     }
 
@@ -298,6 +308,12 @@ impl ReasoningCoalescer {
             start = end + 1;
         }
         self.tail.drain(..start);
+        // 本批有任何帧产出 = 内容已下发（`push` 的返回值才会被送出，
+        // 批内处理期间客户端还什么都没收到 —— 门控拦截正是利用这一点，
+        // 见 `handle_line` 的拦截分支）。
+        if !out.is_empty() {
+            self.content_emitted = true;
+        }
         out
     }
 
@@ -312,6 +328,10 @@ impl ReasoningCoalescer {
     /// 客户端解析器大概率直接报错；宁可少一帧（且上游正常都以 `\n\n` 收尾，
     /// 这条路径实际不会走到），也不要制造一次客户端侧解析失败。
     pub fn finish(&mut self) -> Vec<Frame> {
+        // 模型门控已终止的响应：不冲刷任何累积内容，偷换响应到此为止。
+        if self.model_gate_terminated {
+            return Vec::new();
+        }
         let mut out: Vec<Frame> = Vec::new();
         if !self.acc.is_empty() {
             out.push(self.coalesced_frame());
@@ -326,6 +346,10 @@ impl ReasoningCoalescer {
 
     /// 处理一行（已去掉行尾的 `\r`）
     fn handle_line(&mut self, raw: &str, out: &mut Vec<Frame>) {
+        // 模型门控已终止：后续行（包括上游自己的 [DONE]）一律丢弃。
+        if self.model_gate_terminated {
+            return;
+        }
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if line.trim().is_empty() {
             return;
@@ -375,6 +399,34 @@ impl ReasoningCoalescer {
             }
             if let Some(model) = chunk.get("model").filter(|value| is_truthy(value)) {
                 self.meta.model = Some(model.clone());
+            }
+            // ── 模型门控拦截（调度加固模块 1）────────────────────
+            // 首个带 model 的帧判定一次（判定与计数落账在
+            // `check_response_model` 内）。判为偷换且**尚无帧下发过**时：
+            // 清掉本批已攒的帧（批内帧还没送出，见 `push`），改下发一条
+            // 错误帧 + [DONE] 并终止本响应 —— 偷换内容不喂给用户。
+            // model 迟到（内容已下发）时无法收回，只落账计数。
+            // 读的是上游原始 model（回写改名只动下发帧、不动这里）。
+            if !self.model_gate_checked {
+                if let Some(actual) = chunk.get("model").and_then(Value::as_str) {
+                    if !actual.is_empty() {
+                        self.model_gate_checked = true;
+                        if let Some(telemetry) = &self.telemetry {
+                            if let Some(text) = telemetry.check_response_model(actual) {
+                                if !self.content_emitted {
+                                    self.model_gate_terminated = true;
+                                    self.acc.clear();
+                                    out.clear();
+                                    out.push(sse_frame(&serde_json::json!({
+                                        "error": { "message": text, "type": "upstream_model_mismatch" }
+                                    })));
+                                    out.push(Bytes::from_static(b"data: [DONE]\n\n"));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if let Some(created) = chunk.get("created").filter(|value| is_truthy(value)) {
                 self.meta.created = Some(created.clone());
@@ -607,6 +659,49 @@ mod tests {
         // 关着时是逐字节透传：整帧原样出去
         assert_eq!(out, keepalive, "关着时帧的字节必须一模一样");
         assert!(out.contains("\"content\":\"\\n\""), "关着时不能动这一帧: {out}");
+    }
+
+    // ── 模型门控（调度加固模块 1）：构建层回归检查 ──────────────
+    // 这两条测试就是「门控在位」的自动化证据：删掉 handle_line 里的
+    // 门控分支，第一条立刻变红。
+
+    fn gated_coalescer(wire: &str) -> ReasoningCoalescer {
+        let telemetry = Arc::new(RequestTelemetry::new());
+        telemetry.note_attempt(Some("acct-gate-test"), "测试账号", "loomy");
+        telemetry.note_upstream_model(wire);
+        ReasoningCoalescer::with_telemetry(telemetry)
+    }
+
+    #[test]
+    fn model_gate_terminates_substituted_stream_before_content() {
+        let mut c = gated_coalescer("glm-5.3");
+        // 上游偷换成 spark：首帧即被拦截，只下发错误帧 + [DONE]
+        let out = feed(&mut c, &raw(json!({
+            "id": "x", "object": "chat.completion.chunk", "created": 1,
+            "model": "spark-x2.6-low",
+            "choices": [{"index": 0, "delta": {"content": "偷换内容"}, "finish_reason": null}],
+        })));
+        assert!(out.contains("上游返回模型不符"), "应下发门控错误帧，实际：{out}");
+        assert!(!out.contains("偷换内容"), "偷换内容不许下发，实际：{out}");
+        // 终止后：后续帧一律丢弃
+        let out2 = feed(&mut c, &raw(json!({
+            "id": "x", "object": "chat.completion.chunk", "created": 1,
+            "model": "spark-x2.6-low",
+            "choices": [{"index": 0, "delta": {"content": "后续内容"}, "finish_reason": null}],
+        })));
+        assert!(out2.is_empty(), "终止后不应再有帧下发，实际：{out2}");
+    }
+
+    #[test]
+    fn model_gate_passes_matching_stream_through() {
+        let mut c = gated_coalescer("glm-5.3");
+        let good = raw(json!({
+            "id": "x", "object": "chat.completion.chunk", "created": 1,
+            "model": "glm-5.3",
+            "choices": [{"index": 0, "delta": {"content": "正常内容"}, "finish_reason": null}],
+        }));
+        let out = feed(&mut c, &good);
+        assert!(out.contains("正常内容"), "相符响应必须正常透传，实际：{out}");
     }
 
     #[test]

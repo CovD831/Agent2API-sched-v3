@@ -460,6 +460,27 @@ pub(super) fn try_select_fast(
                     local_excluded.push(decision.node_id);
                     continue;
                 }
+                // 速率天花板（调度加固模块 3）：这一分钟敲得太密的号
+                // 本轮跳过。与上面几项不同，**不给调度器回写
+                // feedback**——天花板是我方的节律整形、不是上游
+                // 状态，伪造一条 RateLimited 会把号在调度器里也
+                // 冷却掉，等于双重处罚；这里只做本地排除重选，
+                // 窗口滑过自动回来。
+                if super::account_health::is_rate_capped(pub_acc, now) {
+                    lease.release();
+                    local_excluded.push(decision.node_id);
+                    continue;
+                }
+                // 小浣熊节律/受限准入（调度加固 R1/R3）：休息窗、
+                // 滚动小时天花板、200109 受限期内的 raccoon 号本轮
+                // 跳过。与速率天花板同一纪律——只本地排除重选、
+                // 不回写 feedback（我方整形不是上游状态）。非
+                // raccoon 账号在谓词内直接放行。
+                if !super::raccoon_guard_state::admission_for(pub_acc, now) {
+                    lease.release();
+                    local_excluded.push(decision.node_id);
+                    continue;
+                }
 
                 let Some(picked_session) = service.store.get_session_by_id(&decision.node_id) else {
                     lease.release();

@@ -265,6 +265,16 @@ impl CompletionAccumulator {
             }
         }
         if let Some(model) = object.get("model").and_then(Value::as_str) {
+            // 模型门控（调度加固模块 1）：聚合路径在首帧判定。偷换直接
+            // 转成失败返回 —— 聚合发生于转发返回之前，于是转发主循环会
+            // 按既有失败路径换号重试，聚合结果不会下发给用户。与上面
+            // 「错误帧」的处理同形：先记账（check_response_model 内部
+            // 已把用量之外的门控计数与明细落好），再传播错误。
+            if self.model.is_empty() {
+                if let Some(text) = telemetry.check_response_model(model) {
+                    return Err(GatewayError::with_status(502, text));
+                }
+            }
             self.model = model.to_string();
         }
         // Node: `created = chunk.created || created` —— 真值判定（0 不覆盖已有值）

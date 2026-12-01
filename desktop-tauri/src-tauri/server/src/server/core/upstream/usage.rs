@@ -508,6 +508,16 @@ pub struct RequestTelemetry {
     attempt_deadline_ms: std::sync::atomic::AtomicU64,
     /// 请求收尾（含流式结束）时向 `llm-pool-scheduler` 回传终态遥测的上下文。
     scheduler_settle: Mutex<Option<Arc<super::scheduler_bridge::SchedulerSettleContext>>>,
+    /// 模型门控已判定过的尝试序号（`attempts` 值；-1 = 尚未判过任何尝试）。
+    /// 一次尝试只判一次，见 [`Self::check_response_model`]。
+    model_gate_checked_attempt: Mutex<i64>,
+    /// 健康统计（模块 3）已喂过的尝试序号（`attempts` 值；-1 = 尚未
+    /// 喂过）。与门控同一去重纪律：一次尝试只喂一次，见
+    /// [`Self::finish_last_attempt`] 末尾的接线。
+    health_checked_attempt: Mutex<i64>,
+    /// 小浣熊加固已喂过的尝试序号（`attempts` 值；-1 = 尚未喂过）。
+    /// 与健康统计同一去重纪律，见 [`Self::note_attempt_raccoon`]。
+    raccoon_checked_attempt: Mutex<i64>,
 }
 
 impl Default for RequestTelemetry {
@@ -536,6 +546,9 @@ impl RequestTelemetry {
             cancel: Mutex::new(None),
             attempt_deadline_ms: std::sync::atomic::AtomicU64::new(0),
             scheduler_settle: Mutex::new(None),
+            model_gate_checked_attempt: Mutex::new(-1),
+            health_checked_attempt: Mutex::new(-1),
+            raccoon_checked_attempt: Mutex::new(-1),
         }
     }
 
@@ -911,6 +924,61 @@ impl RequestTelemetry {
         self.flush_live(&guard);
     }
 
+    /// 模型门控判定（调度加固模块 1+2 的接线点）：响应处理路径拿到上游
+    /// 实际返回的 model 时调用 —— 流式在首个带 model 的帧、聚合在首帧。
+    ///
+    /// 与请求时记下的 wire model（`note_upstream_model`）比对：不一致即
+    /// 「偷换」。判定与计数落账都在这里做完：偷换写进当前尝试明细的提示
+    /// （文案与旧门控同形态，排障口径不变）、计入按账号的滚动窗口；窗口
+    /// 达阈值时把隔离决定暂存，由转发主循环统一落盘停用（见
+    /// `model_gate::stash_quarantine`）。
+    ///
+    /// 一次尝试只判一次（以 `attempts` 计数为键去重）：同一尝试后续帧的
+    /// model 是同一个值，重复判定只会把窗口计数灌水。
+    ///
+    /// 返回 `Some(错误文案)` = 本次是偷换，调用方据此拦截（聚合路径转
+    /// 失败走换号、流式路径在内容未下发时终止）；`None` = 相符 / 上游未
+    /// 报告 model / 本尝试已判过。
+    pub fn check_response_model(&self, actual: &str) -> Option<String> {
+        let (wire, account, attempts) = {
+            let guard = self.lock();
+            (guard.upstream_model.clone(), guard.account_id.clone(), guard.attempts)
+        };
+        {
+            let mut checked = self
+                .model_gate_checked_attempt
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *checked == attempts {
+                return None;
+            }
+            *checked = attempts;
+        }
+        let now = logging::now_ms();
+        match crate::server::core::upstream::model_gate::classify(&wire, Some(actual)) {
+            crate::server::core::upstream::model_gate::GateVerdict::Match => {
+                if !account.is_empty() {
+                    crate::server::core::upstream::model_gate::shared_tracker().record(&account, now, false);
+                }
+                None
+            }
+            crate::server::core::upstream::model_gate::GateVerdict::Substituted { actual: actual_model } => {
+                let text = crate::server::core::upstream::model_gate::substituted_error_text(&wire, &actual_model);
+                if !account.is_empty() {
+                    if let Some(decision) =
+                        crate::server::core::upstream::model_gate::shared_tracker().record(&account, now, true)
+                    {
+                        crate::server::core::upstream::model_gate::stash_quarantine(&account, decision);
+                    }
+                }
+                logging::log("[ModelGate]", &format!("{text}（账号 {account}）"));
+                self.note_attempt_notice(&text);
+                Some(text)
+            }
+            crate::server::core::upstream::model_gate::GateVerdict::Unreported => None,
+        }
+    }
+
     /// 给**最后一条**尝试明细补上结果（成功也要调，此时 `status` 有值、
     /// `error` 传空）。
     ///
@@ -958,6 +1026,166 @@ impl RequestTelemetry {
         }
         // 在途回写：这一轮定局（成功 / 失败）是「切换路径」上最值得看到的一步
         self.flush_live(&guard);
+        // ── 健康统计喂入（调度加固模块 3）──────────────────────
+        // 本轮的 FRT 事实此刻已在明细里定完（started_at /
+        // response_at / error），取出来、放掉遥测锁再喂追踪器
+        // （追踪器有自己的锁，不在别人的锁里套第二把）。
+        // 明细条数与 attempts 对不齐（超明细上限被丢弃等）时不喂：
+        // 拿上一轮的明细冒充本轮样本，比漏喂一个样本更坏。
+        let health = if guard.attempts_detail.len() == guard.attempts as usize {
+            guard.attempts_detail.last().map(|detail| {
+                (
+                    guard.attempts,
+                    detail.account_id.clone(),
+                    detail.provider.clone(),
+                    detail.started_at,
+                    detail.response_at,
+                    detail.error.is_some(),
+                    detail.model.clone(),
+                    detail.error.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some((
+            attempts,
+            account_id,
+            provider,
+            started_at,
+            response_at,
+            has_error,
+            wire_model,
+            error_text,
+        )) = health
+        {
+            self.note_attempt_health(
+                attempts,
+                &account_id,
+                &provider,
+                started_at,
+                response_at,
+                status,
+                has_error,
+            );
+            self.note_attempt_raccoon(
+                attempts,
+                &account_id,
+                &provider,
+                &wire_model,
+                error_text.as_deref(),
+            );
+        }
+    }
+
+    /// 小浣熊加固喂入（R1/R2/R3/R5 的数据面）：把一轮 attempt 喂给
+    /// 进程内状态表（`raccoon_guard_state`）——全 provider 都喂
+    /// （份额窗要全池分母），raccoon 号另记节律/当日模型/cohort
+    /// 样本；错误文本命中 200109/受限签名时状态表同点完成
+    /// restricted 置位＋事件落账，这里把事件记进引擎日志与本轮
+    /// 明细（按账号可查的账面证据）。
+    ///
+    /// 去重与健康统计同一纪律（`attempts` 计数为键，一次尝试只喂
+    /// 一次）。注意明细里的错误文本是摘要（非调试请求截断 200
+    /// 字）：两签名都在上游错误 message 的前段，口径足够；若日后
+    /// 上游把签名埋进长文本后段，此处会漏检，须改到错误体原文处
+    /// 补判（provider_loop 的 read_upstream_error 调用点）。
+    /// cohort 在此传 Untagged：喂入点拿不到账号记录，真实打标由
+    /// 准入点（scheduler_bridge）从账号记录读入、状态表不许
+    /// Untagged 覆盖已有打标。
+    fn note_attempt_raccoon(
+        &self,
+        attempts: i64,
+        account_id: &str,
+        provider: &str,
+        wire_model: &str,
+        error_text: Option<&str>,
+    ) {
+        {
+            let mut checked = self
+                .raccoon_checked_attempt
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *checked == attempts {
+                return;
+            }
+            *checked = attempts;
+        }
+        let now = logging::now_ms();
+        if let Some(event) = super::raccoon_guard_state::note_attempt(
+            account_id,
+            provider,
+            super::raccoon_guard::Cohort::Untagged,
+            wire_model,
+            error_text,
+            now,
+        ) {
+            logging::log(
+                "[RaccoonGuard]",
+                &format!(
+                    "账号 {} 命中上游受限签名（模型 {}），进入 restricted 休息态（缺省 4 小时）；事发前 1 小时该号 attempt {} 次、当日已承接模型 {} 种",
+                    event.account_id, event.model, event.attempts_prev_hour, event.models_prev_day
+                ),
+            );
+            self.note_attempt_notice("命中上游受限签名（200109/模型受限），账号已进入 restricted 休息态");
+        }
+    }
+
+    /// 健康统计喂入（调度加固模块 3）：把一轮 attempt 的首字延迟
+    /// 样本喂给按账号的滚动窗追踪器（`account_health`）；达冷却
+    /// 阈值时暂存决定（落盘由转发主循环统一做）并在本轮明细里
+    /// 留一行提示。
+    ///
+    /// 一次尝试只喂一次（以 `attempts` 计数为键去重，与模型门控
+    /// 同一纪律）：同轮的中间定局（如 401 刷新重发前的那次
+    /// finish）先到先喂，后续不再重复灌水——样本口径因此是
+    /// 「每轮第一次定局的 FRT」，对滚动窗 p95 判据足够。
+    /// 生效范围外的 provider 与无账号的尝试直接跳过。
+    fn note_attempt_health(
+        &self,
+        attempts: i64,
+        account_id: &str,
+        provider: &str,
+        started_at: Option<i64>,
+        response_at: Option<i64>,
+        status: Option<i64>,
+        has_error: bool,
+    ) {
+        if account_id.is_empty() || !super::account_health::provider_in_scope(provider) {
+            return;
+        }
+        {
+            let mut checked = self
+                .health_checked_attempt
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *checked == attempts {
+                return;
+            }
+            *checked = attempts;
+        }
+        let frt_ms = match (started_at, response_at) {
+            (Some(started), Some(response)) => {
+                Some(response.saturating_sub(started).max(0))
+            }
+            _ => None,
+        };
+        let no_response = response_at.is_none() && (has_error || status == Some(408));
+        let now = logging::now_ms();
+        if let Some(decision) =
+            super::account_health::shared().record_attempt(account_id, now, frt_ms, no_response)
+        {
+            super::account_health::stash_cooldown(account_id, decision);
+            logging::log(
+                "[AccountHealth]",
+                &format!("账号 {account_id} {}", decision.reason_text()),
+            );
+            self.note_attempt_notice(&format!(
+                "首字长尾/无首响超标，账号将进入冷却（{} 分钟）",
+                decision.duration_ms / 60_000
+            ));
+        }
     }
 
     /// 记录「这一次尝试实际发给上游的模型名」（覆盖式，最后一次为准）。
@@ -1267,5 +1495,134 @@ mod body_bytes_observation {
         // 负数只可能来自手改的库：夹成 0，展示层不为一位数写分支
         telemetry.note_attempt_body_bytes(-5);
         assert_eq!(Some(0), telemetry.snapshot().attempts_detail[1].body_bytes);
+    }
+}
+
+#[cfg(test)]
+mod model_gate_wiring {
+    //! 模型门控接线（调度加固模块 1+2）：判定去重、明细落账、达阈值暂存。
+
+    use super::*;
+
+    fn telemetry_for(wire: &str, account: &str) -> RequestTelemetry {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt(Some(account), "测试账号", "loomy");
+        telemetry.note_attempt_started("loomy", "测试账号");
+        telemetry.note_upstream_model(wire);
+        telemetry
+    }
+
+    #[test]
+    fn substitution_is_reported_once_per_attempt_and_lands_in_detail() {
+        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-a");
+        let text = telemetry.check_response_model("spark-x2.6-low").expect("偷换应返回错误文案");
+        assert!(text.contains("上游返回模型不符"), "文案形态：{text}");
+        // 同一尝试重复判定：不再返回（计数不灌水）
+        assert!(telemetry.check_response_model("spark-x2.6-low").is_none());
+        // 落账：当前尝试明细的提示里有这条文案（按账号可查的账面证据）
+        let snapshot = telemetry.snapshot();
+        let notice = snapshot
+            .attempts_detail
+            .last()
+            .and_then(|detail| detail.notice.clone())
+            .unwrap_or_default();
+        assert!(notice.contains("上游返回模型不符"), "明细提示应含门控文案，实际：{notice}");
+        crate::server::core::upstream::model_gate::shared_tracker().forget("acct-gate-usage-a");
+    }
+
+    #[test]
+    fn matching_model_is_silent() {
+        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-b");
+        assert!(telemetry.check_response_model("glm-5.3").is_none());
+        crate::server::core::upstream::model_gate::shared_tracker().forget("acct-gate-usage-b");
+    }
+
+    #[test]
+    fn five_substitutions_stash_a_quarantine_decision() {
+        let account = "acct-gate-usage-c";
+        for _ in 0..5 {
+            let telemetry = telemetry_for("glm-5.3", account);
+            assert!(telemetry.check_response_model("spark-x2.6-low").is_some());
+        }
+        let drained = crate::server::core::upstream::model_gate::drain_quarantine();
+        let mine: Vec<_> = drained.iter().filter(|(id, _)| id == account).collect();
+        assert_eq!(mine.len(), 1, "5 次偷换后应暂存一条隔离决定");
+        assert_eq!(mine[0].1.substitutions, 5);
+        crate::server::core::upstream::model_gate::shared_tracker().forget(account);
+    }
+}
+
+#[cfg(test)]
+mod account_health_wiring {
+    //! 健康统计接线（调度加固模块 3）：finish 喂入、去重、达阈值暂存。
+
+    use super::*;
+    use crate::server::core::upstream::account_health;
+
+    fn telemetry_for(account: &str, provider: &str) -> RequestTelemetry {
+        let telemetry = RequestTelemetry::new();
+        telemetry.note_attempt(Some(account), "测试账号", provider);
+        telemetry.note_attempt_started(provider, "测试账号");
+        telemetry
+    }
+
+    #[test]
+    fn a_finished_attempt_feeds_the_rate_window_once() {
+        let account = "acct-health-wire-a";
+        let telemetry = telemetry_for(account, "loomy");
+        telemetry.finish_last_attempt(Some(200), None);
+        // 同一轮重复 finish（中间定局形态）不许再喂一次
+        telemetry.finish_last_attempt(Some(200), None);
+        let now = logging::now_ms();
+        assert_eq!(
+            account_health::shared().attempts_in_rate_window(account, now),
+            1,
+            "一轮 attempt 只应喂入一次"
+        );
+        account_health::shared().forget(account);
+    }
+
+    #[test]
+    fn out_of_scope_provider_is_not_fed() {
+        let account = "acct-health-wire-b";
+        let telemetry = telemetry_for(account, "codearts");
+        telemetry.finish_last_attempt(Some(200), None);
+        let now = logging::now_ms();
+        assert_eq!(
+            account_health::shared().attempts_in_rate_window(account, now),
+            0,
+            "范围外 provider 的 attempt 不进健康窗"
+        );
+    }
+
+    #[test]
+    fn crossing_the_threshold_via_telemetry_stashes_a_cooldown() {
+        let account = "acct-health-wire-c";
+        // 先用追踪器直接塞 19 个慢样本（窗内差 1 个达下限），再经
+        // telemetry 正常走完一轮 attempt 补上第 20 个并触发
+        let now = logging::now_ms();
+        for i in 0..19 {
+            account_health::shared().record_attempt(
+                account,
+                now - (19 - i) * 1000,
+                Some(45_000),
+                false,
+            );
+        }
+        let telemetry = telemetry_for(account, "loomy");
+        telemetry.finish_last_attempt(Some(200), None);
+        let drained = account_health::drain_cooldowns();
+        let mine: Vec<_> = drained.iter().filter(|(id, _)| id == account).collect();
+        assert_eq!(mine.len(), 1, "达阈值后应暂存一条冷却决定");
+        assert_eq!(mine[0].1.samples, 20);
+        // 明细里留了冷却提示（排障可查）
+        let snapshot = telemetry.snapshot();
+        let notice = snapshot
+            .attempts_detail
+            .last()
+            .and_then(|detail| detail.notice.clone())
+            .unwrap_or_default();
+        assert!(notice.contains("将进入冷却"), "明细提示应含冷却文案，实际：{notice}");
+        account_health::shared().forget(account);
     }
 }

@@ -69,6 +69,29 @@ pub fn note_usage(id: &str, usage: &Value, query_config: &str) {
     }
 }
 
+/// 紧迫度排序（模块 3）要的单号事实：可比余额＋最早的未过期积分
+/// 包到期时刻。任一缺失回 None（没有事实就不参与紧迫度重排）。
+///
+/// query_config 的匹配与 `sorting_lightweight` 里读事实表同一口径：
+/// 事实的 query_config 为空、或账号没声明 usageConfigKey、或两者
+/// 相等才认——配置对不上的读数不是这个账号的余额。
+pub fn urgency_facts(id: &str, usage_config_key: Option<&str>, now: i64) -> Option<(f64, i64)> {
+    let facts = usage_slot().lock().ok()?;
+    let fact = facts.get(id)?;
+    if !fact.query_config.is_empty()
+        && usage_config_key.is_some_and(|key| key != fact.query_config)
+    {
+        return None;
+    }
+    let remaining = fact.balance.comparable()?;
+    let expiry = fact
+        .credit_expiries
+        .iter()
+        .find(|expiry| **expiry > now)
+        .copied()?;
+    Some((remaining, expiry))
+}
+
 pub fn reload_usage(records: &HashMap<String, UsageRecord>) {
     let fresh: AccountFacts = records.iter().filter_map(|(id, record)| {
         record.usage.as_ref().map(|usage| (id.clone(), usage_facts(usage, &record.query_config)))
@@ -237,6 +260,22 @@ pub(crate) fn sorting_lightweight(entries: &[SortAccount<'_>], now: i64) -> Acco
             }
             Ordering::Equal
         });
+        // 小浣熊配餐＋陈旧余额（调度加固 R2/R4）：仅 raccoon 组在
+        // 既有规则排完后做一次**稳定**重排——新鲜度在前（陈旧号
+        // 余额未知、不按陈旧 remaining 参与前面的余额排序结论，
+        // 在这里整体沉底）、同新鲜度内当日模型种数少者优先（把
+        // 新模型需求摊给还没接过几个模型的号）。其他 provider
+        // 一律不进此分支；键来自进程内状态表（raccoon_guard_state）。
+        if provider == "raccoon" {
+            members.sort_by_key(|account| {
+                account
+                    .id
+                    .map(|id| {
+                        crate::server::core::upstream::raccoon_guard_state::candidate_key_for(id, now)
+                    })
+                    .unwrap_or((1, 0))
+            });
+        }
         let provider_name = provider.to_string();
         result.provider_order.push(provider_name.clone());
         result.account_order.insert(
