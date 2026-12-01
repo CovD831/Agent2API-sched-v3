@@ -239,6 +239,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     // 模块 3 的两份事实与转发选路同一口径现算：面板画的顺序必须
     // 与转发实际走的顺序一致（plan_route 是两条路共用的唯一实现）
     let rate_capped = crate::server::core::upstream::account_health::rate_capped_ids(&scoped, now);
+    let daily_capped = crate::server::core::upstream::officeace_daily_cap::capped_attempt_keys(&scoped, now);
     let urgency = crate::server::core::upstream::account_health::urgency_map(&scoped, now);
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
@@ -247,6 +248,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         open: &open,
         limiter_blocked: &limiter_blocked,
         rate_capped: &rate_capped,
+        daily_capped: &daily_capped,
         urgency: &urgency,
         cursor: None,
         provider_cursors: None,

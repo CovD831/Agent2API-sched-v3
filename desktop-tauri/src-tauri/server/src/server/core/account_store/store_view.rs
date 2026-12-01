@@ -29,12 +29,61 @@ use crate::server::core::endpoints::{resolve_edition, EditionInfo};
 use crate::server::core::proxies::describe_account_proxy;
 use super::usage_settings::usage_query_public;
 
+#[cfg(test)]
+static TEST_VISIBLE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+#[cfg(test)]
+static TEST_EXTRA_VISIBLE_PROVIDERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) struct TestVisibleProvidersGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestVisibleProvidersGuard {
+    /// Temporarily marks non-builtin plugin providers (e.g. `officeace`, `loomy`) visible
+    /// in unit tests where no external plugin subprocess is running.
+    /// Lock ordering: always acquire BEFORE `TestCapGuard` / `TestShareGuard`.
+    pub(crate) fn allow(providers: &[&str]) -> Self {
+        let lock = TEST_VISIBLE_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut set = TEST_EXTRA_VISIBLE_PROVIDERS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.clear();
+        for p in providers {
+            set.insert((*p).to_string());
+        }
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVisibleProvidersGuard {
+    fn drop(&mut self) {
+        if let Some(set) = TEST_EXTRA_VISIBLE_PROVIDERS.get() {
+            set.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+}
+
 /// 这条账号所属的家，此刻是否出现在管理界面上。
 ///
 /// 本体与真实插件有执行体就显示；旧身份缺插件仍隐藏，数据留在库里。
 /// 自定义提供商独立直连，不经插件；其它账号只认真实执行体，缺插件的
 /// 存量记录继续隐藏而不删除。
 pub(crate) fn account_visible(provider: &str) -> bool {
+    #[cfg(test)]
+    if let Some(set) = TEST_EXTRA_VISIBLE_PROVIDERS.get() {
+        if set.lock().unwrap_or_else(|e| e.into_inner()).contains(provider) {
+            return true;
+        }
+    }
     provider.starts_with(custom_providers::ID_PREFIX)
         || crate::server::core::providers::is_executable_provider(provider)
 }

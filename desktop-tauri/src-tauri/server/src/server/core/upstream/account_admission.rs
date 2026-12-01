@@ -37,6 +37,14 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                     if excluded.len().saturating_sub(tried.len()) < 32 { continue; }
                 }
             }
+            Err(error)
+                if matches!(
+                    error.code.as_deref(),
+                    Some("daily_cap_reached" | "officeace_share_capped")
+                ) =>
+            {
+                return Err(error);
+            }
             Err(error) if error.code.as_deref() == Some("account_busy") || excluded.len() > tried.len() => {},
             Err(error) => return Err(error),
         }

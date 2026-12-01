@@ -128,6 +128,7 @@ mod read_state;
 mod catalog_cache;
 pub mod sql;
 mod snapshot;
+pub(crate) use snapshot::RoutingSnapshot;
 pub mod state;
 pub mod store;
 pub mod store_admin;

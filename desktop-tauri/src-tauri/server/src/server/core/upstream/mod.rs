@@ -63,6 +63,7 @@ pub mod native;
 mod native_payload;
 pub(crate) mod model_gate;
 pub(crate) mod account_health;
+pub(crate) mod officeace_daily_cap;
 mod payload;
 mod provider_loop;
 mod plugin_forward;

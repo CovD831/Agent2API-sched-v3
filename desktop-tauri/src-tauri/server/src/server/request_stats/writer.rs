@@ -76,10 +76,22 @@ impl RequestStats {
                 // 僵尸收尾可能先于真实用量到达；终态不覆盖，额度仍按请求 ID 幂等补记。
                 let row_id = limiter_event.as_ref().map(|event| event.insert(&tx)).transpose()?.flatten();
                 tx.commit()?;
-                Ok(row_id)
+                Ok((!terminal_exists, row_id))
             })
         };
-        if outcome.is_some() {
+        if let Some((newly_persisted_terminal, _)) = outcome {
+            if newly_persisted_terminal
+                && !record.is_test
+                && record.is_success()
+                && !record.account_id.is_empty()
+                && !record.provider.is_empty()
+            {
+                crate::server::core::upstream::officeace_daily_cap::note_settled_success(
+                    &record.provider,
+                    &record.account_id,
+                    record.ts,
+                );
+            }
             self.filters_cache.note_written(
                 &record.model,
                 &record.upstream_model,
@@ -91,10 +103,10 @@ impl RequestStats {
         }
         if let Some(event) = limiter_event {
             match outcome {
-                Some(Some(row_id)) => event.committed(row_id),
+                Some((_, Some(row_id))) => event.committed(row_id),
                 // 日报等统计失败时保留独立额度台账的降级路径，不能因此漏计真实消耗。
                 None => event.persist_without_stats(),
-                Some(None) => {}
+                Some((_, None)) => {}
             }
         }
     }

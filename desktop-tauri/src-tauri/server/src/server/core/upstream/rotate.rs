@@ -203,7 +203,7 @@ pub(super) async fn select_target_account_with_lease(
     .await?
 }
 
-fn select_target_account_sync(
+pub(super) fn select_target_account_sync(
     service: &UpstreamService,
     providers: &[&str],
     keys: &routing::CooldownKeys<'_>,
@@ -269,6 +269,22 @@ fn select_target_account_sync(
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
     let now = logging::now_ms();
+    // 单号自然日上限（U1）：达到今日配额后从候选池移除，绝不进兜底/回退。
+    let daily_capped_ids = if pinned.is_none() {
+        super::officeace_daily_cap::capped_attempt_keys(&accounts, now)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let candidates: Vec<Value> = if daily_capped_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                !daily_capped_ids.contains(&crate::server::core::routing_groups::attempt_key(account))
+            })
+            .collect()
+    };
     // ── 策略与运行期状态快照（route_state.rs 的那份内存，读不改写）────
     // 粘性查找在这里顺手续了最近使用时刻 —— 「auto 档 5 分钟没往来就放手」
     // 的计时由它维持。
@@ -333,6 +349,7 @@ fn select_target_account_sync(
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
             rate_capped: &rate_capped,
+            daily_capped: &daily_capped_ids,
             urgency: &urgency,
             cursor,
             provider_cursors: provider_cursors.as_ref(),
@@ -355,6 +372,7 @@ fn select_target_account_sync(
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
                 rate_capped: &rate_capped,
+                daily_capped: &daily_capped_ids,
                 urgency: &urgency,
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
@@ -399,6 +417,11 @@ fn select_target_account_sync(
             .iter()
             .filter(|account| !matches!(account.get("enabled"), Some(Value::Bool(false))))
             .count();
+        if !daily_capped_ids.is_empty() && enabled_total > 0 {
+            return Err(super::officeace_daily_cap::daily_cap_error(
+                daily_capped_ids.len(),
+            ));
+        }
         if !balance_blocked_ids.is_empty() && enabled_total > 0 {
             return Err(GatewayError::with_status(
                 503,
@@ -483,6 +506,11 @@ fn select_target_account_sync(
     if request_routing.profile.is_some() {
         return Err(GatewayError::with_status(
             503, "当前模型路由中的账号都没有可用凭证，请在路由页检查账号状态",
+        ));
+    }
+    if !daily_capped_ids.is_empty() {
+        return Err(super::officeace_daily_cap::daily_cap_error(
+            daily_capped_ids.len(),
         ));
     }
     decision["picked"] = Value::String(String::new());
@@ -805,6 +833,11 @@ pub(super) fn pick_next_account(
     // 顺延与第一级选路同一套模块 3 事实：刚把上一个号打到天花板
     // 的请求，不该顺延回来再敲它一次
     let rate_capped = super::account_health::rate_capped_ids(&candidates, now);
+    let daily_capped = if pinned.is_none() {
+        super::officeace_daily_cap::capped_attempt_keys(&candidates, now)
+    } else {
+        std::collections::HashSet::new()
+    };
     let urgency = super::account_health::urgency_map(&candidates, now);
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
@@ -813,6 +846,7 @@ pub(super) fn pick_next_account(
         open: &snap.open,
         limiter_blocked: &balance_blocked_ids,
         rate_capped: &rate_capped,
+        daily_capped: &daily_capped,
         urgency: &urgency,
         cursor: None,
         provider_cursors: None,

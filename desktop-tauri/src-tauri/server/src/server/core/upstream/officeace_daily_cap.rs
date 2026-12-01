@@ -1,0 +1,1049 @@
+//! 果办（`officeace`）单号自然日请求上限（U1）。
+//!
+//! ── 职责与硬约束 ─────────────────────────────────────────────
+//! 1. 按**北京时间自然日（UTC+8 00:00 切日）**统计每个账号的**已结算成功请求数**
+//!    （`requests` 表 `status in 200..300 AND error IS NULL AND is_test = 0`，与现行
+//!    `RequestEntry::is_success()` 完全同口径）。
+//! 2. 达到上限的账号在**选号阶段被过滤**，次日北京时间零点自动恢复；**绝不回退**
+//!    （全部 `officeace` 账号达上限且无其他候选时直接返回 503，不兜底放行）。
+//! 3. 完全受 `kv` 表键 `officeaceDailyCap` 门控，**默认 0（关闭）**；未配置/0/非法值
+//!    时选号行为与现行逐字节一致，不硬编码生产阈值。
+//! 4. **选号热路径零 DB 扫描**：启动或跨日时通过索引 `idx_requests_provider_ts`
+//!    做一次性当日聚合播种，运行期由 `RequestStats::record_with_limiter` 终态落库后
+//!    原子增量 `+1`，选号仅做内存 O(1) 查表；`kv` 键按 5 秒短 TTL 热读，运维改库无需重启。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+
+use serde_json::Value;
+
+use crate::server::core::account_store::RoutingSnapshot;
+use crate::server::core::{routing, routing_groups};
+use crate::server::db::Db;
+use crate::server::logging;
+
+/// `kv` 表键名（已登记进 `db::schema::RESERVED_KV_KEYS`，防配置写回误删）。
+pub const KEY_OFFICEACE_DAILY_CAP: &str = "officeaceDailyCap";
+/// 默认受控提供商（单整数配置生效的目标 provider）。
+pub const DEFAULT_PROVIDER: &str = "officeace";
+
+const BEIJING_OFFSET_MS: i64 = 8 * 3_600_000;
+const DAY_MS: i64 = 86_400_000;
+const KV_REFRESH_INTERVAL_MS: i64 = 5_000;
+const LOG_THROTTLE_MS: i64 = 60_000;
+
+/// 毫秒时间戳对应的北京时间自然日序号（自 1970-01-01 +08:00 起算）。
+pub fn beijing_day(now_ms: i64) -> i64 {
+    now_ms.saturating_add(BEIJING_OFFSET_MS).div_euclid(DAY_MS)
+}
+
+/// 指定北京自然日序号对应的 `[start_ms, end_ms)` 闭开区间（Unix 毫秒）。
+pub fn beijing_day_bounds_ms(day: i64) -> (i64, i64) {
+    let start = day
+        .saturating_mul(DAY_MS)
+        .saturating_sub(BEIJING_OFFSET_MS);
+    let end = start.saturating_add(DAY_MS);
+    (start, end)
+}
+
+/// 解析后的单号日上限配置（空表 = 关闭，全部放行）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DailyCapConfig {
+    caps: HashMap<String, u64>,
+}
+
+impl DailyCapConfig {
+    /// 从 `kv.value` 原始 JSON 文本解析配置。
+    ///
+    /// 支持两种写法：
+    /// - 整数或数字字符串：`300` / `"300"` → `{ "officeace": 300 }`（`<= 0` 等价关闭）；
+    /// - 对象映射：`{ "officeace": 300, ... }` → 按 provider 泛化配置（值 `<= 0` 忽略）。
+    /// 缺失 / `null` / 非法文本一律安全回落为关闭（空表）。
+    pub fn parse_kv_value(raw: Option<&str>) -> Self {
+        let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::default();
+        };
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return Self::default();
+        };
+        Self::from_json(&value)
+    }
+
+    pub fn from_json(value: &Value) -> Self {
+        let mut caps = HashMap::new();
+        match value {
+            Value::Number(_) | Value::String(_) => {
+                if let Some(cap) = parse_positive_u64(value) {
+                    caps.insert(DEFAULT_PROVIDER.to_string(), cap);
+                }
+            }
+            Value::Object(map) => {
+                for (provider, raw_cap) in map {
+                    let key = provider.trim().to_ascii_lowercase();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if let Some(cap) = parse_positive_u64(raw_cap) {
+                        caps.insert(key, cap);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Self { caps }
+    }
+
+    pub fn cap_for(&self, provider: &str) -> u64 {
+        let key = provider.trim().to_ascii_lowercase();
+        self.caps.get(&key).copied().unwrap_or(0)
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.caps.is_empty()
+    }
+}
+
+fn parse_positive_u64(value: &Value) -> Option<u64> {
+    let parsed = match value {
+        Value::Number(num) => num.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    parsed.filter(|&v| v > 0)
+}
+
+/// 纯逻辑日计数状态机（按北京自然日切日、支持 DB 播种防重启清零）。
+#[derive(Debug)]
+pub struct DailyCapTracker {
+    day: i64,
+    counts: HashMap<(String, String), u64>,
+    seeded_providers: HashSet<String>,
+    last_cap_log_ms: HashMap<String, (i64, u64)>,
+}
+
+impl DailyCapTracker {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            day: beijing_day(now_ms),
+            counts: HashMap::new(),
+            seeded_providers: HashSet::new(),
+            last_cap_log_ms: HashMap::new(),
+        }
+    }
+
+    /// 跨北京零点时自动清空前一日计数与播种标记。
+    pub fn ensure_day(&mut self, now_ms: i64) {
+        let today = beijing_day(now_ms);
+        if today != self.day {
+            self.day = today;
+            self.counts.clear();
+            self.seeded_providers.clear();
+            self.last_cap_log_ms.clear();
+        }
+    }
+
+    /// 判断某 provider 今日是否尚未从 DB 播种；需要时返回 `(today, provider_lower)`。
+    pub fn needs_seed(&mut self, provider: &str, now_ms: i64) -> Option<(i64, String)> {
+        self.ensure_day(now_ms);
+        let prov = provider.trim().to_ascii_lowercase();
+        if prov.is_empty() || self.seeded_providers.contains(&prov) {
+            return None;
+        }
+        Some((self.day, prov))
+    }
+
+    /// 写入一次性 DB 播种结果（只合入当日结果，取 `max` 避免与并发增量重复或回退）。
+    pub fn apply_seed(&mut self, day: i64, provider: &str, db_counts: HashMap<String, u64>) {
+        if self.day != day {
+            return;
+        }
+        let prov = provider.trim().to_ascii_lowercase();
+        if prov.is_empty() {
+            return;
+        }
+        for (account_id, db_count) in db_counts {
+            if account_id.is_empty() {
+                continue;
+            }
+            let entry = self.counts.entry((prov.clone(), account_id)).or_insert(0);
+            *entry = (*entry).max(db_count);
+        }
+        self.seeded_providers.insert(prov);
+    }
+
+    /// 记一次已结算成功的请求。只计入发起时刻（`record_ts_ms`）落在当日的请求，
+    /// 避免跨零点收尾的昨日请求污染今日配额。
+    pub fn note_settled_success(
+        &mut self,
+        provider: &str,
+        account_id: &str,
+        record_ts_ms: i64,
+        now_ms: i64,
+    ) {
+        self.ensure_day(now_ms);
+        let prov = provider.trim().to_ascii_lowercase();
+        if prov.is_empty() || account_id.is_empty() {
+            return;
+        }
+        if beijing_day(record_ts_ms) != self.day {
+            return;
+        }
+        let entry = self
+            .counts
+            .entry((prov, account_id.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub fn count_of(&mut self, provider: &str, account_id: &str, now_ms: i64) -> u64 {
+        self.ensure_day(now_ms);
+        let prov = provider.trim().to_ascii_lowercase();
+        if prov.is_empty() || account_id.is_empty() {
+            return 0;
+        }
+        self.counts
+            .get(&(prov, account_id.to_string()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn is_capped(
+        &mut self,
+        cfg: &DailyCapConfig,
+        provider: &str,
+        account_id: &str,
+        now_ms: i64,
+    ) -> bool {
+        let cap = cfg.cap_for(provider);
+        if cap == 0 || account_id.is_empty() {
+            return false;
+        }
+        self.count_of(provider, account_id, now_ms) >= cap
+    }
+
+    pub fn maybe_format_block_log(
+        &mut self,
+        account_id: &str,
+        provider: &str,
+        count: u64,
+        cap: u64,
+        now_ms: i64,
+    ) -> Option<String> {
+        self.ensure_day(now_ms);
+        match self.last_cap_log_ms.get_mut(account_id) {
+            Some((last_ts, suppressed))
+                if now_ms.saturating_sub(*last_ts) < LOG_THROTTLE_MS && now_ms >= *last_ts =>
+            {
+                *suppressed = suppressed.saturating_add(1);
+                None
+            }
+            entry => {
+                let suppressed = entry.as_ref().map(|(_, s)| *s).unwrap_or(0);
+                self.last_cap_log_ms
+                    .insert(account_id.to_string(), (now_ms, 0));
+                Some(format!(
+                    "账号 {account_id} ({provider}) 今日已结算成功 {count} 次，达到单号日上限 {cap}，已过滤（次日 00:00 +08:00 恢复；期间已折叠同类提示 {suppressed} 次）"
+                ))
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KvCache {
+    loaded_at_ms: i64,
+    cfg: DailyCapConfig,
+}
+
+impl Default for KvCache {
+    fn default() -> Self {
+        Self {
+            loaded_at_ms: i64::MIN,
+            cfg: DailyCapConfig::default(),
+        }
+    }
+}
+
+static DB_SLOT: OnceLock<Mutex<Option<Db>>> = OnceLock::new();
+static KV_CACHE: OnceLock<Mutex<KvCache>> = OnceLock::new();
+static TRACKER: OnceLock<Mutex<DailyCapTracker>> = OnceLock::new();
+
+#[cfg(test)]
+static TEST_OVERRIDE: OnceLock<Mutex<Option<DailyCapConfig>>> = OnceLock::new();
+
+fn db_slot() -> &'static Mutex<Option<Db>> {
+    DB_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn kv_cache() -> &'static Mutex<KvCache> {
+    KV_CACHE.get_or_init(|| Mutex::new(KvCache::default()))
+}
+
+fn tracker() -> &'static Mutex<DailyCapTracker> {
+    TRACKER.get_or_init(|| Mutex::new(DailyCapTracker::new(logging::now_ms())))
+}
+
+fn current_db() -> Option<Db> {
+    db_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 全部候选均因达到单号自然日请求上限被过滤时返回的显式 503（零回退）。
+pub fn daily_cap_error(capped_count: usize) -> crate::server::errors::GatewayError {
+    crate::server::errors::GatewayError::with_status(
+        503,
+        format!(
+            "所有启用中的账号均已达到单号自然日请求上限（已过滤 {capped_count} 个账号），无可用账号可转发；次日 00:00 (+08:00) 自动恢复"
+        ),
+    )
+    .with_code("daily_cap_reached")
+}
+
+/// 绑定数据库句柄（在 `ServerState::bootstrap` 调用），并清空缓存以便立即可从库播种与读键。
+pub fn install(db: Option<Db>) {
+    *db_slot().lock().unwrap_or_else(|e| e.into_inner()) = db;
+    *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+    *tracker().lock().unwrap_or_else(|e| e.into_inner()) =
+        DailyCapTracker::new(logging::now_ms());
+}
+
+fn query_kv_config_from_db(db: &Db) -> Option<DailyCapConfig> {
+    db.with_read(|conn| -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT value FROM kv WHERE key = ?1 LIMIT 1",
+            rusqlite::params![KEY_OFFICEACE_DAILY_CAP],
+            |row| row.get(0),
+        )
+        .optional()
+    })
+    .and_then(Result::ok)
+    .map(|raw| DailyCapConfig::parse_kv_value(raw.as_deref()))
+}
+
+fn query_day_counts_from_db(db: &Db, provider: &str, day: i64) -> Option<HashMap<String, u64>> {
+    let (start_ms, end_ms) = beijing_day_bounds_ms(day);
+    db.with_read(|conn| -> rusqlite::Result<HashMap<String, u64>> {
+        let mut stmt = conn.prepare(
+            "SELECT account_id, COUNT(*) \
+             FROM requests \
+             WHERE provider = ?1 \
+               AND ts >= ?2 \
+               AND ts < ?3 \
+               AND status >= 200 AND status < 300 \
+               AND error IS NULL \
+               AND is_test = 0 \
+               AND account_id != '' \
+             GROUP BY account_id",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![provider, start_ms, end_ms], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (account_id, count) = row?;
+            if count > 0 {
+                out.insert(account_id, count as u64);
+            }
+        }
+        Ok(out)
+    })
+    .and_then(Result::ok)
+}
+
+/// 读取当前生效配置（5 秒短 TTL 热读 `kv` 表，默认关闭）。
+pub fn current_config(now_ms: i64) -> DailyCapConfig {
+    #[cfg(test)]
+    if let Some(ov) = TEST_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return ov;
+    }
+
+    {
+        let cache = kv_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if cache.loaded_at_ms != i64::MIN
+            && now_ms >= cache.loaded_at_ms
+            && now_ms.saturating_sub(cache.loaded_at_ms) < KV_REFRESH_INTERVAL_MS
+        {
+            return cache.cfg.clone();
+        }
+    }
+    let Some(db) = current_db() else {
+        return DailyCapConfig::default();
+    };
+    let fetched = query_kv_config_from_db(&db).unwrap_or_default();
+    let mut cache = kv_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.loaded_at_ms = now_ms;
+    cache.cfg = fetched.clone();
+    fetched
+}
+
+fn ensure_seeded_for_providers<'a>(
+    cfg: &DailyCapConfig,
+    providers: impl IntoIterator<Item = &'a str>,
+    now_ms: i64,
+) {
+    if !cfg.is_active() {
+        return;
+    }
+    let mut to_seed: Vec<(i64, String)> = Vec::new();
+    {
+        let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+        for provider in providers {
+            if cfg.cap_for(provider) == 0 {
+                continue;
+            }
+            if let Some((day, prov)) = guard.needs_seed(provider, now_ms) {
+                if !to_seed.iter().any(|(_, seen)| seen == &prov) {
+                    to_seed.push((day, prov));
+                }
+            }
+        }
+    }
+    if to_seed.is_empty() {
+        return;
+    }
+    let Some(db) = current_db() else {
+        return;
+    };
+    for (day, prov) in to_seed {
+        if let Some(db_counts) = query_day_counts_from_db(&db, &prov, day) {
+            let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+            guard.apply_seed(day, &prov, db_counts);
+        }
+    }
+}
+
+/// 终态请求落库成功后调用：原子增量记录今日成功计数。
+pub fn note_settled_success(provider: &str, account_id: &str, record_ts_ms: i64) {
+    if provider.trim().is_empty() || account_id.is_empty() {
+        return;
+    }
+    let now_ms = logging::now_ms();
+    let prov_lower = provider.trim().to_ascii_lowercase();
+    if prov_lower != DEFAULT_PROVIDER && current_config(now_ms).cap_for(&prov_lower) == 0 {
+        return;
+    }
+    let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+    guard.note_settled_success(&prov_lower, account_id, record_ts_ms, now_ms);
+}
+
+/// 单个账号当前是否达到日上限（供 `routing::pick_account_by_priority` 使用）。
+pub fn is_account_capped(account: &Value, now_ms: i64) -> bool {
+    let cfg = current_config(now_ms);
+    if !cfg.is_active() {
+        return false;
+    }
+    let provider = routing::provider_of(account);
+    let cap = cfg.cap_for(provider);
+    if cap == 0 {
+        return false;
+    }
+    let Some(id) = routing::account_id(account) else {
+        return false;
+    };
+    ensure_seeded_for_providers(&cfg, std::iter::once(provider), now_ms);
+    let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+    guard.is_capped(&cfg, provider, id, now_ms)
+}
+
+/// 计算候选列表中已达日上限的 `attempt_key` 集合（供 `rotate` / `plan_route` / 队列预览使用）。
+pub fn capped_attempt_keys(accounts: &[Value], now_ms: i64) -> HashSet<String> {
+    let cfg = current_config(now_ms);
+    if !cfg.is_active() {
+        return HashSet::new();
+    }
+    ensure_seeded_for_providers(
+        &cfg,
+        accounts.iter().map(routing::provider_of),
+        now_ms,
+    );
+    let mut capped = HashSet::new();
+    let mut logs: Vec<String> = Vec::new();
+    {
+        let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+        for account in accounts {
+            let provider = routing::provider_of(account);
+            let cap = cfg.cap_for(provider);
+            if cap == 0 {
+                continue;
+            }
+            let Some(id) = routing::account_id(account) else {
+                continue;
+            };
+            let count = guard.count_of(provider, id, now_ms);
+            if count >= cap {
+                capped.insert(routing_groups::attempt_key(account));
+                if let Some(line) =
+                    guard.maybe_format_block_log(id, provider, count, cap, now_ms)
+                {
+                    logs.push(line);
+                }
+            }
+        }
+    }
+    for line in logs {
+        logging::log("[OfficeAceCap]", &line);
+    }
+    capped
+}
+
+/// 计算指定 providers 下已达日上限的 `account_id` 集合（供 `scheduler_bridge::try_select_fast` 并入 `route_excluded_ids`）。
+pub fn capped_account_ids_for_providers(
+    snapshot: &RoutingSnapshot,
+    providers: &[&str],
+    now_ms: i64,
+) -> HashSet<String> {
+    let cfg = current_config(now_ms);
+    if !cfg.is_active() {
+        return HashSet::new();
+    }
+    ensure_seeded_for_providers(&cfg, providers.iter().copied(), now_ms);
+    let mut capped = HashSet::new();
+    let mut logs: Vec<String> = Vec::new();
+    {
+        let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+        for &provider in providers {
+            let cap = cfg.cap_for(provider);
+            if cap == 0 {
+                continue;
+            }
+            let Some(list) = snapshot.by_provider.get(provider) else {
+                continue;
+            };
+            for account in list {
+                let Some(id) = routing::account_id(account) else {
+                    continue;
+                };
+                let count = guard.count_of(provider, id, now_ms);
+                if count >= cap {
+                    capped.insert(id.to_string());
+                    if let Some(line) =
+                        guard.maybe_format_block_log(id, provider, count, cap, now_ms)
+                    {
+                        logs.push(line);
+                    }
+                }
+            }
+        }
+    }
+    for line in logs {
+        logging::log("[OfficeAceCap]", &line);
+    }
+    capped
+}
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct TestCapGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl TestCapGuard {
+    pub(crate) fn new(cfg: Option<DailyCapConfig>, now_ms: i64) -> Self {
+        let lock = test_lock();
+        *db_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *TEST_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cfg;
+        *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+        *tracker().lock().unwrap_or_else(|e| e.into_inner()) = DailyCapTracker::new(now_ms);
+        Self { _lock: lock }
+    }
+
+    pub(crate) fn with_db(db: Option<Db>, now_ms: i64) -> Self {
+        let lock = test_lock();
+        *TEST_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        install(db);
+        *tracker().lock().unwrap_or_else(|e| e.into_inner()) = DailyCapTracker::new(now_ms);
+        Self { _lock: lock }
+    }
+
+    pub(crate) fn seed_count(&self, provider: &str, account_id: &str, count: u64, now_ms: i64) {
+        let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
+        guard.ensure_day(now_ms);
+        let mut map = HashMap::new();
+        map.insert(account_id.to_string(), count);
+        guard.apply_seed(beijing_day(now_ms), provider, map);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCapGuard {
+    fn drop(&mut self) {
+        *TEST_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *db_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+        *tracker().lock().unwrap_or_else(|e| e.into_inner()) =
+            DailyCapTracker::new(logging::now_ms());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::core::account_store::AccountStore;
+    use crate::server::core::auth::AuthService;
+    use crate::server::core::upstream::route_context::RequestRouting;
+    use crate::server::core::upstream::{rotate, scheduler_bridge, UpstreamService};
+    use crate::server::db::schema;
+    use crate::server::request_stats::{NewRequestEntry, RequestStats, Retention};
+    use chrono::{FixedOffset, TimeZone};
+    use serde_json::json;
+
+    fn bj_ms(y: i32, m: u32, d: u32, hh: u32, mm: u32, ss: u32, millis: u32) -> i64 {
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let dt = tz
+            .with_ymd_and_hms(y, m, d, hh, mm, ss)
+            .single()
+            .unwrap();
+        dt.timestamp_millis() + i64::from(millis)
+    }
+
+    #[test]
+    fn parse_kv_handles_default_zero_number_string_and_provider_map() {
+        assert!(!DailyCapConfig::parse_kv_value(None).is_active());
+        assert!(!DailyCapConfig::parse_kv_value(Some("null")).is_active());
+        assert!(!DailyCapConfig::parse_kv_value(Some("0")).is_active());
+        assert!(!DailyCapConfig::parse_kv_value(Some("-5")).is_active());
+        assert!(!DailyCapConfig::parse_kv_value(Some("invalid-json")).is_active());
+
+        let scalar = DailyCapConfig::parse_kv_value(Some("300"));
+        assert_eq!(scalar.cap_for("officeace"), 300);
+        assert_eq!(scalar.cap_for("loomy"), 0);
+
+        let str_num = DailyCapConfig::parse_kv_value(Some("\"250\""));
+        assert_eq!(str_num.cap_for("officeace"), 250);
+
+        let obj = DailyCapConfig::parse_kv_value(Some(r#"{"OfficeAce":300,"loomy":0,"codearts":"120"}"#));
+        assert_eq!(obj.cap_for("officeace"), 300);
+        assert_eq!(obj.cap_for("loomy"), 0);
+        assert_eq!(obj.cap_for("codearts"), 120);
+    }
+
+    #[test]
+    fn u1_cap_blocks_at_threshold_and_recovers_at_beijing_midnight() {
+        let before_midnight = bj_ms(2026, 12, 1, 23, 59, 59, 999);
+        let at_midnight = bj_ms(2026, 12, 2, 0, 0, 0, 0);
+        let cfg = DailyCapConfig::parse_kv_value(Some("3"));
+        let mut t = DailyCapTracker::new(before_midnight);
+
+        for i in 0..2 {
+            t.note_settled_success("officeace", "oa-1", before_midnight - 1000 + i, before_midnight);
+            assert!(!t.is_capped(&cfg, "officeace", "oa-1", before_midnight));
+        }
+        t.note_settled_success("officeace", "oa-1", before_midnight - 10, before_midnight);
+        assert!(t.is_capped(&cfg, "officeace", "oa-1", before_midnight));
+
+        // 昨日发起、零点后才结算的请求，不得污染新的一天
+        t.note_settled_success("officeace", "oa-1", before_midnight, at_midnight);
+        assert_eq!(t.count_of("officeace", "oa-1", at_midnight), 0);
+        assert!(!t.is_capped(&cfg, "officeace", "oa-1", at_midnight));
+    }
+
+    #[test]
+    fn u1_db_seed_counts_only_today_beijing_settled_successes_and_kv_hot_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("u1-seed.db")).unwrap();
+
+        let t_today = bj_ms(2026, 12, 1, 14, 0, 0, 0);
+        let t_yesterday = bj_ms(2026, 11, 30, 23, 59, 59, 999);
+        let stats = RequestStats::with_db(Some(db.clone()), Retention::default);
+
+        let make = |id: &str, ts: i64, acc: &str, status: i64, err: Option<&str>, is_test: bool| {
+            let mut e = NewRequestEntry::new("glm-5.3", status);
+            e.id = id.to_string();
+            e.ts = Some(ts);
+            e.provider = Some("officeace".to_string());
+            e.account_id = acc.to_string();
+            e.error = err.map(str::to_string);
+            e.is_test = is_test;
+            e
+        };
+        // 计入：今日 2 条真实 2xx 无 error
+        stats.record(make("r1", t_today, "oa-a", 200, None, false));
+        stats.record(make("r2", t_today + 1000, "oa-a", 200, None, false));
+        // 不计入：昨日、流式中途报错、500、测试流量、非 officeace
+        stats.record(make("r3", t_yesterday, "oa-a", 200, None, false));
+        stats.record(make("r4", t_today + 2000, "oa-a", 200, Some("stream aborted"), false));
+        stats.record(make("r5", t_today + 3000, "oa-a", 500, Some("upstream 500"), false));
+        stats.record(make("r6", t_today + 4000, "oa-a", 200, None, true));
+
+        let mut other = make("r7", t_today + 5000, "lm-1", 200, None, false);
+        other.provider = Some("loomy".to_string());
+        stats.record(other);
+
+        // 先测 kv 未配置：关闭状态
+        let _guard = TestCapGuard::with_db(Some(db.clone()), t_today);
+        assert!(!current_config(t_today).is_active());
+
+        // 写入 kv officeaceDailyCap=2（并验证配置 write_conn 不会误删它）
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv(key, value) VALUES (?1, '2')",
+                rusqlite::params![KEY_OFFICEACE_DAILY_CAP],
+            )
+            .unwrap();
+            let raw = json!({"someConfig": 1}).as_object().unwrap().clone();
+            crate::server::config::sql::write_conn(conn, &raw).unwrap();
+        });
+
+        // 经过 5s TTL 热读生效，且种子聚合精确得出 oa-a=2
+        let t_check = t_today + KV_REFRESH_INTERVAL_MS + 100;
+        let oa_a = json!({"id": "oa-a", "provider": "officeace", "enabled": true});
+        let oa_b = json!({"id": "oa-b", "provider": "officeace", "enabled": true});
+        assert!(is_account_capped(&oa_a, t_check));
+        assert!(!is_account_capped(&oa_b, t_check));
+        assert!(schema::is_reserved(KEY_OFFICEACE_DAILY_CAP));
+    }
+
+    #[test]
+    fn u1_record_with_limiter_increments_live_once_per_terminal_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("u1-live.db")).unwrap();
+        let now = logging::now_ms();
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv(key, value) VALUES (?1, '2')",
+                rusqlite::params![KEY_OFFICEACE_DAILY_CAP],
+            )
+            .unwrap();
+        });
+        let _guard = TestCapGuard::with_db(Some(db.clone()), now);
+        let stats = RequestStats::with_db(Some(db), Retention::default);
+
+        let make = |id: &str, status: i64, err: Option<&str>, is_test: bool| {
+            let mut e = NewRequestEntry::new("glm-5.3", status);
+            e.id = id.to_string();
+            e.ts = Some(now);
+            e.provider = Some("officeace".to_string());
+            e.account_id = "oa-live".to_string();
+            e.error = err.map(str::to_string);
+            e.is_test = is_test;
+            e
+        };
+        // 第 1 条真实成功 + 对同一请求 ID 的重复收尾调用 + 非成功请求 → 只计 1 次
+        stats.record(make("live-1", 200, None, false));
+        stats.record(make("live-1", 200, None, false));
+        stats.record(make("live-err", 500, Some("upstream 500"), false));
+        stats.record(make("live-stream-err", 200, Some("aborted"), false));
+        stats.record(make("live-test", 200, None, true));
+
+        let acc = json!({"id": "oa-live", "provider": "officeace", "enabled": true});
+        assert!(!is_account_capped(&acc, now), "only 1 unique settled success should not hit cap 2");
+
+        // 第 2 条真实成功 → 达到日上限 2，立即拦截
+        stats.record(make("live-2", 200, None, false));
+        assert!(is_account_capped(&acc, now), "2nd unique settled success must trigger cap 2");
+    }
+
+    fn setup_store_with_accounts(accounts: &[(&str, &str, i64, bool)]) -> (tempfile::TempDir, UpstreamService) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("u1-route.db")).unwrap();
+        let store = AccountStore::with_db(Some(db));
+        for &(id_hint, provider, priority, enabled) in accounts {
+            let added = store
+                .plugin_upsert_account(
+                    id_hint,
+                    provider,
+                    id_hint,
+                    &json!({ "uid": id_hint, "accessToken": format!("at-{id_hint}") }),
+                    &json!({ "nickname": id_hint }),
+                    false,
+                )
+                .unwrap();
+            let real_id = added["id"].as_str().unwrap().to_string();
+            store
+                .update_account(&real_id, &json!({ "priority": priority, "enabled": enabled }))
+                .unwrap();
+        }
+        let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+        (dir, service)
+    }
+
+    fn test_routing(service: &UpstreamService, model: &str) -> RequestRouting {
+        let mut cfg = RequestRouting::capture_request(model, &service.store, &json!({}), None, true).unwrap();
+        cfg.settings.sticky = crate::server::config::StickyMode::Session;
+        cfg.settings.strategy = crate::server::config::RouteStrategy::Order;
+        cfg
+    }
+
+    #[test]
+    fn u1_acceptance_zero_fallback_and_sticky_behavior_across_fast_and_legacy() {
+        let _vis = crate::server::core::account_store::store_view::TestVisibleProvidersGuard::allow(&["officeace"]);
+        let now = logging::now_ms();
+        let (_dir, service) = setup_store_with_accounts(&[
+            ("oa-1", "officeace", 10, true),
+            ("oa-2", "officeace", 20, true),
+        ]);
+        let snapshot = service.store.routing_snapshot();
+        let oa_ids: Vec<String> = snapshot
+            .by_provider
+            .get("officeace")
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect();
+        let oa1 = oa_ids[0].clone();
+        let oa2 = oa_ids[1].clone();
+
+        let keys = routing::CooldownKeys::new("glm-5.3");
+        let routing_cfg = test_routing(&service, "glm-5.3");
+
+        // 1) 上限=0（关闭）：行为与现状一致，正常选中优先级最小的 oa-1
+        {
+            let _guard = TestCapGuard::new(Some(DailyCapConfig::parse_kv_value(Some("0"))), now);
+            let fast = scheduler_bridge::try_select_fast(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-1",
+                &routing_cfg,
+            )
+            .expect("fast path should handle")
+            .expect("cap=0 should pick oa");
+            assert_eq!(fast.0.provider, "officeace");
+            drop(fast.1);
+
+            let legacy = rotate::select_target_account_sync(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-1",
+                &routing_cfg,
+            )
+            .expect("legacy cap=0 should pick oa");
+            assert_eq!(legacy.provider, "officeace");
+        }
+
+        // 2) sticky 迁移 + 未受限会话照常粘滞 + 全部达上限 0 次出现 officeace（无回退）
+        {
+            let guard = TestCapGuard::new(Some(DailyCapConfig::parse_kv_value(Some("300"))), now);
+            // 先让 sess-a 粘住 oa1、sess-b 粘住 oa2
+            service.scheduler.ensure_synced(&service.store, now);
+            service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+                node_id: oa1.clone(),
+                model: "glm-5.3".into(),
+                sticky_key: "sess-a".into(),
+                sticky_ttl_ms: 3_600_000,
+                kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                    ttft_ms: Some(100),
+                    total_ms: 200,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: now,
+            });
+            service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+                node_id: oa2.clone(),
+                model: "glm-5.3".into(),
+                sticky_key: "sess-b".into(),
+                sticky_ttl_ms: 3_600_000,
+                kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                    ttft_ms: Some(100),
+                    total_ms: 200,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: now,
+            });
+            service.route.sticky_bind("sess-a", "glm-5.3", &oa1, "header", now, 3_600_000, service.route.sticky_generation());
+            service.route.sticky_bind("sess-b", "glm-5.3", &oa2, "header", now, 3_600_000, service.route.sticky_generation());
+
+            // 仅 oa1 达上限 300
+            guard.seed_count("officeace", &oa1, 300, now);
+
+            // sess-a（原粘住 oa1）自动改钉到剩余候选 oa2
+            let (target_a, lease_a) = scheduler_bridge::try_select_fast(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-a",
+                &routing_cfg,
+            )
+            .unwrap()
+            .expect("should migrate to oa2");
+            assert_eq!(target_a.account_id.as_deref(), Some(oa2.as_str()));
+            drop(lease_a);
+
+            // sess-b（原粘住 oa2）仍然 sticky 命中 oa2
+            let (target_b, lease_b) = scheduler_bridge::try_select_fast(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-b",
+                &routing_cfg,
+            )
+            .unwrap()
+            .expect("sess-b should keep sticky oa2");
+            assert_eq!(target_b.account_id.as_deref(), Some(oa2.as_str()));
+            assert_eq!(target_b.decision.as_ref().and_then(|d| d.get("stickyHit")).and_then(Value::as_bool), Some(true));
+            drop(lease_b);
+
+            // legacy 路径也同样把 sess-a 改钉到 oa2
+            let legacy_a = rotate::select_target_account_sync(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-a",
+                &routing_cfg,
+            )
+            .expect("legacy should migrate to oa2");
+            assert_eq!(legacy_a.account_id.as_deref(), Some(oa2.as_str()));
+
+            // 全部 officeace 账号都达上限：选号结果中 officeace 出现次数 = 0（必须走失败路径，绝不回退）
+            guard.seed_count("officeace", &oa2, 300, now);
+            let fast_all_capped = scheduler_bridge::try_select_fast(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-b",
+                &routing_cfg,
+            )
+            .expect("fast path must return explicit 503 instead of falling back");
+            let fast_err = fast_all_capped.err().expect("must fail when all officeace capped");
+            assert_eq!(fast_err.status_code, 503);
+            assert_eq!(fast_err.code.as_deref(), Some("daily_cap_reached"));
+
+            let legacy_all_capped = rotate::select_target_account_sync(
+                &service,
+                &["officeace"],
+                &keys,
+                &[],
+                None,
+                "sess-b",
+                &routing_cfg,
+            );
+            let legacy_err = legacy_all_capped.err().expect("legacy must fail with zero fallback");
+            assert_eq!(legacy_err.status_code, 503);
+            assert_eq!(legacy_err.code.as_deref(), Some("daily_cap_reached"));
+        }
+    }
+
+    #[test]
+    fn u1_all_officeace_capped_falls_over_to_loomy_and_zero_fallback_when_loomy_unavailable() {
+        let _vis = crate::server::core::account_store::store_view::TestVisibleProvidersGuard::allow(&[
+            "officeace",
+            "loomy",
+        ]);
+        let now = logging::now_ms();
+        let (_dir, service) = setup_store_with_accounts(&[
+            ("oa-1", "officeace", 10, true),
+            ("lm-1", "loomy", 20, true),
+        ]);
+        let snapshot = service.store.routing_snapshot();
+        let oa1 = snapshot.by_provider.get("officeace").unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let lm1 = snapshot.by_provider.get("loomy").unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let keys = routing::CooldownKeys::new("glm-5.3");
+        let routing_cfg = test_routing(&service, "glm-5.3");
+        let guard = TestCapGuard::new(Some(DailyCapConfig::parse_kv_value(Some("300"))), now);
+        guard.seed_count("officeace", &oa1, 300, now);
+
+        // oa-1 达上限，连续多次请求在 fast 与 legacy 两条路径上均只切到 loomy，officeace 出现 0 次
+        for idx in 0..5 {
+            let sess = format!("sess-mix-{idx}");
+            let (fast, lease) = scheduler_bridge::try_select_fast(
+                &service,
+                &["officeace", "loomy"],
+                &keys,
+                &[],
+                None,
+                &sess,
+                &routing_cfg,
+            )
+            .unwrap()
+            .expect("should pick loomy");
+            assert_eq!(fast.provider, "loomy");
+            assert_eq!(fast.account_id.as_deref(), Some(lm1.as_str()));
+            drop(lease);
+
+            let legacy = rotate::select_target_account_sync(
+                &service,
+                &["officeace", "loomy"],
+                &keys,
+                &[],
+                None,
+                &sess,
+                &routing_cfg,
+            )
+            .expect("legacy should pick loomy");
+            assert_eq!(legacy.provider, "loomy");
+            assert_eq!(legacy.account_id.as_deref(), Some(lm1.as_str()));
+        }
+
+        // 把 loomy 也禁用：绝不放行已达上限的 officeace，必须显式 503
+        service.store.update_account(&lm1, &json!({ "enabled": false })).unwrap();
+        let fast_err = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[],
+            None,
+            "sess-none",
+            &routing_cfg,
+        )
+        .expect("fast path must return explicit 503")
+        .err()
+        .expect("must fail when only capped officeace remains enabled");
+        assert_eq!(fast_err.status_code, 503);
+        assert_eq!(fast_err.code.as_deref(), Some("daily_cap_reached"));
+
+        let legacy_err = rotate::select_target_account_sync(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[],
+            None,
+            "sess-none",
+            &routing_cfg,
+        )
+        .err()
+        .expect("legacy must fail with zero fallback");
+        assert_eq!(legacy_err.status_code, 503);
+        assert_eq!(legacy_err.code.as_deref(), Some("daily_cap_reached"));
+    }
+}

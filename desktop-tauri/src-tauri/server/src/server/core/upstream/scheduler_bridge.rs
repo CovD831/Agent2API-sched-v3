@@ -375,7 +375,25 @@ pub(super) fn try_select_fast(
         ungated
     };
 
-    let route_excluded = request_routing.excluded_set.as_deref();
+    let daily_capped = super::officeace_daily_cap::capped_account_ids_for_providers(
+        &snapshot,
+        &active_providers,
+        now,
+    );
+    let merged_route_excluded: Option<std::collections::HashSet<String>> = if daily_capped.is_empty() {
+        None
+    } else {
+        let mut merged = request_routing
+            .excluded_set
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        merged.extend(daily_capped.iter().cloned());
+        Some(merged)
+    };
+    let route_excluded = merged_route_excluded
+        .as_ref()
+        .or(request_routing.excluded_set.as_deref());
 
     let settings = request_routing.settings;
     let sticky_ttl_ms = routing::sticky_ttl_ms(settings.sticky);
@@ -566,12 +584,55 @@ pub(super) fn try_select_fast(
                 .with_code("quota_band_exhausted")));
             }
             Err(RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined | RejectReason::PinnedMismatch) => {
+                if all_enabled_accounts_daily_capped(
+                    &snapshot,
+                    &active_providers,
+                    &daily_capped,
+                    request_routing.excluded_set.as_deref(),
+                ) {
+                    return Some(Err(super::officeace_daily_cap::daily_cap_error(
+                        daily_capped.len(),
+                    )));
+                }
                 // Fall back to legacy diagnostic formatter so exact 503 reason text (disabled vs limiter vs empty) is preserved
                 return None;
             }
         }
     }
     None
+}
+
+fn all_enabled_accounts_daily_capped(
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    active_providers: &[&str],
+    daily_capped: &std::collections::HashSet<String>,
+    base_excluded: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    if daily_capped.is_empty() {
+        return false;
+    }
+    let mut enabled_count = 0usize;
+    for &provider in active_providers {
+        let Some(list) = snapshot.by_provider.get(provider) else {
+            continue;
+        };
+        for acc in list {
+            if matches!(acc.get("enabled"), Some(Value::Bool(false))) {
+                continue;
+            }
+            let Some(id) = routing::account_id(acc) else {
+                continue;
+            };
+            if base_excluded.is_some_and(|set| set.contains(id)) {
+                continue;
+            }
+            enabled_count += 1;
+            if !daily_capped.contains(id) {
+                return false;
+            }
+        }
+    }
+    enabled_count > 0
 }
 
 fn is_single_account_limiter_blocked(account: &Value, wire_model: &str, now_ms: i64) -> bool {

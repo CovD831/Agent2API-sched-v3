@@ -248,6 +248,8 @@ pub fn pick_account_by_priority(
                 // 速率天花板（模块 3）：与 plan_route 同一谓词，暂时
                 // 跳过、不改状态（谓词自带 provider 生效范围判定）。
                 && !super::upstream::account_health::is_rate_capped(account, now)
+                // 单号自然日上限（U1）：达到今日成功配额后本轮过滤，次日北京零点恢复。
+                && !super::upstream::officeace_daily_cap::is_account_capped(account, now)
         })
         .cloned()
         .collect();
@@ -519,6 +521,8 @@ pub struct PlanMeta<'a> {
     /// 键，与 limiter_blocked 同口径。只是「这一分钟别再敲它」，
     /// 不落任何账号状态，窗口滑过自动回来）
     pub rate_capped: &'a std::collections::HashSet<String>,
+    /// 达到单号自然日上限（U1）的账号（以 attempt_key 为键，次日北京零点自动恢复）
+    pub daily_capped: &'a std::collections::HashSet<String>,
     /// 紧迫度表（模块 3；键＝账号 id，只有临期号进表，见
     /// [`UrgencyRank`]）。排序里是最弱的一层修饰：只把临期号往
     /// 前提，垫底 / 休息 / 熔断都压过它（见 plan_route 排序段）。
@@ -714,6 +718,13 @@ pub fn plan_route(
             blocked.push(entry(
                 "rate-capped",
                 "单号速率已达天花板（短时请求过密），暂时跳过，稍后自动回来".to_string(),
+            ));
+            continue;
+        }
+        if meta.daily_capped.contains(&candidate_id) {
+            blocked.push(entry(
+                "daily-cap",
+                "已达单号自然日请求上限，次日 00:00 (+08:00) 自动恢复".to_string(),
             ));
             continue;
         }
@@ -952,6 +963,7 @@ mod tests {
             open: empty_ids,
             limiter_blocked: empty_ids,
             rate_capped: empty_ids,
+            daily_capped: empty_ids,
             urgency: empty_urgency,
             cursor: None,
             provider_cursors: Some(cursors),
@@ -1103,6 +1115,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             rate_capped: &empty_ids,
+            daily_capped: &empty_ids,
             urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
@@ -1142,6 +1155,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             rate_capped: &empty_ids,
+            daily_capped: &empty_ids,
             urgency: &empty_urgency,
             cursor: None,
             provider_cursors: Some(&cursors),
@@ -1173,6 +1187,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             rate_capped: &empty_ids,
+            daily_capped: &empty_ids,
             urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
@@ -1224,6 +1239,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             rate_capped: &empty_ids,
+            daily_capped: &empty_ids,
             urgency: &empty_urgency,
             cursor: None,
             provider_cursors: Some(&cursors),
@@ -1262,6 +1278,7 @@ mod tests {
             open: &empty_ids,
             limiter_blocked: &empty_ids,
             rate_capped: &empty_ids,
+            daily_capped: &empty_ids,
             urgency: &empty_urgency,
             cursor: None,
             provider_cursors: None,
@@ -1288,6 +1305,7 @@ mod tests {
             open,
             limiter_blocked: ids,
             rate_capped,
+            daily_capped: ids,
             urgency,
             cursor: None,
             provider_cursors: None,
