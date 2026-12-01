@@ -394,17 +394,25 @@ pub(super) fn try_select_fast(
         &active_providers,
         now,
     );
-    let merged_route_excluded: Option<std::collections::HashSet<String>> = if daily_capped.is_empty() {
-        None
-    } else {
-        let mut merged = request_routing
-            .excluded_set
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
-        merged.extend(daily_capped.iter().cloned());
-        Some(merged)
-    };
+    let sleeping = super::account_sleep_shift::sleeping_account_ids_for_providers(
+        &snapshot,
+        &active_providers,
+        &daily_capped,
+        now,
+    );
+    let merged_route_excluded: Option<std::collections::HashSet<String>> =
+        if daily_capped.is_empty() && sleeping.is_empty() {
+            None
+        } else {
+            let mut merged = request_routing
+                .excluded_set
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            merged.extend(daily_capped.iter().cloned());
+            merged.extend(sleeping.iter().cloned());
+            Some(merged)
+        };
     let route_excluded = merged_route_excluded
         .as_ref()
         .or(request_routing.excluded_set.as_deref());

@@ -306,6 +306,26 @@ pub(super) fn select_target_account_sync(
             })
             .collect()
     };
+    // 确定性队列作息轮班：非指定单号场景下避开处于睡眠窗口的账号，安全底线已在模块内保障。
+    let sleeping_ids = if pinned.is_none() {
+        super::account_sleep_shift::sleeping_attempt_keys(
+            &candidates,
+            &daily_capped_ids,
+            now,
+        )
+    } else {
+        std::collections::HashSet::new()
+    };
+    let candidates: Vec<Value> = if sleeping_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                !sleeping_ids.contains(&crate::server::core::routing_groups::attempt_key(account))
+            })
+            .collect()
+    };
     // ── 策略与运行期状态快照（route_state.rs 的那份内存，读不改写）────
     // 粘性查找在这里顺手续了最近使用时刻 —— 「auto 档 5 分钟没往来就放手」
     // 的计时由它维持。
@@ -361,8 +381,22 @@ pub(super) fn select_target_account_sync(
     // 同一时机、按同一候选全集算出，下面两次 plan_route 共用一份。
     let rate_capped = super::account_health::rate_capped_ids(&accounts, now);
     let urgency = super::account_health::urgency_map(&accounts, now);
+    let active_accounts: std::borrow::Cow<'_, [Value]> = if sleeping_ids.is_empty() {
+        std::borrow::Cow::Borrowed(&accounts)
+    } else {
+        std::borrow::Cow::Owned(
+            accounts
+                .iter()
+                .filter(|account| {
+                    !sleeping_ids
+                        .contains(&crate::server::core::routing_groups::attempt_key(account))
+                })
+                .cloned()
+                .collect(),
+        )
+    };
     let mut plan = routing::plan_route(
-        &accounts, keys, &counts, tried_ids, now,
+        &active_accounts, keys, &counts, tried_ids, now,
         &routing::PlanMeta {
             strategy: settings.strategy,
             sunk: &snap.sunk,
@@ -385,7 +419,7 @@ pub(super) fn select_target_account_sync(
     if wants_rotation && snap.sticky_hit.is_some() && !sticky_first {
         (cursor, provider_cursors) = take_rotation();
         plan = routing::plan_route(
-            &accounts, keys, &counts, tried_ids, now,
+            &active_accounts, keys, &counts, tried_ids, now,
             &routing::PlanMeta {
                 strategy: settings.strategy,
                 sunk: &snap.sunk,
@@ -441,6 +475,11 @@ pub(super) fn select_target_account_sync(
         if !daily_capped_ids.is_empty() && enabled_total > 0 {
             return Err(super::officeace_daily_cap::daily_cap_error(
                 daily_capped_ids.len(),
+            ));
+        }
+        if !sleeping_ids.is_empty() && enabled_total > 0 {
+            return Err(super::account_sleep_shift::sleep_shift_error(
+                sleeping_ids.len(),
             ));
         }
         if !balance_blocked_ids.is_empty() && enabled_total > 0 {
@@ -532,6 +571,11 @@ pub(super) fn select_target_account_sync(
     if !daily_capped_ids.is_empty() {
         return Err(super::officeace_daily_cap::daily_cap_error(
             daily_capped_ids.len(),
+        ));
+    }
+    if !sleeping_ids.is_empty() {
+        return Err(super::account_sleep_shift::sleep_shift_error(
+            sleeping_ids.len(),
         ));
     }
     decision["picked"] = Value::String(String::new());
@@ -873,6 +917,24 @@ pub(super) fn pick_next_account(
     } else {
         std::collections::HashSet::new()
     };
+    let sleeping = if pinned.is_none() {
+        super::account_sleep_shift::sleeping_attempt_keys(&candidates, &daily_capped, now)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let plan_candidates: std::borrow::Cow<'_, [Value]> = if sleeping.is_empty() {
+        std::borrow::Cow::Borrowed(&candidates)
+    } else {
+        std::borrow::Cow::Owned(
+            candidates
+                .iter()
+                .filter(|account| {
+                    !sleeping.contains(&crate::server::core::routing_groups::attempt_key(account))
+                })
+                .cloned()
+                .collect(),
+        )
+    };
     let urgency = super::account_health::urgency_map(&candidates, now);
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
@@ -887,7 +949,7 @@ pub(super) fn pick_next_account(
         provider_cursors: None,
         sticky_account: None,
     };
-    let plan = routing::plan_route(&candidates, keys, &counts, tried_ids, now, &meta);
+    let plan = routing::plan_route(&plan_candidates, keys, &counts, tried_ids, now, &meta);
     plan.ordered.into_iter().next().map(|entry| entry.account)
 }
 

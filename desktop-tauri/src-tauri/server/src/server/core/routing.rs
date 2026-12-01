@@ -232,6 +232,10 @@ pub fn pick_account_by_priority(
     exclude_ids: &[String],
     now: i64,
 ) -> Option<Value> {
+    let sleeping_ids = super::upstream::account_sleep_shift::sleeping_account_ids_for_accounts(
+        accounts,
+        now,
+    );
     let mut candidates: Vec<Value> = accounts
         .iter()
         .filter(|account| {
@@ -239,6 +243,9 @@ pub fn pick_account_by_priority(
                 return false;
             };
             if exclude_ids.iter().any(|excluded| excluded == id) {
+                return false;
+            }
+            if sleeping_ids.contains(id) {
                 return false;
             }
             account_usability(account, keys, now).usable
