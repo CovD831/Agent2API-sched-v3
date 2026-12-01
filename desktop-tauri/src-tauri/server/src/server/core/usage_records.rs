@@ -57,6 +57,8 @@ pub struct BalanceFact {
     /// 最近一次成功查询的余额数字（与余额列同一口径）。`None` = 判不出
     /// （unlimited、无读数、形状不认）—— 跳过判定一律放行。
     pub remaining: Option<f64>,
+    /// 该账号是否显式声明为无限额度（`unlimited = true` 时不归为无余额读数）。
+    pub unlimited: bool,
 }
 
 fn facts_slot() -> &'static Mutex<HashMap<String, BalanceFact>> {
@@ -186,6 +188,35 @@ pub fn balance_facts() -> HashMap<String, BalanceFact> {
         .unwrap_or_default()
 }
 
+/// 账号最近一次已知余额读数是否为「无数值且非无限」（O(1) 内存查表，供 U1 v2 分层限额使用）。
+pub fn is_balance_untracked(account_id: &str) -> bool {
+    if account_id.is_empty() {
+        return false;
+    }
+    facts_slot()
+        .lock()
+        .map(|facts| {
+            facts
+                .get(account_id)
+                .is_some_and(|fact| fact.remaining.is_none() && !fact.unlimited)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn set_balance_fact_for_test(account_id: &str, fact: Option<BalanceFact>) {
+    if let Ok(mut slot) = facts_slot().lock() {
+        match fact {
+            Some(value) => {
+                slot.insert(account_id.to_string(), value);
+            }
+            None => {
+                slot.remove(account_id);
+            }
+        }
+    }
+}
+
 // ─── 写 ──────────────────────────────────────────────────────
 
 pub(crate) fn mark_attempt_in(db: &Db, cache: &cache::Cache, account_id: &str, now: i64) -> bool {
@@ -218,6 +249,18 @@ pub(crate) fn write_result_in(
     query_config: &str,
     request_id: &str,
 ) -> Option<(bool, Option<f64>)> {
+    write_result_with_fact_in(db, cache, account_id, outcome, query_config, request_id)
+        .map(|(ok, remaining, _)| (ok, remaining))
+}
+
+fn write_result_with_fact_in(
+    db: &Db,
+    cache: &cache::Cache,
+    account_id: &str,
+    outcome: &UsageOutcome,
+    query_config: &str,
+    request_id: &str,
+) -> Option<(bool, Option<f64>, bool)> {
     let now = logging::now_ms();
     // 闭包返回 `(是否成功, 成功时提出的数字, 更新后的单条记录, rev_before, rev_after)`：
     // 失败分支只写原因、保留旧数值（SQL 里就不碰 usage / remaining / last_success 三列）。
@@ -293,10 +336,11 @@ pub(crate) fn write_result_in(
     })
     .flatten();
     let (ok, remaining, updated, rev_before, rev_after) = written?;
+    let unlimited = updated.as_ref().is_some_and(|record| record.unlimited);
     if let Some(record) = updated {
         cache.note_updated_with(db, account_id, record, rev_before, rev_after);
     }
-    Some((ok, remaining))
+    Some((ok, remaining, unlimited))
 }
 
 /// 记一笔「尝试开始」（心跳路径在**发请求之前**调用，见模块头）。
@@ -310,38 +354,38 @@ pub fn mark_attempt(account_id: &str) {
 }
 
 /// 写入一次查询的结果（成功覆写数值，失败只写原因 —— 见模块头的取舍）。
-/// 内存事实表同步更新：成功且有数字 → 刷新；成功但判不出（unlimited / 形状不认）
-/// → 摘除（不能让一个过期的旧数字把账号永久挡在选路之外）。
+/// 内存事实表同步更新：保留 `remaining` 与 `unlimited`，供余额限额和 U1 v2 分层共用。
 pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str, request_id: &str) -> bool {
     let Some(db) = database() else { return false };
-    let written = write_result_in(&db, cache::global(), account_id, outcome, query_config, request_id);
+    let written = write_result_with_fact_in(&db, cache::global(), account_id, outcome, query_config, request_id);
     // 小浣熊加固 R4 喂入：每次余额刷新结果（成/败）喂进程内状态
     // 表——成功刷新该号的新鲜度时刻，全池滚动 15 分钟成功率跌破
     // 告警线时状态表记一条告警日志（只告警，不动路由）。
-    if let Some((ok, _)) = written {
+    if let Some((ok, _, _)) = written {
         crate::server::core::upstream::raccoon_guard_state::note_refresh_result(account_id, ok);
     }
-    if matches!(written, Some((true, _))) {
+    if matches!(written, Some((true, _, _))) {
         if let Some(usage) = &outcome.usage {
             crate::server::core::limiter::sources::note(account_id, usage, query_config);
             crate::server::core::account_order::note_usage(account_id, usage, query_config);
         }
     }
     match written {
-        // 成功且判出了数字 → 刷新事实
-        Some((true, Some(remaining))) => {
+        // 成功 → 同步写入数值与 unlimited（remaining=None 时余额阈值跳过仍放行，同时保留无余额事实）
+        Some((true, remaining, unlimited)) => {
             if let Ok(mut facts) = facts_slot().lock() {
-                facts.insert(account_id.to_string(), BalanceFact { remaining: Some(remaining) });
+                facts.insert(account_id.to_string(), BalanceFact { remaining, unlimited });
             }
         }
-        // 成功但判不出 → 摘除旧事实（unlimited / 形状变化后不再被旧数字挡路）
-        Some((true, None)) => {
+        // 失败（或库不可用）→ 保留上次成功数字；尚无记录则登记为 (remaining: None, unlimited: false)
+        Some((false, _, _)) => {
             if let Ok(mut facts) = facts_slot().lock() {
-                facts.remove(account_id);
+                facts
+                    .entry(account_id.to_string())
+                    .or_insert(BalanceFact { remaining: None, unlimited: false });
             }
         }
-        // 失败（或库不可用）→ 事实保持不动（上次成功的数字继续生效，见模块头）
-        _ => {}
+        None => {}
     }
     written.is_some()
 }
@@ -631,11 +675,14 @@ pub(crate) fn reload_facts() {
     crate::server::core::account_order::reload_usage(&records);
     let facts: HashMap<String, BalanceFact> = records
         .into_iter()
-        .filter(|(_, record)| record.usage.is_some())
-        .filter_map(|(id, record)| {
-            record
-                .remaining
-                .map(|remaining| (id, BalanceFact { remaining: Some(remaining) }))
+        .map(|(id, record)| {
+            (
+                id,
+                BalanceFact {
+                    remaining: record.remaining,
+                    unlimited: record.unlimited,
+                },
+            )
         })
         .collect();
     if let Ok(mut slot) = facts_slot().lock() {

@@ -86,10 +86,15 @@ impl RequestStats {
                 && !record.account_id.is_empty()
                 && !record.provider.is_empty()
             {
-                crate::server::core::upstream::officeace_daily_cap::note_settled_success(
+                let used_tokens = record
+                    .total_tokens
+                    .max(record.prompt_tokens.saturating_add(record.completion_tokens))
+                    .max(0) as u64;
+                crate::server::core::upstream::officeace_daily_cap::note_settled_usage(
                     &record.provider,
                     &record.account_id,
                     record.ts,
+                    used_tokens,
                 );
             }
             self.filters_cache.note_written(
