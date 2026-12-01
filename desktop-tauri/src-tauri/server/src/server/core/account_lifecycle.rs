@@ -399,13 +399,7 @@ pub fn transition_patch(
 }
 
 fn find_account(store: &AccountStore, id: &str) -> Option<Value> {
-    let snapshot = store.list_accounts();
-    snapshot
-        .get("accounts")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|account| account.get("id").and_then(Value::as_str) == Some(id))
-        .cloned()
+    store.lifecycle_account_by_id(id)
 }
 
 /// 执行一次状态迁移：校验合法性 → 落盘 → 记日志。非法迁移返回 Err
@@ -876,8 +870,8 @@ async fn verify_one(store: &AccountStore, account: &Value, now: i64) -> Value {
 }
 
 /// 周期复验主入口（`scheduled_tasks` 的 `lifecycleReverify` 调用）：
-/// 先评估到期试探，再对到期的停用/隔离号逐个验活，最后处理到期
-/// 冷却（模块 3 接线）。返回逐号结果。
+/// 先评估到期试探，再处理到期冷却（纯本地快速恢复，不被慢刷新阻塞），
+/// 最后对到期的停用/隔离号逐个验活（模块 4）。返回逐号结果。
 pub async fn run_due_reverify(store: &AccountStore) -> Vec<Value> {
     let now = logging::now_ms();
     let mut results: Vec<Value> = Vec::new();
@@ -900,43 +894,13 @@ pub async fn run_due_reverify(store: &AccountStore) -> Vec<Value> {
         results.push(evaluate_probation(store, account, now));
     }
 
-    // B. 到期验活：重新取快照（A 已改动部分账号状态），逐号在锁外
-    // await refresh；本轮上限 MAX_VERIFY_PER_RUN，超出的留下轮。
-    let snapshot = store.list_accounts();
-    let accounts: Vec<Value> = snapshot
-        .get("accounts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut verified = 0usize;
-    for account in &accounts {
-        if verified >= MAX_VERIFY_PER_RUN {
-            break;
-        }
-        let (state, _) = state_of(account);
-        if !matches!(state, LifecycleState::Quarantined | LifecycleState::Disabled) {
-            continue;
-        }
-        // 准入（一期定版）：无真 refresh 续期路的 provider 不进验活
-        // ——不调 refresh、不记验死、不动状态，也不占本轮上限。
-        // raccoon 在此被排除（名单见 REVERIFY_PROVIDERS）。
-        if !reverify_admitted(&provider_of(account)) {
-            continue;
-        }
-        // 无 nextVerifyAt（=0）视为到期：历史存量第一轮即被接管。
-        if i64_field(account, "lifecycleNextVerifyAt") > now {
-            continue;
-        }
-        verified += 1;
-        results.push(verify_one(store, account, now).await);
-    }
-
-    // C. 冷却到期（模块 3）：重新取快照（A/B 已改动部分账号）。
+    // B. 冷却到期（模块 3）：纯本地迁移，不依赖外部网络。排在验活循环之前，
+    // 确保慢首字冷却到期的账号即使存量验活很慢也能准时进试探观察。
     // cooled 的凭据没有问题、只是慢——到期直接转 Reverify 进试探
     // 档小流量观察（transition_patch 会置 enabled=true 并开试探
     // 窗），之后的转正/退回由 A 段的既有试探评估接管，本段不另
     // 建第二套复出逻辑。无排期的 cooled 不处理（见 cooled_due）。
-    // 本段独立计数、不占 B 段的验活上限：它不打上游 refresh，
+    // 本段独立计数、不占验活上限：它不打上游 refresh，
     // 没有「把上游打热」的风险。
     let snapshot = store.list_accounts();
     let accounts: Vec<Value> = snapshot
@@ -965,6 +929,37 @@ pub async fn run_due_reverify(store: &AccountStore) -> Vec<Value> {
             Ok(_) => result(&id, &provider, STATUS_PROBATION, None),
             Err(error) => result(&id, &provider, STATUS_FAILED, Some(error)),
         });
+    }
+
+    // C. 到期验活：重新取快照（A/B 已改动部分账号状态），逐号在锁外
+    // await refresh；本轮上限 MAX_VERIFY_PER_RUN，超出的留下轮。
+    let snapshot = store.list_accounts();
+    let accounts: Vec<Value> = snapshot
+        .get("accounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut verified = 0usize;
+    for account in &accounts {
+        if verified >= MAX_VERIFY_PER_RUN {
+            break;
+        }
+        let (state, _) = state_of(account);
+        if !matches!(state, LifecycleState::Quarantined | LifecycleState::Disabled) {
+            continue;
+        }
+        // 准入（一期定版）：无真 refresh 续期路的 provider 不进验活
+        // ——不调 refresh、不记验死、不动状态，也不占本轮上限。
+        // raccoon 在此被排除（名单见 REVERIFY_PROVIDERS）。
+        if !reverify_admitted(&provider_of(account)) {
+            continue;
+        }
+        // 无 nextVerifyAt（=0）视为到期：历史存量第一轮即被接管。
+        if i64_field(account, "lifecycleNextVerifyAt") > now {
+            continue;
+        }
+        verified += 1;
+        results.push(verify_one(store, account, now).await);
     }
 
     if !results.is_empty() {
@@ -1382,5 +1377,170 @@ mod tests {
         let text = summarize_reverify(&results);
         assert!(text.contains("转正 1"), "{text}");
         assert!(text.contains("退役 1"), "{text}");
+    }
+
+    // ── SQLite 持久化往返（AccountStore + 选路视图）──────────────
+
+    #[test]
+    fn lifecycle_cooldown_and_quarantine_persist_and_recover_through_sqlite() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::lifecycle_cooldown_and_quarantine_persist_and_recover_through_sqlite"
+            ),
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::server::db::Db::open(&dir.path().join("lifecycle.db")).unwrap();
+                crate::server::config::init(Some(db.clone()));
+                crate::server::core::task_state::install(Some(db.clone()));
+                let store = AccountStore::with_db(Some(db));
+
+                let added_cooled = store
+                    .add_loomy_account(&json!({ "userId": "u-cool", "session": "sess-cool" }), Some("LoomyCool"))
+                    .unwrap();
+                let cooled_id = added_cooled["id"].as_str().unwrap().to_string();
+
+                let added_event = store
+                    .add_loomy_account(&json!({ "userId": "u-evt", "session": "sess-evt" }), Some("LoomyEvt"))
+                    .unwrap();
+                let evt_id = added_event["id"].as_str().unwrap().to_string();
+
+                let added_quar = store
+                    .add_custom_account("custom-p1", &json!({"apiKey": "sk-quar"}), Some("CustomQuar"))
+                    .unwrap();
+                let quar_id = added_quar.account["id"].as_str().unwrap().to_string();
+
+                let now = logging::now_ms();
+
+                // 1) Active -> Cooled 写库并从 list_accounts / route_account / lifecycle_account_by_id 完整读出
+                let mut extra = Map::new();
+                extra.insert("enabled".to_string(), json!(false));
+                extra.insert("lifecycleNextVerifyAt".to_string(), json!(now - 10_000));
+                apply_transition_ex(
+                    &store,
+                    &cooled_id,
+                    LifecycleState::Cooled,
+                    REASON_SLOW_RESPONSE,
+                    "测试慢首字冷却",
+                    now - 60_000,
+                    extra,
+                )
+                .unwrap();
+
+                let via_lookup = store.lifecycle_account_by_id(&cooled_id).unwrap();
+                assert_eq!(via_lookup["enabled"], json!(false));
+                assert_eq!(via_lookup["lifecycleState"], json!("cooled"));
+                assert_eq!(via_lookup["lifecycleNextVerifyAt"], json!(now - 10_000));
+                assert!(cooled_due(&via_lookup, now));
+
+                let via_route = store.route_account(&cooled_id).unwrap();
+                assert_eq!(via_route["lifecycleState"], json!("cooled"));
+                assert_eq!(via_route["lifecycleNextVerifyAt"], json!(now - 10_000));
+
+                let list = store.list_accounts();
+                let via_list = list["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["id"] == cooled_id)
+                    .unwrap();
+                assert_eq!(via_list["lifecycleState"], json!("cooled"));
+
+                // 2) record_event 仅写生命周期字段（不改 enabled）：必须真正落库且顺延下次复验，防止下轮立刻复验
+                apply_transition_ex(
+                    &store,
+                    &evt_id,
+                    LifecycleState::Disabled,
+                    REASON_VERIFY_FAILED,
+                    "初始停用",
+                    now - 10_000,
+                    Map::new(),
+                )
+                .unwrap();
+                let future_verify_at = now + 24 * 60 * 60_000;
+                let mut updates = Map::new();
+                updates.insert("lifecycleVerifyFailures".to_string(), json!(2));
+                updates.insert("lifecycleNextVerifyAt".to_string(), json!(future_verify_at));
+                record_event(
+                    &store,
+                    &evt_id,
+                    REASON_VERIFY_FAILED,
+                    "复验失败退避",
+                    now,
+                    updates,
+                )
+                .unwrap();
+                let evt_acc = store.lifecycle_account_by_id(&evt_id).unwrap();
+                assert_eq!(evt_acc["enabled"], json!(false));
+                assert_eq!(evt_acc["lifecycleState"], json!("disabled"));
+                assert_eq!(evt_acc["lifecycleVerifyFailures"], json!(2));
+                assert_eq!(evt_acc["lifecycleNextVerifyAt"], json!(future_verify_at));
+
+                // 3) model_gate::quarantine_patch 落库保留 quarantined + spark_substitution
+                let quar_patch = Value::Object(
+                    crate::server::core::upstream::model_gate::quarantine_patch(
+                        &crate::server::core::upstream::model_gate::QuarantineDecision {
+                            substitutions: 5,
+                            total: 8,
+                        },
+                        now,
+                    ),
+                );
+                store.update_account(&quar_id, &quar_patch).unwrap();
+                let quar_acc = store.lifecycle_account_by_id(&quar_id).unwrap();
+                assert_eq!(quar_acc["enabled"], json!(false));
+                assert_eq!(quar_acc["lifecycleState"], json!("quarantined"));
+                assert_eq!(quar_acc["lifecycleReasonCode"], json!(REASON_SPARK_SUBSTITUTION));
+
+                // 4) run_due_reverify 将到期的 Cooled 自动转成 Reverify (enabled=true)，并跳过 future_verify_at 的 evt_id
+                let results = tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(run_due_reverify(&store));
+                assert!(
+                    results.iter().any(|r| r["id"] == cooled_id && r["status"] == STATUS_PROBATION),
+                    "到期 cooled 应进入 reverify 试探: {results:?}"
+                );
+                assert!(
+                    !results.iter().any(|r| r["id"] == evt_id),
+                    "未来 nextVerifyAt 的 disabled 账号不应在本轮触发验活: {results:?}"
+                );
+                let recovered = store.lifecycle_account_by_id(&cooled_id).unwrap();
+                assert_eq!(recovered["enabled"], json!(true));
+                assert_eq!(recovered["lifecycleState"], json!("reverify"));
+                assert_eq!(recovered["lifecyclePrevState"], json!("cooled"));
+
+                // 5) 人工仅传 {"enabled": false/true} 必须同步更新 lifecycleState，避免 Reverify 复出或 Cooled 残留继续拦路
+                store.update_account(&cooled_id, &json!({ "enabled": false })).unwrap();
+                let manually_disabled = store.lifecycle_account_by_id(&cooled_id).unwrap();
+                assert_eq!(manually_disabled["enabled"], json!(false));
+                assert_eq!(manually_disabled["lifecycleState"], json!("disabled"));
+                assert_eq!(manually_disabled["lifecycleProbationUntil"], json!(0));
+
+                store.update_account(&evt_id, &json!({ "enabled": true })).unwrap();
+                let activated = store.lifecycle_account_by_id(&evt_id).unwrap();
+                assert_eq!(activated["lifecycleState"], json!("active"));
+                assert_eq!(activated["lifecycleNextVerifyAt"], json!(0));
+
+                let mut cool_again = Map::new();
+                cool_again.insert("enabled".to_string(), json!(false));
+                cool_again.insert("lifecycleNextVerifyAt".to_string(), json!(now + 3600_000));
+                apply_transition_ex(
+                    &store,
+                    &evt_id,
+                    LifecycleState::Cooled,
+                    REASON_SLOW_RESPONSE,
+                    "再次冷却",
+                    now,
+                    cool_again,
+                )
+                .unwrap();
+                store.update_account(&evt_id, &json!({ "enabled": true })).unwrap();
+                let manually_enabled = store.lifecycle_account_by_id(&evt_id).unwrap();
+                assert_eq!(manually_enabled["enabled"], json!(true));
+                assert_eq!(manually_enabled["lifecycleState"], json!("active"));
+                assert_eq!(manually_enabled["lifecycleNextVerifyAt"], json!(0));
+                assert_eq!(state_of(&manually_enabled).0, LifecycleState::Active);
+            },
+        );
     }
 }

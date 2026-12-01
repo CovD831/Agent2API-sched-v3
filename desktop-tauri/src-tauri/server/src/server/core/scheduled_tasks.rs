@@ -417,8 +417,26 @@ async fn run_backend(
         return Ok(crate::server::core::maintenance::summary(&detail));
     }
     if task.id == TASK_LIFECYCLE_REVERIFY {
+        let backoff = if manual {
+            task_state::ManualBackoff::Bypass
+        } else {
+            task_state::ManualBackoff::Respect
+        };
+        let interval = interval_ms(task);
+        let guard = match task_state::claim(&state_key(task.id), interval, manual, backoff, 1_000)? {
+            task_state::Claim::Acquired(guard) => guard,
+            task_state::Claim::Deferred(state) => {
+                return Err(if manual {
+                    state.waiting_message_bypassing()
+                } else {
+                    state.waiting_message()
+                });
+            }
+        };
         let results = crate::server::core::account_lifecycle::run_due_reverify(store).await;
-        return Ok(crate::server::core::account_lifecycle::summarize_reverify(&results));
+        let summary = crate::server::core::account_lifecycle::summarize_reverify(&results);
+        let _ = guard.finish(true, summary.clone(), None, 0, interval);
+        return Ok(summary);
     }
     if matches!(task.id, TASK_CREDENTIAL_MAINTENANCE | TASK_MODEL_REFRESH) {
         let detail = crate::server::core::maintenance::execute(
@@ -476,4 +494,47 @@ pub fn spawn(store: AccountStore, update: UpdateManager) {
             tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_reverify_updates_task_state_and_defers_immediate_rerun() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::lifecycle_reverify_updates_task_state_and_defers_immediate_rerun"
+            ),
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::server::db::Db::open(&dir.path().join("sched-tasks.db")).unwrap();
+                config::init(Some(db.clone()));
+                task_state::install(Some(db.clone()));
+                let store = AccountStore::with_db(Some(db));
+                let update = UpdateManager::new(dir.path().to_path_buf());
+                let task = find(TASK_LIFECYCLE_REVERIFY).expect("lifecycleReverify task must exist");
+
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let before = logging::now_ms();
+                let first = rt.block_on(run_backend(&store, &update, task, false));
+                assert!(first.is_ok(), "first scheduled run must succeed: {first:?}");
+
+                let recorded = task_state::read(&state_key(TASK_LIFECYCLE_REVERIFY))
+                    .expect("task_state should exist after lifecycleReverify");
+                assert!(recorded.last_run_at >= before);
+                assert!(recorded.last_success_at >= before);
+                assert!(
+                    recorded.next_run_at > before + 60_000,
+                    "next_run_at 应推后一个周期而不是停在启动时刻: {}",
+                    recorded.next_run_at
+                );
+                assert!(!recorded.running(), "完成后应释放运行占位");
+
+                let second = rt.block_on(run_backend(&store, &update, task, false));
+                assert!(second.is_err(), "未到周期的第二次非手动执行应被 task_state 拦下");
+            },
+        );
+    }
 }

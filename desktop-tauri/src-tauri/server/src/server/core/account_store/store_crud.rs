@@ -942,6 +942,152 @@ impl AccountStore {
             }
         }
 
+        let mut lifecycle_changed = false;
+        let mut next_lifecycle_state: Option<String> = None;
+
+        for key in [
+            "lifecycleState",
+            "lifecycleReasonCode",
+            "lifecycleReason",
+            "lifecyclePrevState",
+        ] {
+            if let Some(value) = patch.get(key) {
+                match value {
+                    Value::String(text) => {
+                        let next = Value::String(text.clone());
+                        if record.get(key) != Some(&next) {
+                            record.set(key, next);
+                            lifecycle_changed = true;
+                            if key == "lifecycleState" {
+                                next_lifecycle_state = Some(text.clone());
+                            }
+                        }
+                    }
+                    Value::Null => {
+                        if record.get(key).is_some() {
+                            record.remove(key);
+                            lifecycle_changed = true;
+                        }
+                    }
+                    _ => {
+                        return Err(AccountStoreError::bad_request(format!(
+                            "{key} 必须是字符串或 null"
+                        )));
+                    }
+                }
+            }
+        }
+
+        for key in [
+            "lifecycleAt",
+            "lifecycleNextVerifyAt",
+            "lifecycleVerifyFailures",
+            "lifecycleProbationUntil",
+        ] {
+            if let Some(value) = patch.get(key) {
+                match value {
+                    Value::Null => {
+                        if record.get(key).is_some() {
+                            record.remove(key);
+                            lifecycle_changed = true;
+                        }
+                    }
+                    _ => {
+                        let Some(num) = value.as_i64() else {
+                            return Err(AccountStoreError::bad_request(format!(
+                                "{key} 必须是整数"
+                            )));
+                        };
+                        let next = Value::from(num);
+                        if record.get(key) != Some(&next) {
+                            record.set(key, next);
+                            lifecycle_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(value) = patch.get("lifecycleProbationExtended") {
+            match value {
+                Value::Null => {
+                    if record.get("lifecycleProbationExtended").is_some() {
+                        record.remove("lifecycleProbationExtended");
+                        lifecycle_changed = true;
+                    }
+                }
+                _ => {
+                    let Some(flag) = value.as_bool() else {
+                        return Err(AccountStoreError::bad_request(
+                            "lifecycleProbationExtended 必须是布尔值",
+                        ));
+                    };
+                    let next = Value::Bool(flag);
+                    if record.get("lifecycleProbationExtended") != Some(&next) {
+                        record.set("lifecycleProbationExtended", next);
+                        lifecycle_changed = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(value) = patch.get("lifecycleHistory") {
+            match value {
+                Value::Null => {
+                    if record.get("lifecycleHistory").is_some() {
+                        record.remove("lifecycleHistory");
+                        lifecycle_changed = true;
+                    }
+                }
+                Value::Array(items) => {
+                    let limit = crate::server::core::account_lifecycle::HISTORY_LIMIT;
+                    let start = items.len().saturating_sub(limit);
+                    let next = Value::Array(items[start..].to_vec());
+                    if record.get("lifecycleHistory") != Some(&next) {
+                        record.set("lifecycleHistory", next);
+                        lifecycle_changed = true;
+                    }
+                }
+                _ => {
+                    return Err(AccountStoreError::bad_request(
+                        "lifecycleHistory 必须是数组",
+                    ));
+                }
+            }
+        }
+
+        if let Some(value) = patch.get("enabled").filter(|_| !patch.contains_key("lifecycleState")) {
+            let next = !matches!(value, Value::Bool(false));
+            let current_state = record.get("lifecycleState").and_then(Value::as_str);
+            if next
+                && matches!(
+                    current_state,
+                    Some("cooled" | "quarantined" | "quarantined_spark" | "disabled" | "retired")
+                )
+            {
+                record.set("lifecycleState", json!("active"));
+                record.set("lifecycleNextVerifyAt", json!(0));
+                record.set("lifecycleProbationUntil", json!(0));
+                record.set("lifecycleVerifyFailures", json!(0));
+                record.set("lifecycleProbationExtended", json!(false));
+                lifecycle_changed = true;
+                next_lifecycle_state = Some("active".to_string());
+            } else if !next && current_state == Some("reverify") {
+                record.set("lifecycleState", json!("disabled"));
+                record.set("lifecycleProbationUntil", json!(0));
+                lifecycle_changed = true;
+                next_lifecycle_state = Some("disabled".to_string());
+            }
+        }
+
+        if lifecycle_changed {
+            changes.push(if let Some(state) = next_lifecycle_state {
+                format!("生命周期 → {state}")
+            } else {
+                "生命周期记录已更新".to_string()
+            });
+        }
+
         Ok(changes)
     }
 

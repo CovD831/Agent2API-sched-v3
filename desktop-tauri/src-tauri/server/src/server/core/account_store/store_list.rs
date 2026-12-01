@@ -115,6 +115,7 @@ fn account_index(account: &Value) -> Value {
         "chatSupported", "edition", "editionLabel", "zcodePlan", "rateLimits", "routingCooldowns", "upstreamCooldownUntil", "upstreamBlockedReason",
         "claimPlans", "claimAt", "claimPlanId",
         "expiresAt", "tokenExpiresAt", "tokenExpireAt", "accessTokenExpiresAt", "hasAccessToken", "maxConcurrent",
+        "banned", "lifecycleState", "lifecycleReasonCode", "lifecycleReason", "lifecycleNextVerifyAt", "lifecycleProbationUntil",
     ] {
         if let Some(value) = account.get(key) { fields.insert(key.to_string(), value.clone()); }
     }

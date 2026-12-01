@@ -211,6 +211,13 @@ impl AccountStore {
     pub(crate) fn route_account(&self, id: &str) -> Option<Arc<Value>> {
         self.routing_snapshot().by_id.get(id).cloned()
     }
+
+    pub(crate) fn lifecycle_account_by_id(&self, id: &str) -> Option<Value> {
+        self.routing_snapshot_fresh()
+            .public_by_id
+            .get(id)
+            .map(|account| Value::clone(account.as_ref()))
+    }
 }
 
 fn fresh(cache: &SnapshotCache, revision: u64, metadata: u64, today_day: &str) -> Option<Arc<RoutingSnapshot>> {
@@ -239,6 +246,8 @@ fn route_account(account: &Value) -> Value {
         "displayName", "priority", "addedAt", "enabled", "hasCredentials", "nameCustom",
         "needsRelogin", "needsReloginReason", "allowRouteSkip", "maxConcurrent", "rateLimits", "routingCooldowns", "limiterGroups",
         "upstreamCooldownUntil", "zcodePlan", "pool", "quotaChannel", "pluginModelPermissions", "usageConfigKey",
+        "banned", "lifecycleState", "lifecycleReasonCode", "lifecycleNextVerifyAt",
+        "lifecycleProbationUntil", "lifecycleVerifyFailures", "lifecycleProbationExtended", "lifecyclePrevState",
     ] {
         if let Some(value) = account.get(key) { public.insert(key.to_string(), value.clone()); }
     }

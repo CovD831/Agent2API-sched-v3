@@ -616,7 +616,23 @@ impl AccountStore {
         };
         match shaped {
             Value::Object(mut fields) => {
-                for key in ["rateLimits", "routingCooldowns", "upstreamCooldownUntil", "upstreamBlockedReason"] {
+                for key in [
+                    "rateLimits",
+                    "routingCooldowns",
+                    "upstreamCooldownUntil",
+                    "upstreamBlockedReason",
+                    "banned",
+                    "lifecycleState",
+                    "lifecycleReasonCode",
+                    "lifecycleReason",
+                    "lifecycleAt",
+                    "lifecycleNextVerifyAt",
+                    "lifecycleVerifyFailures",
+                    "lifecycleProbationUntil",
+                    "lifecycleProbationExtended",
+                    "lifecyclePrevState",
+                    "lifecycleHistory",
+                ] {
                     if let Some(value) = record.get(key) { fields.insert(key.to_string(), value.clone()); }
                     else { fields.remove(key); }
                 }
