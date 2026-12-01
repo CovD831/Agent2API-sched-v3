@@ -364,6 +364,20 @@ pub(super) fn try_select_fast(
         return None;
     }
 
+    // 果办滚动占比闸门（U2）纵深防御：若仍含 officeace 且已超限则无条件剥离；
+    // 剥离后若无任何剩余提供商，必须立刻返回 503，绝不能把空的 allowed_providers 传给 llm-pool-scheduler（空=放行全池）。
+    let (scoped_providers, share_blocked_officeace) =
+        super::officeace_share_regulator::filter_active_providers(
+            keys.request_model(),
+            scoped_providers,
+            now,
+        );
+    if scoped_providers.is_empty() && share_blocked_officeace {
+        return Some(Err(super::officeace_share_regulator::share_capped_error(
+            keys.request_model(),
+        )));
+    }
+
     let ungated: Vec<&str> = scoped_providers
         .iter()
         .copied()

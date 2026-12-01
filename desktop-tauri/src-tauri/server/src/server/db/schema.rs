@@ -210,6 +210,9 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 果办紧急调度门控（U1 单号日上限）：由 core::upstream::officeace_daily_cap 直接
     // 按短 TTL 从 kv 表热读取；配置全量写回不得把它当成「已删掉的配置项」清掉。
     "officeaceDailyCap",
+    // 果办紧急调度门控（U2 滚动占比闸门）：由 core::upstream::officeace_share_regulator 直接
+    // 按短 TTL 从 kv 表热读取；配置全量写回不得把它当成「已删掉的配置项」清掉。
+    "officeaceShareTarget",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。

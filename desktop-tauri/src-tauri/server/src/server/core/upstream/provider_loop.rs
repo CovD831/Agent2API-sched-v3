@@ -666,6 +666,14 @@ pub(super) async fn forward_with_providers(
     } else {
         candidates
     };
+    // ── 果办（officeace）滚动窗口占比调节器（U2）────────────────
+    // 占比达到目标后无条件在选路前摘除 officeace，绝不放行回退；
+    // 无其余候选时显式返回 503（officeace_share_capped）。
+    let candidates = super::officeace_share_regulator::filter_providers(
+        &model,
+        candidates,
+        logging::now_ms(),
+    )?;
     // 候选链已是 id 空间（`route_for_forward` 的返回值，见 router 的模块头）：
     // 内置家与自定义家的 id 同列，自定义 id 直接透传给选路与分派。
     let provider_ids: Vec<&str> = candidates.iter().map(String::as_str).collect();

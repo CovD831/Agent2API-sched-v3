@@ -212,6 +212,22 @@ pub(super) fn select_target_account_sync(
     conv_key: &str,
     request_routing: &super::route_context::RequestRouting,
 ) -> Result<RouteTarget, GatewayError> {
+    let now_u2 = logging::now_ms();
+    let (effective_providers, share_blocked_officeace) = if pinned.is_none() {
+        super::officeace_share_regulator::filter_active_providers(
+            keys.request_model(),
+            providers.to_vec(),
+            now_u2,
+        )
+    } else {
+        (providers.to_vec(), false)
+    };
+    if effective_providers.is_empty() && share_blocked_officeace {
+        return Err(super::officeace_share_regulator::share_capped_error(
+            keys.request_model(),
+        ));
+    }
+    let providers = effective_providers.as_slice();
     let accounts = scoped_accounts(service, providers, keys.request_model(), pinned, Some(request_routing));
     if accounts.is_empty() && request_routing.strict_vision {
         return Err(GatewayError::with_status(503, "当前权限和路由范围内没有可用的图片处理账号；未回退默认登录态")
@@ -239,6 +255,11 @@ pub(super) fn select_target_account_sync(
         return Err(GatewayError::with_status(401,
             "指定账号不存在或不属于当前提供商；未回退到队首或默认登录态")
             .with_code("account_scope_mismatch"));
+    }
+    if accounts.is_empty() && share_blocked_officeace {
+        return Err(super::officeace_share_regulator::share_capped_error(
+            keys.request_model(),
+        ));
     }
     if accounts.is_empty() && pinned.is_none()
         && request_routing.profile.is_some()
@@ -819,6 +840,20 @@ pub(super) fn pick_next_account(
     if tried_ids.last().is_some_and(|last| !allows_route_skip(service, last)) {
         return None;
     }
+    let now_u2 = logging::now_ms();
+    let (effective_providers, _) = if pinned.is_none() {
+        super::officeace_share_regulator::filter_active_providers(
+            keys.request_model(),
+            providers.to_vec(),
+            now_u2,
+        )
+    } else {
+        (providers.to_vec(), false)
+    };
+    if effective_providers.is_empty() {
+        return None;
+    }
+    let providers = effective_providers.as_slice();
     let accounts = scoped_accounts(service, providers, keys.request_model(), pinned, Some(request_routing));
     // 换号顺延与第一级选路同一份候选剔除：被限制器拦下的账号不会在 429 之后
     // 被当作「下一个」重新塞进来

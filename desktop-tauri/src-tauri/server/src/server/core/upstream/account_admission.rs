@@ -29,6 +29,13 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                 let limit = target.account.as_ref().map(crate::server::core::routing::max_concurrent_of).unwrap_or(0);
                 if connection.try_rebind(target.account_id.clone(), limit) {
                     connection.set_scheduler_lease(lease);
+                    if pinned.is_none() && tried.is_empty() && target.account_id.is_some() {
+                        super::officeace_share_regulator::record_primary_pick(
+                            keys.request_model(),
+                            &target.provider,
+                            crate::server::logging::now_ms(),
+                        );
+                    }
                     return Ok(target);
                 }
                 drop(lease);

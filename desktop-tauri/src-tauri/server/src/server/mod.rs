@@ -405,6 +405,8 @@ impl ServerState {
         core::limiter::install(db.clone());
         // 果办（officeace）单号自然日上限（U1）：默认 0（关闭），由 kv.officeaceDailyCap 5s TTL 热读门控。
         core::upstream::officeace_daily_cap::install(db.clone());
+        // 果办（officeace）滚动窗口占比调节器（U2）：默认关闭，由 kv.officeaceShareTarget 5s TTL 热读门控。
+        core::upstream::officeace_share_regulator::install(db.clone());
         // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
         // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
         // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
