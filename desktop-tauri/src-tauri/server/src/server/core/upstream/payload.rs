@@ -364,9 +364,7 @@ pub(super) async fn send_body<'a>(
         .unwrap_or_else(|| crate::server::core::providers::catalog::wire_target_for_provider(&requested, provider_id, account));
     ctx.telemetry.note_upstream_model(&wire.model);
     rewrite_model(&mut body, &requested, &wire.model, provider_id);
-    if ctx.compact_routed {
-        crate::server::core::compact_routing::parameters::cap_output(&mut body, provider_id, &wire.model);
-    }
+    crate::server::core::compact_routing::parameters::cap_output(&mut body, provider_id, &wire.model);
     let injected = apply_reasoning(
         &mut body,
         provider_id,

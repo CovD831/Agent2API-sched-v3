@@ -268,12 +268,69 @@ fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
     }
 }
 
-const PRUNE_RETENTION_MS: i64 = 35 * 86_400_000;
-const PRUNE_INTERVAL_MS: i64 = 6 * 3_600_000;
+pub const KEY_LIMITER_EVENT_RETENTION_DAYS: &str = "limiterEventRetentionDays";
+const DEFAULT_PRUNE_RETENTION_DAYS: i64 = 14;
+const MIN_PRUNE_RETENTION_DAYS: i64 = 1;
+const MAX_PRUNE_RETENTION_DAYS: i64 = 365;
+const PRUNE_INTERVAL_MS: i64 = 3_600_000;
 const PRUNE_BATCH_SIZE: usize = 5_000;
-const PRUNE_MAX_BATCHES: usize = 10;
+const PRUNE_MAX_BATCHES: usize = 40;
 
 static LAST_PRUNE_MS: AtomicI64 = AtomicI64::new(0);
+
+fn configured_retention_days(conn: &rusqlite::Connection) -> i64 {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1 LIMIT 1",
+            [KEY_LIMITER_EVENT_RETENTION_DAYS],
+            |row| row.get(0),
+        )
+        .ok();
+    let Some(text) = raw else {
+        return DEFAULT_PRUNE_RETENTION_DAYS;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return DEFAULT_PRUNE_RETENTION_DAYS;
+    };
+    let days = match &val {
+        serde_json::Value::Number(num) => num.as_i64(),
+        serde_json::Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    match days {
+        Some(d) if d > 0 => d.clamp(MIN_PRUNE_RETENTION_DAYS, MAX_PRUNE_RETENTION_DAYS),
+        _ => DEFAULT_PRUNE_RETENTION_DAYS,
+    }
+}
+
+fn min_required_window_ms(accounts: &[serde_json::Value]) -> i64 {
+    let mut required = 0i64;
+    for account in accounts {
+        for group in super::groups::effective_groups(account) {
+            for condition in group.conditions {
+                if !matches!(condition.metric, Metric::Tokens | Metric::Requests) {
+                    continue;
+                }
+                let Some(window) = window_for(&condition) else {
+                    continue;
+                };
+                let span_ms = match window.reset {
+                    Reset::Monthly => 35 * 86_400_000,
+                    Reset::Weekly => 10 * 86_400_000,
+                    Reset::Daily => 3 * 86_400_000,
+                    Reset::Rolling | Reset::Fixed => {
+                        window.seconds.max(0).saturating_mul(1000).saturating_add(86_400_000)
+                    }
+                    Reset::Total => 0,
+                };
+                if span_ms > required {
+                    required = span_ms;
+                }
+            }
+        }
+    }
+    required
+}
 
 fn protected_total_accounts(accounts: &[serde_json::Value], cutoff: i64, now: i64) -> HashSet<String> {
     let mut protected = HashSet::new();
@@ -302,7 +359,10 @@ pub(crate) fn prune_expired_in_conn(
     now: i64,
     batch_limit: usize,
 ) -> rusqlite::Result<usize> {
-    let cutoff = now.saturating_sub(PRUNE_RETENTION_MS);
+    let retention_ms = configured_retention_days(conn)
+        .saturating_mul(86_400_000)
+        .max(min_required_window_ms(accounts));
+    let cutoff = now.saturating_sub(retention_ms);
     let protected = protected_total_accounts(accounts, cutoff, now);
     let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
     if protected.is_empty() {

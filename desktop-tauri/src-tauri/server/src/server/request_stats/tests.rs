@@ -837,3 +837,80 @@ async fn enqueue_started_coalesces_with_record_finalize_update_and_query() {
         assert_eq!(page["entries"][0]["id"], "queued-read");
     }
 }
+
+#[test]
+fn request_detail_retention_prunes_old_details_while_preserving_parent_requests() {
+    use super::record::AttemptDetail;
+    use super::retention;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("detail-ret.db")).unwrap();
+    let stats = RequestStats::with_db(Some(db.clone()), || Retention {
+        request_days: 7,
+        request_count: 10_000,
+        daily_days: 30,
+    });
+    let now = crate::server::logging::now_ms();
+    let ts_old = now - 30 * 3_600_000;
+    let ts_new = now - 2 * 3_600_000;
+
+    let mut old_entry = NewRequestEntry::new("glm-5.3", 200);
+    old_entry.id = "req-old-detail".into();
+    old_entry.ts = Some(ts_old);
+    old_entry.provider = Some("officeace".into());
+    old_entry.route = serde_json::json!({ "picked": "acc-1" });
+    old_entry.attempt_details = vec![AttemptDetail {
+        provider: "officeace".into(),
+        account: "Acc1".into(),
+        account_id: "acc-1".into(),
+        candidate_id: String::new(),
+        member_id: String::new(),
+        model: "glm-5.3".into(),
+        reasoning: String::new(),
+        reason: "ok".into(),
+        sticky_hit: false,
+        started_at: Some(ts_old),
+        response_at: Some(ts_old + 40),
+        finished_at: Some(ts_old + 120),
+        status: Some(200),
+        error: None,
+        retries: Vec::new(),
+        notice: None,
+        body_bytes: None,
+        error_policy: None,
+    }];
+    stats.record(old_entry);
+
+    let mut new_entry = NewRequestEntry::new("glm-5.3", 200);
+    new_entry.id = "req-new-detail".into();
+    new_entry.ts = Some(ts_new);
+    new_entry.provider = Some("officeace".into());
+    new_entry.route = serde_json::json!({ "picked": "acc-2" });
+    stats.record(new_entry);
+
+    // 配置 24 小时冷详情独立保留，并触发裁剪
+    db.with(|conn| {
+        conn.execute(
+            "INSERT INTO kv(key, value) VALUES (?1, '24')",
+            rusqlite::params![retention::KEY_REQUEST_DETAIL_RETENTION_HOURS],
+        )
+        .unwrap();
+    });
+    stats.prune();
+
+    let (req_count, detail_count): (i64, i64) = stats
+        .with_read_conn(|conn| {
+            let reqs: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0))?;
+            let dets: i64 =
+                conn.query_row("SELECT COUNT(*) FROM request_details", [], |r| r.get(0))?;
+            Ok((reqs, dets))
+        })
+        .unwrap();
+    assert_eq!(req_count, 2, "父表 requests 两条记录必须保留");
+    assert_eq!(detail_count, 1, "仅过期冷详情被裁剪");
+
+    let page = stats.query_requests(&RequestQuery::default());
+    assert_eq!(page["total"], 2);
+    assert!(stats.request_detail(None, Some("req-old-detail"), Some(ts_old)).is_some());
+    assert!(stats.request_detail(None, Some("req-new-detail"), Some(ts_new)).is_some());
+}

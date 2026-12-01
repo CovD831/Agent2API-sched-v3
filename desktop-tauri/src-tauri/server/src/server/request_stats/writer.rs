@@ -55,6 +55,7 @@ impl RequestStats {
                     }
                     if maintain {
                         sql::delete_expired_requests(&tx, bounds.requests_ms)?;
+                        self.prune_request_details_in_tx(&tx, now_ms(), false)?;
                         retention::trim_requests(&tx, bounds.request_count)?;
                     }
                     if !record.is_test {

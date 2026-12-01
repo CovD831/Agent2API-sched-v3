@@ -68,7 +68,7 @@ use agent2api_provider_protocol as proto;
 use context::Sink;
 use runtime::Runtime;
 
-const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
 pub(super) struct Embedded {
     pub runtime: tokio::sync::RwLock<Option<Arc<Runtime>>>,

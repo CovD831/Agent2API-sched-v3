@@ -141,27 +141,16 @@ pub(super) fn prepare(
     if !wire_model.is_empty() {
         body["model"] = wire_model.clone().into();
     }
-    if ctx.compact_routed {
-        let actual_model = if ctx.routing.group.is_some() || ctx.direct_model.is_some() {
-            wire_model.clone()
-        } else {
-            crate::server::core::providers::custom::forward::cooldown_model(provider, &wire_model)
-        };
-        let limit = crate::server::core::routing_groups::catalog_model(provider, &actual_model)
-            .and_then(|item| item.get("maxOutputTokens").and_then(Value::as_u64))
-            .filter(|limit| *limit > 0);
-        if let Some(limit) = limit {
-            for key in ["max_tokens", "max_output_tokens"] {
-                if body
-                    .get(key)
-                    .and_then(Value::as_u64)
-                    .is_some_and(|value| value > limit)
-                {
-                    body[key] = limit.into();
-                }
-            }
-        }
-    }
+    let actual_model = if ctx.routing.group.is_some() || ctx.direct_model.is_some() {
+        wire_model.clone()
+    } else {
+        crate::server::core::providers::custom::forward::cooldown_model(provider, &wire_model)
+    };
+    crate::server::core::compact_routing::parameters::cap_output_value(
+        &mut body,
+        provider,
+        &actual_model,
+    );
     super::payload::SendBody {
         body: std::borrow::Cow::Owned(body),
         wire_model,

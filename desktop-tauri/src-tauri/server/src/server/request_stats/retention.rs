@@ -9,6 +9,31 @@ use crate::server::config::{
 use super::clock::{date_key, local_midnight_ms, today};
 use super::sql;
 
+pub const KEY_REQUEST_DETAIL_RETENTION_HOURS: &str = "requestDetailRetentionHours";
+const MIN_DETAIL_RETENTION_HOURS: i64 = 1;
+const MAX_DETAIL_RETENTION_HOURS: i64 = 720;
+
+pub(super) fn detail_cutoff_ms(conn: &Connection, now_ms: i64) -> Option<i64> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key = ?1 LIMIT 1",
+            [KEY_REQUEST_DETAIL_RETENTION_HOURS],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let raw = raw?;
+    let value: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let hours = match &value {
+        serde_json::Value::Number(num) => num.as_i64(),
+        serde_json::Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    (hours > 0).then(|| {
+        let clamped = hours.clamp(MIN_DETAIL_RETENTION_HOURS, MAX_DETAIL_RETENTION_HOURS);
+        now_ms.saturating_sub(clamped.saturating_mul(3_600_000))
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retention {
     pub request_days: i64,

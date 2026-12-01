@@ -324,6 +324,8 @@ pub struct RequestStats {
     maintenance_writes: AtomicU64,
     /// 上次做保留期裁剪的毫秒时间戳；低流量时用它兜底。
     last_maintenance_ms: AtomicI64,
+    /// 冷详情独立裁剪的下一次允许时刻（自适应用于背压追赶与稳态降频）。
+    next_detail_prune_ms: AtomicI64,
     model_recency: Arc<model_recency::ModelRecency>,
     counts: counts::CountsCache,
     filters_cache: filters_cache::FilterOptionsCache,
@@ -371,6 +373,7 @@ impl RequestStats {
             vacuum: Arc::new(VacuumStatus::new()),
             maintenance_writes: AtomicU64::new(0),
             last_maintenance_ms: AtomicI64::new(0),
+            next_detail_prune_ms: AtomicI64::new(0),
             model_recency: Arc::new(model_recency::ModelRecency::default()),
             counts: counts::CountsCache::default(),
             filters_cache: filters_cache::FilterOptionsCache::new(),
@@ -800,6 +803,29 @@ impl RequestStats {
     /// `file` / `dailyFile` 都指向**库文件**（不再有明细文件与聚合文件之分，
     /// 按当前保留期裁一遍超期数据（明细 + 按天聚合）。
     ///
+    pub(super) fn prune_request_details_in_tx(
+        &self,
+        tx: &rusqlite::Connection,
+        now: i64,
+        force: bool,
+    ) -> rusqlite::Result<()> {
+        if !force && now < self.next_detail_prune_ms.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(cutoff) = retention::detail_cutoff_ms(tx, now) else {
+            self.next_detail_prune_ms
+                .store(now.saturating_add(60_000), Ordering::Relaxed);
+            return Ok(());
+        };
+        let deleted = sql::delete_expired_request_details(tx, cutoff, 5_000)?;
+        let cooldown = if deleted >= 5_000 { 10_000 } else { 300_000 };
+        self.next_detail_prune_ms
+            .store(now.saturating_add(cooldown), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 显式按当前保留期裁剪明细与聚合。
+    ///
     /// 调用方是 `stats_api::put_retention`：设置页把保留天数改小后立即触发，
     /// 否则旧数据要等下一条请求记账才消失，界面会显示「设置是 7 天，
     /// 日志里还有 30 天前的条目」。`record` 每次记账也会带同样的边界顺手裁
@@ -815,6 +841,7 @@ impl RequestStats {
             let tx = conn.transaction()?;
             self.flush_daily_in_conn(&tx)?;
             sql::delete_expired_requests(&tx, bounds.requests_ms)?;
+            self.prune_request_details_in_tx(&tx, now_ms(), true)?;
             retention::trim_requests(&tx, bounds.request_count)?;
             daily::delete_daily_before(&tx, &bounds.daily_key)?;
             self.evict_daily_buffer_before(&bounds.daily_key);

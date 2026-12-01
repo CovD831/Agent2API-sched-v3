@@ -1307,6 +1307,26 @@ pub(super) fn delete_expired_requests(conn: &Connection, cutoff: i64) -> rusqlit
     conn.execute("DELETE FROM requests WHERE ts < ?1", params![cutoff])
 }
 
+/// 分批清理超过独立保留期的冷详情（`request_details`），保留父表 `requests` 行用于列表与统计。
+pub(super) fn delete_expired_request_details(
+    conn: &Connection,
+    cutoff_ms: i64,
+    batch_limit: usize,
+) -> rusqlite::Result<usize> {
+    let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
+    conn.execute(
+        "DELETE FROM request_details \
+         WHERE row_id IN ( \
+           SELECT d.row_id \
+           FROM request_details d \
+           JOIN requests r ON r.row_id = d.row_id \
+           WHERE r.ts < ?1 \
+           LIMIT ?2 \
+         )",
+        params![cutoff_ms, limit],
+    )
+}
+
 // ─── 聚合：读-改-写 ─────────────────────────────────────────
 //
 // `request_daily` 的全部语句已拆到 `daily.rs`（列常量、编解码与

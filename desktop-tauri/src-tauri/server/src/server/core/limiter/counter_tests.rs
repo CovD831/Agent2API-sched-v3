@@ -203,3 +203,71 @@ fn prune_expired_deletes_old_rolling_events_but_protects_total_window_accounts()
     };
     assert_eq!(remaining, vec!["new-r".to_string(), "old-t".to_string()]);
 }
+
+#[test]
+fn prune_expired_uses_14d_default_kv_override_and_monthly_window_floor() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    crate::server::db::schema::migrate(&conn).unwrap();
+
+    let now = 2_000_000_000_000i64;
+    let ts_20d = now - 20 * 86_400_000;
+    let ts_10d = now - 10 * 86_400_000;
+    let ts_3d = now - 3 * 86_400_000;
+
+    insert_event(&conn, "acc-r", "ev-20d", "m", "", 100, ts_20d).unwrap();
+    insert_event(&conn, "acc-r", "ev-10d", "m", "", 100, ts_10d).unwrap();
+    insert_event(&conn, "acc-r", "ev-3d", "m", "", 100, ts_3d).unwrap();
+
+    let rolling_accounts = vec![serde_json::json!({
+        "id": "acc-r",
+        "limiterGroups": [{
+            "enabled": true,
+            "conditions": [{
+                "metric": "tokens",
+                "comparison": "gte",
+                "threshold": 1000,
+                "window": { "reset": "rolling", "seconds": 86400 }
+            }]
+        }]
+    })];
+
+    // 默认 14 天：清掉 20 天前，保留 10 天和 3 天前
+    assert_eq!(prune_expired_in_conn(&conn, &rolling_accounts, now, 100).unwrap(), 1);
+    let left: i64 = conn
+        .query_row("SELECT COUNT(*) FROM account_limiter_events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 2);
+
+    // 配置月度规则时，即便 kv 设了 7 天，也会自动保护到 35 天
+    conn.execute(
+        "INSERT OR REPLACE INTO kv(key, value) VALUES (?1, '7')",
+        params![KEY_LIMITER_EVENT_RETENTION_DAYS],
+    )
+    .unwrap();
+    let monthly_accounts = vec![serde_json::json!({
+        "id": "acc-r",
+        "limiterGroups": [{
+            "enabled": true,
+            "conditions": [{
+                "metric": "tokens",
+                "comparison": "gte",
+                "threshold": 1000,
+                "window": { "reset": "monthly" }
+            }]
+        }]
+    })];
+    assert_eq!(prune_expired_in_conn(&conn, &monthly_accounts, now, 100).unwrap(), 0);
+
+    // 移除月度规则后，kv=7 生效并清掉 10 天前事件，仅剩 3 天前事件
+    assert_eq!(prune_expired_in_conn(&conn, &rolling_accounts, now, 100).unwrap(), 1);
+    let ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM account_limiter_events ORDER BY row_id")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(ids, vec!["ev-3d".to_string()]);
+}

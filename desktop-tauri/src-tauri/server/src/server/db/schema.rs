@@ -216,6 +216,10 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 确定性队列作息轮班门控：由 core::upstream::account_sleep_shift 按短 TTL 热读取，
     // 配置全量写回不得把它当成「已删掉的配置项」清掉。
     "accountSleepShift",
+    // 限流事件台账保留天数（core::limiter::counter 读取，默认 14 天）。
+    "limiterEventRetentionDays",
+    // 冷详情表独立保留小时数（request_stats 读取，默认 0 关闭）。
+    "requestDetailRetentionHours",
 ];
 
 /// 这个键是否属于「其它零散状态」（即不归网关配置管）。
