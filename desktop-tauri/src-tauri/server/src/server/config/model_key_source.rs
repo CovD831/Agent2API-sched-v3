@@ -94,7 +94,7 @@ impl Definition {
 
 /// 字段封闭且无 Clone/Debug/Default/serde；外部不能从 Key、ID、日志或快照构造。
 /// HTTP 若需可克隆扩展，只能持有原对象的 Arc<Source>。
-pub(crate) struct Source {
+pub struct Source {
     authority: Arc<Authority>,
     record: Arc<Record>,
     generation: u64,

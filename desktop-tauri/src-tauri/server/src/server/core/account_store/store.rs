@@ -29,7 +29,6 @@
 //! 硬约束不变：持锁期间绝不做网络请求（见 super::mod 头部说明）。
 
 mod task_guard;
-pub(crate) use task_guard::TaskStoreError;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

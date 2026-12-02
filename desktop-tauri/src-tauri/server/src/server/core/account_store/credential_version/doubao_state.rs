@@ -15,7 +15,7 @@ use super::{cached_key, RowProvider, RowSource};
 use super::super::sql::credential_version::doubao_state as state_sql;
 use crate::server::{core::plugin_host::wasm::OfficialDailyFact, db::CredentialSourceError};
 
-pub(crate) use state_sql::{OfficialView, StateError, StateFailure, StateKind, StateView, UnknownView};
+pub(crate) use state_sql::{StateError, StateFailure, StateKind, StateView};
 
 struct SnapshotIdentity { daily_source_issued: AtomicBool }
 

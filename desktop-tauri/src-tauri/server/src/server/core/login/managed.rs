@@ -10,7 +10,7 @@ mod trae;
 
 pub use call::Call;
 pub(crate) use call::{TraeCallSource, KiroCallSource};
-pub(crate) use kiro::{KiroExchangeInput, KiroExchangePermit};
+pub(crate) use kiro::KiroExchangeInput;
 pub(crate) use trae::{close_trae_for_host, trae_release_ready, wait_trae_for_host};
 pub(crate) use step::Step;
 

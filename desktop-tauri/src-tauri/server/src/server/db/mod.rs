@@ -87,7 +87,7 @@ mod revisions;
 pub mod schema;
 mod task_guard;
 
-pub(crate) use codearts_slot::{CodeArtsStorageError, CodeArtsTransaction};
+pub(crate) use codearts_slot::CodeArtsTransaction;
 pub(crate) use durable::Durable;
 pub(crate) use credential_epoch::{AccountChange, CredentialSource, CredentialSourceError};
 pub(crate) use revisions::AccountChanges;

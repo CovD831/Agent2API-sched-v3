@@ -10,8 +10,8 @@ mod result_snapshot;
 pub(in crate::server::core::plugin_host) use entry::Pending;
 pub(super) use entry::{Entered, Prepared};
 pub(super) use result::{PersistenceStatus, RecordedReply, RemoteStatus, ResultConsumer, ResultReceipt};
-pub(super) use result_snapshot::{bind_result_snapshot, BoundResultSnapshot, ResultSnapshotError};
-pub(in crate::server::core) use doubao_daily::{ObservationView, OfficialDailyFact};
+pub(super) use result_snapshot::{bind_result_snapshot, BoundResultSnapshot};
+pub(in crate::server::core) use doubao_daily::OfficialDailyFact;
 
 pub(in crate::server::core::plugin_host) enum CallResult {
     Ordinary(Value),

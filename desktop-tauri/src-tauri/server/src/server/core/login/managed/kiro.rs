@@ -9,10 +9,10 @@ mod receiver;
 mod url;
 
 pub(in crate::server::core::login::managed) use self::completion::{
-    completes, persistable, Completion,
+    persistable, Completion,
 };
 pub(in crate::server::core::login::managed) use self::exchange::Prepared;
-pub(crate) use self::exchange::{KiroExchangeInput, KiroExchangePermit};
+pub(crate) use self::exchange::KiroExchangeInput;
 
 use std::sync::{Arc, Weak};
 

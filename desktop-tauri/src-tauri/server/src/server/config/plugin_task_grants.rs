@@ -29,7 +29,7 @@ pub(crate) struct SavedConfirmation {
 }
 
 impl SavedConfirmation {
-    pub(crate) fn into_parts(self) -> (Confirmation, PendingConfirmation) {
+    pub(in crate::server) fn into_parts(self) -> (Confirmation, PendingConfirmation) {
         (self.confirmation, self.pending)
     }
 }
@@ -42,7 +42,7 @@ pub(crate) struct ConfirmationResult {
 }
 
 /// 管理确认与撤销共用更新锁。审批门只跨短内存步骤，不持门读写配置/Db或复核Host。
-pub(crate) fn confirm(confirmation: Confirmation) -> Result<ConfirmationResult, String> {
+pub(in crate::server) fn confirm(confirmation: Confirmation) -> Result<ConfirmationResult, String> {
     let _usage = crate::server::core::usage_query::config::lock();
     let _update = match CONFIG_UPDATE_LOCK.lock() {
         Ok(guard) => guard,

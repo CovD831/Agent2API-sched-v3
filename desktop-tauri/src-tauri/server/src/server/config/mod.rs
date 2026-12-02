@@ -77,7 +77,7 @@ pub(crate) mod client_identification;
 pub(crate) mod prompt_rules;
 pub(crate) mod vision_compat;
 pub(crate) mod web_tools;
-pub(crate) mod model_key_source;
+pub mod model_key_source;
 mod mutations;
 pub(crate) mod plugin_task_grants;
 pub(crate) use mutations::{try_update_raw_field, try_update_raw_fields};

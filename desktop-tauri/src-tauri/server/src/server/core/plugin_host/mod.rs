@@ -69,7 +69,6 @@ pub use wasm::owns as is_wasm_provider;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use bootstrap::loopback_port as callback_port;
 pub use callbacks::GatewayCallbacks;
 pub use bootstrap::{
     reload as reload_host, set_loopback_port, spawn as spawn_bootstrap, start as bootstrap_host,

@@ -214,6 +214,7 @@ fn deliver(
             super::super::fail(&task, &error.message);
         }
         guard.complete = true;
+        drop(guard);
     }
 }
 

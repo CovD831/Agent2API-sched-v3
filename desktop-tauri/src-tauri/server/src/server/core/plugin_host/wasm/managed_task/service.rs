@@ -193,7 +193,7 @@ impl Context {
             Ok(command)
         });
         let cancel_on_drop = command.as_ref().is_ok_and(Command::cancels_on_drop);
-        let mut request = Request {
+        let request = Request {
             context: self,
             cancel_on_drop,
         };

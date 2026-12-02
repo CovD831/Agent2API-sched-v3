@@ -11,7 +11,7 @@ pub(in crate::server) use catpaw_turn::output::{
     unconfirmed as catpaw_output_unconfirmed,
 };
 pub(super) mod checkin_call;
-pub(in crate::server::core) use checkin_call::{OfficialDailyFact, ObservationView};
+pub(in crate::server::core) use checkin_call::OfficialDailyFact;
 mod codearts_session;
 pub(crate) mod desktop_credentials;
 pub(crate) mod desktop_launch;

@@ -16,7 +16,7 @@ use super::ResolvedProxy;
 mod lease;
 mod tunnel;
 
-pub(crate) use lease::{freeze_path, freeze_selected, FrozenEndpoint};
+pub(crate) use lease::{freeze_path, FrozenEndpoint};
 
 /// 宿主在真正选路时捕获的完整路径；字段封闭，无JSON/桥地址/认证值反查构造器。
 /// 只保存本次选择，不代表请求已发送或任务获准；克隆不重新读取系统上游。

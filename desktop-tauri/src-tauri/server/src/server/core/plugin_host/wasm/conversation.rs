@@ -9,7 +9,7 @@ pub(super) use catpaw_material::CatPawMaterial;
 pub(in crate::server::core::plugin_host) use ordinary_http::{WorkBuddyExecution, WORKBUDDY_MAX_BODY};
 mod source_ref;
 mod task_call;
-pub(super) use source_ref::{SourceGate, SourceRef};
+pub(super) use source_ref::SourceRef;
 pub(super) use task_call::{CallGate, TaskCallRef, TaskIdentity, TaskRuntime};
 
 use agent2api_provider_protocol as proto;
