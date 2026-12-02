@@ -552,6 +552,33 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
     }
 
+    /// Read-only lookup of the provider currently bound to `(sticky_key, model)` if alive and statically routable.
+    /// Does NOT refresh sticky TTL or mutate state.
+    pub fn sticky_provider_for(
+        &self,
+        sticky_key: &str,
+        model: &str,
+        now_ms: i64,
+    ) -> Option<String> {
+        let (slot_id, node_id) = self.sticky.peek_slot(sticky_key, model, now_ms)?;
+        let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
+        let slot = arena
+            .slots
+            .get(slot_id.0 as usize)
+            .filter(|s| s.id == node_id)
+            .or_else(|| {
+                arena
+                    .by_id
+                    .get(&node_id)
+                    .and_then(|sid| arena.slots.get(sid.0 as usize))
+            })?;
+        let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
+        if !meta.is_routable_static(now_ms) {
+            return None;
+        }
+        Some(meta.provider.clone())
+    }
+
     /// Primary $O(1)$ sticky / $O(k)$ sampled scheduling entry point with atomic concurrency lease reservation.
     pub fn schedule(
         &self,
@@ -756,6 +783,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 let slot_id = index_across_slices(&tier_slices, flat_idx);
                 let slot = &arena.slots[slot_id.0 as usize];
                 if !self.slot_in_scope(slot, req) {
+                    continue;
+                }
+                if req.soft_drain_ids.is_some_and(|set| set.contains(&slot.id)) {
                     continue;
                 }
                 let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
@@ -1912,6 +1942,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -1959,6 +1990,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 1_000,
@@ -2035,6 +2067,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 1_000,
@@ -2131,6 +2164,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 1_000,
@@ -2195,6 +2229,7 @@ mod tests {
                 excluded_node_ids: &[],
                 route_excluded_ids: None,
                 route_allowed_ids: None,
+                soft_drain_ids: None,
                 pinned_node_id: None,
                 attempt_index: 0,
                 now_ms: 2_000,
@@ -2232,6 +2267,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -2280,6 +2316,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -2364,6 +2401,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 12_000,
@@ -2420,6 +2458,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 12_000,
@@ -2493,6 +2532,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 3_000,
@@ -2521,6 +2561,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -2613,6 +2654,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 11_000,
@@ -2660,6 +2702,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: now,
@@ -2723,6 +2766,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: now + 1,
@@ -2757,6 +2801,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -2829,6 +2874,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 2_000,
@@ -2906,6 +2952,7 @@ mod tests {
                 excluded_node_ids: &[],
                 route_excluded_ids: None,
                 route_allowed_ids: None,
+                soft_drain_ids: None,
                 pinned_node_id: Some(&format!("hot-{i}")),
                 attempt_index: 0,
                 now_ms: 3_000 + i * 10,
@@ -2923,6 +2970,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 3_500,
@@ -2943,6 +2991,7 @@ mod tests {
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: 4_000,
@@ -2961,5 +3010,120 @@ mod tests {
         assert_eq!(lm.proxy_groups[0].proxy_group, "direct");
         assert_eq!(lm.proxy_groups[0].routable_nodes, 4);
         assert_eq!(lm.proxy_groups[0].total_dispatched, 8);
+    }
+
+    #[test]
+    fn soft_drain_ids_preserves_sticky_sessions_while_blocking_new_flows() {
+        let scheduler = Scheduler::default();
+        let n1 = NodeDescriptor::new("oa-1", "officeace");
+        let n2 = NodeDescriptor::new("oa-2", "officeace");
+        scheduler.sync_nodes(&[n1, n2], 1_000);
+
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "oa-1".into(),
+            model: "glm-5.3".into(),
+            sticky_key: "sess-sticky".into(),
+            sticky_ttl_ms: 60_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(900),
+                total_ms: 1_500,
+                prompt_tokens: 1_000,
+                completion_tokens: 100,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+
+        // sticky_provider_for reads without extending expiry (2_000 + 60_000 = 62_000)
+        assert_eq!(
+            scheduler.sticky_provider_for("sess-sticky", "glm-5.3", 50_000).as_deref(),
+            Some("officeace")
+        );
+        assert_eq!(
+            scheduler.sticky_provider_for("sess-sticky", "glm-5.3", 62_000),
+            None
+        );
+
+        let providers = ["officeace"];
+        let mut soft_drain = std::collections::HashSet::new();
+        soft_drain.insert("oa-1".to_string());
+
+        // Existing sticky session still hits soft-drained oa-1 with sticky_hit=true!
+        let req_sticky = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "sess-sticky",
+            sticky_ttl_ms: 60_000,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: Some(&soft_drain),
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 10_000,
+        };
+        let (dec_sticky, lease_sticky) = scheduler.schedule(&req_sticky).expect("sticky keeps oa-1");
+        assert!(dec_sticky.sticky_hit);
+        assert_eq!(dec_sticky.node_id, "oa-1");
+        drop(lease_sticky);
+
+        // New flows (empty or fresh sticky_key) strictly avoid soft-drained oa-1 and pick oa-2
+        for fresh_key in ["", "sess-new-1", "sess-new-2", "sess-new-3"] {
+            let req_new = ScheduleRequest {
+                sticky_key: fresh_key,
+                ..req_sticky
+            };
+            let (dec_new, lease_new) = scheduler.schedule(&req_new).expect("new flow picks oa-2");
+            assert_eq!(dec_new.node_id, "oa-2");
+            assert!(!dec_new.sticky_hit);
+            drop(lease_new);
+        }
+
+        // If oa-1 is ALSO hard-excluded via route_excluded_ids or retry excluded_node_ids, sticky migrates cleanly to oa-2
+        let mut hard_excluded = std::collections::HashSet::new();
+        hard_excluded.insert("oa-1".to_string());
+        let req_hard = ScheduleRequest {
+            route_excluded_ids: Some(&hard_excluded),
+            ..req_sticky
+        };
+        let (dec_hard, lease_hard) = scheduler.schedule(&req_hard).expect("hard exclusion migrates sticky");
+        assert_eq!(dec_hard.node_id, "oa-2");
+        assert!(!dec_hard.sticky_hit);
+        drop(lease_hard);
+
+        let retry_excluded = vec!["oa-1".to_string()];
+        let req_retry = ScheduleRequest {
+            excluded_node_ids: &retry_excluded,
+            attempt_index: 1,
+            ..req_sticky
+        };
+        let (dec_retry, lease_retry) = scheduler.schedule(&req_retry).expect("retry migrates sticky");
+        assert_eq!(dec_retry.node_id, "oa-2");
+        drop(lease_retry);
+
+        // When ALL slots are soft-drained: existing sticky STILL succeeds, while a brand-new flow is rejected
+        let mut soft_drain_all = soft_drain.clone();
+        soft_drain_all.insert("oa-2".to_string());
+        let req_all_soft_sticky = ScheduleRequest {
+            soft_drain_ids: Some(&soft_drain_all),
+            ..req_sticky
+        };
+        let (dec_all_soft_sticky, lease_all_soft) = scheduler
+            .schedule(&req_all_soft_sticky)
+            .expect("existing sticky survives full-pool soft drain");
+        assert!(dec_all_soft_sticky.sticky_hit);
+        assert_eq!(dec_all_soft_sticky.node_id, "oa-1");
+        drop(lease_all_soft);
+
+        let req_brand_new = ScheduleRequest {
+            sticky_key: "sess-never-seen",
+            soft_drain_ids: Some(&soft_drain_all),
+            ..req_sticky
+        };
+        assert_eq!(
+            scheduler.schedule(&req_brand_new).unwrap_err(),
+            RejectReason::AllDisabledOrQuarantined
+        );
     }
 }

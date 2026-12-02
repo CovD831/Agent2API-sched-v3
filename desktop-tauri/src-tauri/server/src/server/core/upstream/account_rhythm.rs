@@ -45,11 +45,15 @@ const MAX_CYCLE_MINUTES: u32 = 240;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProviderRhythmRule {
     pub enabled: bool,
-    /// 滚动 60 分钟单号派发软上限（`0` = 不限）。
+    /// 滚动 60 分钟单号派发软上限（`0` = 不限；软排水止新不断老）。
     pub max_per_hour: u32,
-    /// 无余额读数群体（如果办 bug/unsubscribed 号）的小时上限（`0` = 回落 `max_per_hour`）。
+    /// 无余额读数群体（如果办 bug/unsubscribed 号）的小时软上限（`0` = 回落 `max_per_hour`）。
     pub unsubscribed_max_per_hour: u32,
-    /// 触发真实流量后的爆发工作窗基准分钟数（需与 `rest_minutes` 同时 > 0 生效）。
+    /// 滚动 60 分钟单号失控硬上限（连 Sticky 也强制迁移；`0` 且软上限 > 0 时默认软上限 × 2）。
+    pub hard_max_per_hour: u32,
+    /// 无余额读数群体失控硬上限（`0` 且软上限 > 0 时默认 `unsubscribed_max_per_hour × 2`）。
+    pub unsubscribed_hard_max_per_hour: u32,
+    /// 爆发窗基准分钟数（需与 `rest_minutes` 同时 > 0 生效）。
     pub burst_minutes: u32,
     /// 爆发窗结束后的强制休息基准分钟数（实际按号按轮次 ±20% 抖动）。
     pub rest_minutes: u32,
@@ -59,6 +63,8 @@ pub struct ProviderRhythmRule {
     pub jitter_max_ms: i64,
     /// 至少保留这么多同池清醒可用账号（安全底线，`0` = 严格执行）。
     pub min_active_accounts: usize,
+    /// true = 硬切断模式（连休息窗/间距/软上限也强迁 Sticky）；false（默认）= 仅失控硬上限强迁。
+    pub hard_cut: bool,
 }
 
 impl ProviderRhythmRule {
@@ -66,13 +72,15 @@ impl ProviderRhythmRule {
         self.enabled
             && (self.max_per_hour > 0
                 || self.unsubscribed_max_per_hour > 0
+                || self.hard_max_per_hour > 0
+                || self.unsubscribed_hard_max_per_hour > 0
                 || (self.burst_minutes > 0 && self.rest_minutes > 0)
                 || self.min_interval_ms > 0
                 || self.jitter_max_ms > 0)
     }
 
     pub fn uses_unsubscribed(&self) -> bool {
-        self.unsubscribed_max_per_hour > 0
+        self.unsubscribed_max_per_hour > 0 || self.unsubscribed_hard_max_per_hour > 0
     }
 
     pub fn effective_hourly_limit(&self, is_unsubscribed: bool) -> u32 {
@@ -80,6 +88,24 @@ impl ProviderRhythmRule {
             self.unsubscribed_max_per_hour
         } else {
             self.max_per_hour
+        }
+    }
+
+    pub fn effective_hard_hourly_limit(&self, is_unsubscribed: bool) -> u32 {
+        let soft = self.effective_hourly_limit(is_unsubscribed);
+        let explicit = if is_unsubscribed
+            && (self.unsubscribed_max_per_hour > 0 || self.unsubscribed_hard_max_per_hour > 0)
+        {
+            self.unsubscribed_hard_max_per_hour
+        } else {
+            self.hard_max_per_hour
+        };
+        if explicit > 0 {
+            explicit.max(soft)
+        } else if soft > 0 {
+            soft.saturating_mul(2)
+        } else {
+            0
         }
     }
 
@@ -141,6 +167,12 @@ impl RhythmConfig {
             )
             .unwrap_or(0)
             .min(100_000) as u32;
+            let hard_max_per_hour = parse_u64(obj.get("hardMaxPerHour"))
+                .unwrap_or(0)
+                .min(200_000) as u32;
+            let unsubscribed_hard_max_per_hour = parse_u64(obj.get("unsubscribedHardMaxPerHour"))
+                .unwrap_or(0)
+                .min(200_000) as u32;
             let raw_burst = parse_u64(obj.get("burstMinutes"))
                 .unwrap_or(0)
                 .min(u64::from(MAX_CYCLE_MINUTES)) as u32;
@@ -159,15 +191,22 @@ impl RhythmConfig {
                 .unwrap_or(0)
                 .min(MAX_INTERVAL_MS as u64) as i64;
             let min_active_accounts = parse_u64(obj.get("minActiveAccounts")).unwrap_or(0) as usize;
+            let hard_cut = obj
+                .get("hardCut")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let rule = ProviderRhythmRule {
                 enabled,
                 max_per_hour,
                 unsubscribed_max_per_hour,
+                hard_max_per_hour,
+                unsubscribed_hard_max_per_hour,
                 burst_minutes,
                 rest_minutes,
                 min_interval_ms,
                 jitter_max_ms,
                 min_active_accounts,
+                hard_cut,
             };
             if rule.is_effective() {
                 providers.insert(key, rule);
@@ -271,6 +310,7 @@ impl Default for AccountRhythmState {
 /// 节律拦截原因（同时决定薄池触发 `minActiveAccounts` 底线时的释放先后顺序）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RhythmBlock {
+    HardCeilingReached { in_hour: u32, limit: u32 },
     CeilingReached { in_hour: u32, limit: u32 },
     Resting { remaining_ms: i64 },
     TooSoon { wait_ms: i64 },
@@ -280,6 +320,11 @@ impl RhythmBlock {
     /// 数值越大越优先继续拦截；触发底线时从尾端依次唤醒。
     fn severity_key(self) -> (u8, i64, i64) {
         match self {
+            RhythmBlock::HardCeilingReached { in_hour, limit } => (
+                3,
+                i64::from(in_hour.saturating_sub(limit)),
+                i64::from(in_hour),
+            ),
             RhythmBlock::CeilingReached { in_hour, limit } => (
                 2,
                 i64::from(in_hour.saturating_sub(limit)),
@@ -288,6 +333,10 @@ impl RhythmBlock {
             RhythmBlock::Resting { remaining_ms } => (1, remaining_ms, 0),
             RhythmBlock::TooSoon { wait_ms } => (0, wait_ms, 0),
         }
+    }
+
+    fn is_hard(self, rule: &ProviderRhythmRule) -> bool {
+        rule.hard_cut || matches!(self, RhythmBlock::HardCeilingReached { .. })
     }
 }
 
@@ -348,10 +397,17 @@ impl AccountRhythmState {
         now_ms: i64,
     ) -> Option<RhythmBlock> {
         let limit = rule.effective_hourly_limit(is_unsubscribed);
-        if limit > 0 {
+        let hard_limit = rule.effective_hard_hourly_limit(is_unsubscribed);
+        if limit > 0 || hard_limit > 0 {
             let cutoff = now_ms.saturating_sub(HOUR_MS);
             let in_hour = self.hour_log.iter().filter(|&&ts| ts > cutoff).count() as u32;
-            if in_hour >= limit {
+            if hard_limit > 0 && in_hour >= hard_limit {
+                return Some(RhythmBlock::HardCeilingReached {
+                    in_hour,
+                    limit: hard_limit,
+                });
+            }
+            if limit > 0 && in_hour >= limit {
                 return Some(RhythmBlock::CeilingReached { in_hour, limit });
             }
         }
@@ -486,15 +542,15 @@ impl RhythmTracker {
     }
 
     /// 结合 `minActiveAccounts` 安全底线，从候选 `(account_id, out_key, is_unsubscribed)` 中
-    /// 返回应排除的 `out_key` 集合与 `(total_unique, blocked_unique, ceiling_cnt, rest_cnt, interval_cnt)`。
-    pub fn blocked_keys_for_provider<'a>(
+    /// 返回 `(hard_keys, soft_keys, total_unique, ceiling_cnt, rest_cnt, interval_cnt)`。
+    pub fn partition_keys_for_provider<'a>(
         &self,
         items: &[(&'a str, String, bool)],
         rule: &ProviderRhythmRule,
         now_ms: i64,
-    ) -> (HashSet<String>, usize, usize, usize, usize) {
+    ) -> (HashSet<String>, HashSet<String>, usize, usize, usize, usize) {
         if items.is_empty() || !rule.is_effective() {
-            return (HashSet::new(), 0, 0, 0, 0);
+            return (HashSet::new(), HashSet::new(), 0, 0, 0, 0);
         }
         // 按 account_id 去重判定（虚拟路由组中同一账号可能出现多个 model/attempt_key 条目）
         let mut by_account: HashMap<&str, (bool, Option<RhythmBlock>, Vec<usize>)> =
@@ -514,7 +570,7 @@ impl RhythmTracker {
         let total_unique = by_account.len();
         let max_paceable = total_unique.saturating_sub(rule.min_active_accounts);
         if max_paceable == 0 {
-            return (HashSet::new(), total_unique, 0, 0, 0);
+            return (HashSet::new(), HashSet::new(), total_unique, 0, 0, 0);
         }
 
         let mut raw_blocked: Vec<(&str, RhythmBlock)> = Vec::new();
@@ -528,7 +584,7 @@ impl RhythmTracker {
             }
         }
         if raw_blocked.is_empty() {
-            return (HashSet::new(), total_unique, 0, 0, 0);
+            return (HashSet::new(), HashSet::new(), total_unique, 0, 0, 0);
         }
 
         if raw_blocked.len() > max_paceable {
@@ -543,27 +599,52 @@ impl RhythmTracker {
         let mut ceiling_cnt = 0usize;
         let mut rest_cnt = 0usize;
         let mut interval_cnt = 0usize;
-        let mut blocked_ids: HashSet<&str> = HashSet::with_capacity(raw_blocked.len());
+        let mut hard_ids: HashSet<&str> = HashSet::with_capacity(raw_blocked.len());
+        let mut soft_ids: HashSet<&str> = HashSet::with_capacity(raw_blocked.len());
         for (id, blk) in &raw_blocked {
-            blocked_ids.insert(*id);
+            if blk.is_hard(rule) {
+                hard_ids.insert(*id);
+            } else {
+                soft_ids.insert(*id);
+            }
             match blk {
-                RhythmBlock::CeilingReached { .. } => ceiling_cnt += 1,
+                RhythmBlock::HardCeilingReached { .. } | RhythmBlock::CeilingReached { .. } => {
+                    ceiling_cnt += 1
+                }
                 RhythmBlock::Resting { .. } => rest_cnt += 1,
                 RhythmBlock::TooSoon { .. } => interval_cnt += 1,
             }
         }
 
-        let mut out = HashSet::new();
-        for (id, indices) in by_account
-            .into_iter()
-            .filter_map(|(id, (_, _, indices))| blocked_ids.contains(id).then_some((id, indices)))
-        {
-            let _ = id;
+        let mut hard_out = HashSet::new();
+        let mut soft_out = HashSet::new();
+        for (id, (_, _, indices)) in by_account {
+            let target = if hard_ids.contains(id) {
+                &mut hard_out
+            } else if soft_ids.contains(id) {
+                &mut soft_out
+            } else {
+                continue;
+            };
             for idx in indices {
-                out.insert(items[idx].1.clone());
+                target.insert(items[idx].1.clone());
             }
         }
-        (out, total_unique, ceiling_cnt, rest_cnt, interval_cnt)
+        (hard_out, soft_out, total_unique, ceiling_cnt, rest_cnt, interval_cnt)
+    }
+
+    /// 结合 `minActiveAccounts` 安全底线，从候选 `(account_id, out_key, is_unsubscribed)` 中
+    /// 返回应排除的 `out_key` 集合（硬 ∪ 软）与 `(total_unique, ceiling_cnt, rest_cnt, interval_cnt)`。
+    pub fn blocked_keys_for_provider<'a>(
+        &self,
+        items: &[(&'a str, String, bool)],
+        rule: &ProviderRhythmRule,
+        now_ms: i64,
+    ) -> (HashSet<String>, usize, usize, usize, usize) {
+        let (mut hard, soft, total, ceiling, rest, interval) =
+            self.partition_keys_for_provider(items, rule, now_ms);
+        hard.extend(soft);
+        (hard, total, ceiling, rest, interval)
     }
 
     fn maybe_format_summary(
@@ -718,13 +799,13 @@ pub fn note_dispatch(provider: &str, account_id: &str, now_ms: i64) {
     guard.note_dispatch(rule, account_id, now_ms);
 }
 
-fn collect_blocked_by_provider(
+fn collect_partitioned_by_provider(
     cfg: &RhythmConfig,
     grouped: HashMap<&str, Vec<(&str, String)>>,
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     if grouped.is_empty() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let needs_unsub = grouped
         .keys()
@@ -765,7 +846,8 @@ fn collect_blocked_by_provider(
             .collect()
     };
 
-    let mut out = HashSet::new();
+    let mut hard_out = HashSet::new();
+    let mut soft_out = HashSet::new();
     let mut logs: Vec<String> = Vec::new();
     {
         let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
@@ -773,10 +855,11 @@ fn collect_blocked_by_provider(
             let Some(rule) = cfg.rule_for(provider) else {
                 continue;
             };
-            let (blocked_keys, total, ceiling, rest, interval) =
-                guard.blocked_keys_for_provider(&items, rule, now_ms);
-            if !blocked_keys.is_empty() {
-                out.extend(blocked_keys);
+            let (hard_keys, soft_keys, total, ceiling, rest, interval) =
+                guard.partition_keys_for_provider(&items, rule, now_ms);
+            if !hard_keys.is_empty() || !soft_keys.is_empty() {
+                hard_out.extend(hard_keys);
+                soft_out.extend(soft_keys);
                 if let Some(msg) =
                     guard.maybe_format_summary(provider, total, ceiling, rest, interval, now_ms)
                 {
@@ -788,19 +871,19 @@ fn collect_blocked_by_provider(
     for line in logs {
         logging::log("[AccountRhythm]", &line);
     }
-    out
+    (hard_out, soft_out)
 }
 
-/// 计算指定 providers 下因使用节律需避让的 `account_id` 集合（供 `scheduler_bridge::try_select_fast` 使用）。
-pub fn blocked_account_ids_for_providers(
+/// 分离计算指定 providers 下因使用节律需硬切断与软排水（止新不断老）的 `account_id` 集合。
+pub fn partition_account_ids_for_providers(
     snapshot: &RoutingSnapshot,
     providers: &[&str],
     excluded_already: &HashSet<String>,
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let mut grouped: HashMap<&str, Vec<(&str, String)>> = HashMap::new();
     for &provider in providers {
@@ -821,18 +904,31 @@ pub fn blocked_account_ids_for_providers(
             grouped.insert(provider, items);
         }
     }
-    collect_blocked_by_provider(&cfg, grouped, now_ms)
+    collect_partitioned_by_provider(&cfg, grouped, now_ms)
 }
 
-/// 按给定账号切片计算因使用节律需避让的 `attempt_key` 集合（供 `rotate` 使用）。
-pub fn blocked_attempt_keys(
+/// 计算指定 providers 下因使用节律需避让的 `account_id` 集合（硬 ∪ 软）。
+pub fn blocked_account_ids_for_providers(
+    snapshot: &RoutingSnapshot,
+    providers: &[&str],
+    excluded_already: &HashSet<String>,
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) =
+        partition_account_ids_for_providers(snapshot, providers, excluded_already, now_ms);
+    hard.extend(soft);
+    hard
+}
+
+/// 按给定账号切片分离因使用节律需硬切断与软排水的 `attempt_key` 集合。
+pub fn partition_attempt_keys(
     accounts: &[Value],
     excluded_attempt_keys: &HashSet<String>,
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let mut grouped: HashMap<&str, Vec<(&str, String)>> = HashMap::new();
     for account in accounts {
@@ -849,7 +945,18 @@ pub fn blocked_attempt_keys(
         }
         grouped.entry(provider).or_default().push((id, key));
     }
-    collect_blocked_by_provider(&cfg, grouped, now_ms)
+    collect_partitioned_by_provider(&cfg, grouped, now_ms)
+}
+
+/// 按给定账号切片计算因使用节律需避让的 `attempt_key` 集合（硬 ∪ 软）。
+pub fn blocked_attempt_keys(
+    accounts: &[Value],
+    excluded_attempt_keys: &HashSet<String>,
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) = partition_attempt_keys(accounts, excluded_attempt_keys, now_ms);
+    hard.extend(soft);
+    hard
 }
 
 #[cfg(test)]
@@ -898,7 +1005,7 @@ mod tests {
     use crate::server::core::account_store::AccountStore;
     use crate::server::core::auth::AuthService;
     use crate::server::core::upstream::route_context::RequestRouting;
-    use crate::server::core::upstream::{scheduler_bridge, UpstreamService};
+    use crate::server::core::upstream::{rotate, scheduler_bridge, UpstreamService};
     use crate::server::db::schema;
     use serde_json::json;
 
@@ -1193,6 +1300,189 @@ mod tests {
                 // config write 后 kv 键依然存在
                 let survived = query_kv_config_from_db(&db).unwrap();
                 assert!(survived.is_active());
+            },
+        );
+    }
+
+    #[test]
+    fn rhythm_soft_drain_preserves_sticky_under_rest_interval_and_soft_ceiling_until_hard_brake() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::rhythm_soft_drain_preserves_sticky_under_rest_interval_and_soft_ceiling_until_hard_brake"
+            ),
+            || {
+                let _vis = TestVisibleProvidersGuard::allow(&["officeace"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("rhythm-soft.db")).unwrap();
+                let store = AccountStore::with_db(Some(db.clone()));
+                let mut real_ids = Vec::new();
+                for hint in ["oa-rs1", "oa-rs2"] {
+                    let added = store
+                        .plugin_upsert_account(
+                            hint,
+                            "officeace",
+                            hint,
+                            &json!({ "uid": hint, "accessToken": format!("at-{hint}") }),
+                            &json!({ "nickname": hint }),
+                            false,
+                        )
+                        .unwrap();
+                    let id = added["id"].as_str().unwrap().to_string();
+                    store
+                        .update_account(&id, &json!({ "enabled": true }))
+                        .unwrap();
+                    real_ids.push(id);
+                }
+                let oa1 = real_ids[0].clone();
+                let oa2 = real_ids[1].clone();
+
+                let _guard = TestRhythmGuard::with_db(Some(db.clone()));
+                // maxPerHour=2 (软上限), hardMaxPerHour=4 (硬刹车), minIntervalMs=60_000
+                db.with(|conn| {
+                    let val = r#"{"enabled":true,"providers":{"officeace":{"enabled":true,"maxPerHour":2,"hardMaxPerHour":4,"minIntervalMs":60000,"jitterMaxMs":0,"minActiveAccounts":0}}}"#;
+                    conn.execute(
+                        "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                        rusqlite::params![KEY_ACCOUNT_USAGE_RHYTHM, val],
+                    )
+                    .unwrap();
+                });
+                *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+
+                let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+                let keys = routing::CooldownKeys::new("glm-5.3");
+                let mut routing_cfg =
+                    RequestRouting::capture_request("glm-5.3", &service.store, &json!({}), None, true)
+                        .unwrap();
+                routing_cfg.settings.sticky = crate::server::config::StickyMode::Session;
+                let now = logging::now_ms();
+
+                service.scheduler.ensure_synced(&service.store, now);
+                service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+                    node_id: oa1.clone(),
+                    model: "glm-5.3".into(),
+                    sticky_key: "sess-rhythm".into(),
+                    sticky_ttl_ms: 3_600_000,
+                    kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                        ttft_ms: Some(100),
+                        total_ms: 200,
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        cached_tokens: 0,
+                        credit_used: None,
+                    },
+                    now_ms: now,
+                });
+                service.route.sticky_bind(
+                    "sess-rhythm",
+                    "glm-5.3",
+                    &oa1,
+                    "header",
+                    now,
+                    3_600_000,
+                    service.route.sticky_generation(),
+                );
+
+                // 1) oa1 记 1 次 dispatch（命中 minIntervalMs 60s）→ 进 soft，不进 hard；Sticky 保留 oa1，新会话去 oa2
+                note_dispatch("officeace", &oa1, now);
+                let snapshot = service.store.routing_snapshot();
+                let (h1, s1) =
+                    partition_account_ids_for_providers(&snapshot, &["officeace"], &HashSet::new(), now);
+                assert!(!h1.contains(&oa1));
+                assert!(s1.contains(&oa1));
+
+                let (fast_iv, l_iv) = scheduler_bridge::try_select_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-rhythm",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("sticky keeps oa1 during TooSoon");
+                assert_eq!(fast_iv.account_id.as_deref(), Some(oa1.as_str()));
+                drop(l_iv);
+
+                let legacy_iv = rotate::select_target_account_sync(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-rhythm",
+                    &routing_cfg,
+                )
+                .expect("legacy sticky keeps oa1 during TooSoon");
+                assert_eq!(legacy_iv.account_id.as_deref(), Some(oa1.as_str()));
+
+                let (fast_new, l_n) = scheduler_bridge::try_select_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-new-r",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("new flow skips soft-drained oa1 to oa2");
+                assert_eq!(fast_new.account_id.as_deref(), Some(oa2.as_str()));
+                drop(l_n);
+
+                // 2) 让 oa2 的 minInterval 清空，同时 oa1 累计已达 3 次（>= soft maxPerHour=2, < hard=4）：仍在 soft，Sticky 依然保留 oa1！
+                {
+                    let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
+                    tr.accounts.remove(&oa2);
+                }
+                let after_iv = now + 61_000;
+                let (h2, s2) = partition_account_ids_for_providers(
+                    &snapshot,
+                    &["officeace"],
+                    &HashSet::new(),
+                    after_iv,
+                );
+                assert!(!h2.contains(&oa1));
+                assert!(s2.contains(&oa1));
+
+                let (fast_ceil, l_c) = scheduler_bridge::try_select_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-rhythm",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("sticky keeps oa1 under soft hourly ceiling");
+                assert_eq!(fast_ceil.account_id.as_deref(), Some(oa1.as_str()));
+                drop(l_c);
+
+                // 3) 此时 oa1 刚吃下第 4 次派发（>= hardMaxPerHour=4 失控硬刹车）-> 进 hard -> Sticky 必须干净迁移到 oa2！
+                let (h3, s3) = partition_account_ids_for_providers(
+                    &snapshot,
+                    &["officeace"],
+                    &HashSet::new(),
+                    after_iv,
+                );
+                assert!(h3.contains(&oa1));
+                assert!(!s3.contains(&oa1));
+
+                let (fast_mig, l_m) = scheduler_bridge::try_select_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-rhythm",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("hard ceiling migrates sticky to oa2");
+                assert_eq!(fast_mig.account_id.as_deref(), Some(oa2.as_str()));
+                drop(l_m);
             },
         );
     }

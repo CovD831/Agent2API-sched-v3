@@ -467,12 +467,24 @@ fn try_select_fast_inner(
         return None;
     }
 
-    // 果办滚动占比闸门（U2）纵深防御：若仍含 officeace 且已超限则无条件剥离；
-    // 剥离后若无任何剩余提供商，必须立刻返回 503，绝不能把空的 allowed_providers 传给 llm-pool-scheduler（空=放行全池）。
-    let (scoped_providers, share_blocked_officeace) =
-        super::officeace_share_regulator::filter_active_providers(
+    let settings = request_routing.settings;
+    let sticky_ttl_ms = routing::sticky_ttl_ms(settings.sticky);
+    let sticky_provider = if !conv_key.is_empty() && sticky_ttl_ms > 0 && tried_ids.is_empty() {
+        service
+            .scheduler
+            .inner
+            .sticky_provider_for(conv_key, keys.request_model(), now)
+    } else {
+        None
+    };
+
+    // 果办滚动占比闸门（U2 + Sticky 止新不断老）：
+    // preserveSticky=true 时允许已有 officeace Sticky 继续完成，仅对新流量与重试剥离 officeace。
+    let (scoped_providers, share_blocked_officeace, officeace_sticky_only) =
+        super::officeace_share_regulator::filter_active_providers_with_sticky(
             keys.request_model(),
             scoped_providers,
+            sticky_provider.as_deref(),
             now,
         );
     if scoped_providers.is_empty() && share_blocked_officeace {
@@ -492,44 +504,72 @@ fn try_select_fast_inner(
         ungated
     };
 
-    let daily_capped = super::officeace_daily_cap::capped_account_ids_for_providers(
-        &snapshot,
-        &active_providers,
-        now,
-    );
-    let sleeping = super::account_sleep_shift::sleeping_account_ids_for_providers(
-        &snapshot,
-        &active_providers,
-        &daily_capped,
-        now,
-    );
-    let rhythm_blocked = if super::account_rhythm::current_config(now).is_active() {
-        let mut rhythm_base = daily_capped.clone();
-        rhythm_base.extend(sleeping.iter().cloned());
-        super::account_rhythm::blocked_account_ids_for_providers(
+    let mut raccoon_sticky_only = false;
+    let active_providers: Vec<&str> = if active_providers.len() > 1
+        && active_providers.contains(&"raccoon")
+        && !super::raccoon_guard_state::share_allows_group(now)
+    {
+        if sticky_provider.as_deref() == Some("raccoon") {
+            raccoon_sticky_only = true;
+            active_providers
+        } else {
+            active_providers
+                .into_iter()
+                .filter(|p| *p != "raccoon")
+                .collect()
+        }
+    } else {
+        active_providers
+    };
+
+    let (daily_hard, daily_soft) =
+        super::officeace_daily_cap::partition_account_ids_for_providers(
+            &snapshot,
+            &active_providers,
+            now,
+        );
+    let mut daily_all = daily_hard.clone();
+    daily_all.extend(daily_soft.iter().cloned());
+
+    let (sleep_hard, sleep_soft) =
+        super::account_sleep_shift::partition_account_ids_for_providers(
+            &snapshot,
+            &active_providers,
+            &daily_all,
+            now,
+        );
+    let (rhythm_hard, rhythm_soft) = if super::account_rhythm::current_config(now).is_active() {
+        let mut rhythm_base = daily_all.clone();
+        rhythm_base.extend(sleep_hard.iter().cloned());
+        rhythm_base.extend(sleep_soft.iter().cloned());
+        super::account_rhythm::partition_account_ids_for_providers(
             &snapshot,
             &active_providers,
             &rhythm_base,
             now,
         )
     } else {
-        std::collections::HashSet::new()
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
     };
-    let raccoon_blocked = super::raccoon_guard_state::blocked_account_ids_for_providers(
-        &snapshot,
-        &active_providers,
-        now,
-    );
+    let (raccoon_hard, raccoon_soft) =
+        super::raccoon_guard_state::partition_account_ids_for_providers(
+            &snapshot,
+            &active_providers,
+            now,
+        );
     let rate_capped = super::account_health::rate_capped_account_ids_for_providers(
         &snapshot,
         &active_providers,
         now,
     );
     let merged_route_excluded: Option<std::collections::HashSet<String>> =
-        if daily_capped.is_empty()
-            && sleeping.is_empty()
-            && rhythm_blocked.is_empty()
-            && raccoon_blocked.is_empty()
+        if daily_hard.is_empty()
+            && sleep_hard.is_empty()
+            && rhythm_hard.is_empty()
+            && raccoon_hard.is_empty()
             && rate_capped.is_empty()
         {
             None
@@ -539,10 +579,10 @@ fn try_select_fast_inner(
                 .as_deref()
                 .cloned()
                 .unwrap_or_default();
-            merged.extend(daily_capped.iter().cloned());
-            merged.extend(sleeping.iter().cloned());
-            merged.extend(rhythm_blocked.iter().cloned());
-            merged.extend(raccoon_blocked.iter().cloned());
+            merged.extend(daily_hard.iter().cloned());
+            merged.extend(sleep_hard.iter().cloned());
+            merged.extend(rhythm_hard.iter().cloned());
+            merged.extend(raccoon_hard.iter().cloned());
             merged.extend(rate_capped.iter().cloned());
             Some(merged)
         };
@@ -550,8 +590,40 @@ fn try_select_fast_inner(
         .as_ref()
         .or(request_routing.excluded_set.as_deref());
 
-    let settings = request_routing.settings;
-    let sticky_ttl_ms = routing::sticky_ttl_ms(settings.sticky);
+    let soft_drain_set: Option<std::collections::HashSet<String>> = if daily_soft.is_empty()
+        && sleep_soft.is_empty()
+        && rhythm_soft.is_empty()
+        && raccoon_soft.is_empty()
+        && !officeace_sticky_only
+        && !raccoon_sticky_only
+    {
+        None
+    } else {
+        let mut soft = std::collections::HashSet::new();
+        soft.extend(daily_soft.iter().cloned());
+        soft.extend(sleep_soft.iter().cloned());
+        soft.extend(rhythm_soft.iter().cloned());
+        soft.extend(raccoon_soft.iter().cloned());
+        if officeace_sticky_only {
+            if let Some(list) = snapshot.by_provider.get("officeace") {
+                for acc in list {
+                    if let Some(id) = routing::account_id(acc) {
+                        soft.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        if raccoon_sticky_only {
+            if let Some(list) = snapshot.by_provider.get("raccoon") {
+                for acc in list {
+                    if let Some(id) = routing::account_id(acc) {
+                        soft.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        Some(soft)
+    };
 
     let mut local_excluded: Vec<String> = tried_ids.to_vec();
 
@@ -565,6 +637,7 @@ fn try_select_fast_inner(
             excluded_node_ids: &local_excluded,
             route_excluded_ids: route_excluded,
             route_allowed_ids: None,
+            soft_drain_ids: soft_drain_set.as_ref(),
             pinned_node_id: None,
             attempt_index: (tried_ids.len().min(u8::MAX as usize)) as u8,
             now_ms: now,
@@ -650,9 +723,17 @@ fn try_select_fast_inner(
                 // 不回写 feedback（我方整形不是上游状态）。非
                 // raccoon 账号在谓词内直接放行。
                 let raccoon_ok = if commit_probe {
-                    super::raccoon_guard_state::admission_for(pub_acc, now)
+                    super::raccoon_guard_state::admission_for_sticky(
+                        pub_acc,
+                        decision.sticky_hit,
+                        now,
+                    )
                 } else {
-                    super::raccoon_guard_state::admission_peek_for(pub_acc, now)
+                    super::raccoon_guard_state::admission_peek_for_sticky(
+                        pub_acc,
+                        decision.sticky_hit,
+                        now,
+                    )
                 };
                 if !raccoon_ok {
                     lease.release();
@@ -763,14 +844,23 @@ fn try_select_fast_inner(
                 if !commit_probe {
                     return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
                 }
+                if share_blocked_officeace
+                    && active_providers
+                        .iter()
+                        .all(|p| p.eq_ignore_ascii_case("officeace"))
+                {
+                    return Some(Err(super::officeace_share_regulator::share_capped_error(
+                        keys.request_model(),
+                    )));
+                }
                 if all_enabled_accounts_daily_capped(
                     &snapshot,
                     &active_providers,
-                    &daily_capped,
+                    &daily_all,
                     request_routing.excluded_set.as_deref(),
                 ) {
                     return Some(Err(super::officeace_daily_cap::daily_cap_error(
-                        daily_capped.len(),
+                        daily_all.len(),
                     )));
                 }
                 // Fall back to legacy diagnostic formatter so exact 503 reason text (disabled vs limiter vs empty) is preserved

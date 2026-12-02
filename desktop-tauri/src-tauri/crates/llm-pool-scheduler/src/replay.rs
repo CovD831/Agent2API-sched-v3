@@ -53,6 +53,7 @@ pub fn run_trace_replay<P: SchedulingPolicy>(
             excluded_node_ids: &[],
             route_excluded_ids: None,
             route_allowed_ids: None,
+            soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
             now_ms: item.arrival_ms,

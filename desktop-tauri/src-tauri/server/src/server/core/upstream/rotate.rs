@@ -213,14 +213,34 @@ pub(super) fn select_target_account_sync(
     request_routing: &super::route_context::RequestRouting,
 ) -> Result<RouteTarget, GatewayError> {
     let now_u2 = logging::now_ms();
-    let (effective_providers, share_blocked_officeace) = if pinned.is_none() {
-        super::officeace_share_regulator::filter_active_providers(
+    let settings = request_routing.settings;
+    let ttl = routing::sticky_ttl_ms(settings.sticky);
+    let snap = service
+        .route
+        .snapshot_for_model(conv_key, keys.request_model(), now_u2, ttl);
+    let sticky_hit_key: Option<&str> = if pinned.is_none() && tried_ids.is_empty() {
+        snap.sticky_hit.as_deref()
+    } else {
+        None
+    };
+    let sticky_provider = sticky_hit_key.and_then(|hit_key| {
+        let routing_snap = service.store.routing_snapshot();
+        let acc_id = hit_key.split("::").next().unwrap_or(hit_key);
+        routing_snap
+            .by_id
+            .get(acc_id)
+            .or_else(|| routing_snap.by_id.get(hit_key))
+            .map(|acc| routing::provider_of(acc).to_string())
+    });
+    let (effective_providers, share_blocked_officeace, officeace_sticky_only) = if pinned.is_none() {
+        super::officeace_share_regulator::filter_active_providers_with_sticky(
             keys.request_model(),
             providers.to_vec(),
+            sticky_provider.as_deref(),
             now_u2,
         )
     } else {
-        (providers.to_vec(), false)
+        (providers.to_vec(), false, false)
     };
     if effective_providers.is_empty() && share_blocked_officeace {
         return Err(super::officeace_share_regulator::share_capped_error(
@@ -289,70 +309,105 @@ pub(super) fn select_target_account_sync(
     // 在途计数快照取一次（锁是纳秒级的内存操作，见 connections.rs）：
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
-    let now = logging::now_ms();
-    // 单号自然日上限（U1）：达到今日配额后从候选池移除，绝不进兜底/回退。
-    let daily_capped_ids = if pinned.is_none() {
-        super::officeace_daily_cap::capped_attempt_keys(&accounts, now)
+    let now = now_u2;
+    // 单号自然日上限（U1）：硬上限无条件剔除；软排水模式下保留当前 Sticky 命中项（止新不断老）。
+    let (daily_hard_ids, daily_soft_ids) = if pinned.is_none() {
+        super::officeace_daily_cap::partition_attempt_keys(&accounts, now)
     } else {
-        std::collections::HashSet::new()
-    };
-    let candidates: Vec<Value> = if daily_capped_ids.is_empty() {
-        candidates
-    } else {
-        candidates
-            .into_iter()
-            .filter(|account| {
-                !daily_capped_ids.contains(&crate::server::core::routing_groups::attempt_key(account))
-            })
-            .collect()
-    };
-    // 确定性队列作息轮班：非指定单号场景下避开处于睡眠窗口的账号，安全底线已在模块内保障。
-    let sleeping_ids = if pinned.is_none() {
-        super::account_sleep_shift::sleeping_attempt_keys(
-            &candidates,
-            &daily_capped_ids,
-            now,
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
         )
-    } else {
-        std::collections::HashSet::new()
     };
-    let candidates: Vec<Value> = if sleeping_ids.is_empty() {
+    let mut daily_all_ids = daily_hard_ids.clone();
+    daily_all_ids.extend(daily_soft_ids.iter().cloned());
+
+    let is_soft_drain_blocked = |account: &Value, soft_set: &std::collections::HashSet<String>| {
+        let key = crate::server::core::routing_groups::attempt_key(account);
+        if sticky_hit_key == Some(key.as_str()) {
+            false
+        } else {
+            soft_set.contains(&key)
+        }
+    };
+    let is_officeace_share_soft_blocked = |account: &Value| {
+        if !officeace_sticky_only || routing::provider_of(account) != "officeace" {
+            return false;
+        }
+        let key = crate::server::core::routing_groups::attempt_key(account);
+        sticky_hit_key != Some(key.as_str())
+    };
+
+    let candidates: Vec<Value> = if daily_hard_ids.is_empty()
+        && daily_soft_ids.is_empty()
+        && !officeace_sticky_only
+    {
         candidates
     } else {
         candidates
             .into_iter()
             .filter(|account| {
-                !sleeping_ids.contains(&crate::server::core::routing_groups::attempt_key(account))
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !daily_hard_ids.contains(&key)
+                    && !is_soft_drain_blocked(account, &daily_soft_ids)
+                    && !is_officeace_share_soft_blocked(account)
             })
             .collect()
     };
-    // 全渠道拟人化使用节律：避开达到滚动小时天花板 / 休息窗 / 最小间距抖动的账号，安全底线已在模块内保障。
-    let rhythm_blocked_ids = if pinned.is_none()
+    // 确定性队列作息轮班：非指定单号场景下对新会话避开睡眠账号，已有 Sticky 默认止新不断老。
+    let (sleep_hard_ids, sleep_soft_ids) = if pinned.is_none() {
+        super::account_sleep_shift::partition_attempt_keys(&candidates, &daily_all_ids, now)
+    } else {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
+    };
+    let candidates: Vec<Value> = if sleep_hard_ids.is_empty() && sleep_soft_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !sleep_hard_ids.contains(&key) && !is_soft_drain_blocked(account, &sleep_soft_ids)
+            })
+            .collect()
+    };
+    // 全渠道拟人化使用节律：硬刹车无条件剔除，休息/软天花板/间距默认止新不断老。
+    let (rhythm_hard_ids, rhythm_soft_ids) = if pinned.is_none()
         && super::account_rhythm::current_config(now).is_active()
     {
-        let mut rhythm_base = daily_capped_ids.clone();
-        rhythm_base.extend(sleeping_ids.iter().cloned());
-        super::account_rhythm::blocked_attempt_keys(&candidates, &rhythm_base, now)
+        let mut rhythm_base = daily_all_ids.clone();
+        rhythm_base.extend(sleep_hard_ids.iter().cloned());
+        rhythm_base.extend(sleep_soft_ids.iter().cloned());
+        super::account_rhythm::partition_attempt_keys(&candidates, &rhythm_base, now)
     } else {
-        std::collections::HashSet::new()
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
     };
-    let candidates: Vec<Value> = if rhythm_blocked_ids.is_empty() {
+    let candidates: Vec<Value> = if rhythm_hard_ids.is_empty() && rhythm_soft_ids.is_empty() {
         candidates
     } else {
         candidates
             .into_iter()
             .filter(|account| {
-                !rhythm_blocked_ids
-                    .contains(&crate::server::core::routing_groups::attempt_key(account))
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !rhythm_hard_ids.contains(&key) && !is_soft_drain_blocked(account, &rhythm_soft_ids)
             })
             .collect()
     };
-    // ── 策略与运行期状态快照（route_state.rs 的那份内存，读不改写）────
-    // 粘性查找在这里顺手续了最近使用时刻 —— 「auto 档 5 分钟没往来就放手」
-    // 的计时由它维持。
-    let settings = request_routing.settings;
-    let ttl = routing::sticky_ttl_ms(settings.sticky);
-    let snap = service.route.snapshot_for_model(conv_key, keys.request_model(), now, ttl);
+    let effective_daily_capped: std::collections::HashSet<String> = {
+        let mut s = daily_hard_ids.clone();
+        for k in &daily_soft_ids {
+            if sticky_hit_key != Some(k.as_str()) {
+                s.insert(k.clone());
+            }
+        }
+        s
+    };
     // 轮转游标只在「本请求的第一次选路」前进：429 顺延的后续选路沿用同一
     // 起点往后走，否则一条请求会连跳好几位。
     //
@@ -403,7 +458,12 @@ pub(super) fn select_target_account_sync(
     let rate_capped = super::account_health::rate_capped_ids(&accounts, now);
     let urgency = super::account_health::urgency_map(&accounts, now);
     let active_accounts: std::borrow::Cow<'_, [Value]> =
-        if sleeping_ids.is_empty() && rhythm_blocked_ids.is_empty() {
+        if sleep_hard_ids.is_empty()
+            && sleep_soft_ids.is_empty()
+            && rhythm_hard_ids.is_empty()
+            && rhythm_soft_ids.is_empty()
+            && !officeace_sticky_only
+        {
             std::borrow::Cow::Borrowed(&accounts)
         } else {
             std::borrow::Cow::Owned(
@@ -411,7 +471,11 @@ pub(super) fn select_target_account_sync(
                     .iter()
                     .filter(|account| {
                         let key = crate::server::core::routing_groups::attempt_key(account);
-                        !sleeping_ids.contains(&key) && !rhythm_blocked_ids.contains(&key)
+                        !sleep_hard_ids.contains(&key)
+                            && !rhythm_hard_ids.contains(&key)
+                            && !is_soft_drain_blocked(account, &sleep_soft_ids)
+                            && !is_soft_drain_blocked(account, &rhythm_soft_ids)
+                            && !is_officeace_share_soft_blocked(account)
                     })
                     .cloned()
                     .collect(),
@@ -426,7 +490,7 @@ pub(super) fn select_target_account_sync(
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
             rate_capped: &rate_capped,
-            daily_capped: &daily_capped_ids,
+            daily_capped: &effective_daily_capped,
             urgency: &urgency,
             cursor,
             provider_cursors: provider_cursors.as_ref(),
@@ -449,7 +513,7 @@ pub(super) fn select_target_account_sync(
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
                 rate_capped: &rate_capped,
-                daily_capped: &daily_capped_ids,
+                daily_capped: &effective_daily_capped,
                 urgency: &urgency,
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
@@ -501,19 +565,26 @@ pub(super) fn select_target_account_sync(
             .iter()
             .filter(|account| !matches!(account.get("enabled"), Some(Value::Bool(false))))
             .count();
-        if !daily_capped_ids.is_empty() && enabled_total > 0 {
+        if !daily_all_ids.is_empty() && enabled_total > 0 {
             return Err(super::officeace_daily_cap::daily_cap_error(
-                daily_capped_ids.len(),
+                daily_all_ids.len(),
             ));
         }
-        if !sleeping_ids.is_empty() && enabled_total > 0 {
+        let sleep_blocked_len = sleep_hard_ids.len() + sleep_soft_ids.len();
+        if sleep_blocked_len > 0 && enabled_total > 0 {
             return Err(super::account_sleep_shift::sleep_shift_error(
-                sleeping_ids.len(),
+                sleep_blocked_len,
             ));
         }
-        if !rhythm_blocked_ids.is_empty() && enabled_total > 0 {
+        let rhythm_blocked_len = rhythm_hard_ids.len() + rhythm_soft_ids.len();
+        if rhythm_blocked_len > 0 && enabled_total > 0 {
             return Err(super::account_rhythm::rhythm_paced_error(
-                rhythm_blocked_ids.len(),
+                rhythm_blocked_len,
+            ));
+        }
+        if share_blocked_officeace && enabled_total > 0 {
+            return Err(super::officeace_share_regulator::share_capped_error(
+                keys.request_model(),
             ));
         }
         if !balance_blocked_ids.is_empty() && enabled_total > 0 {
@@ -609,19 +680,26 @@ pub(super) fn select_target_account_sync(
             503, "当前模型路由中的账号都没有可用凭证，请在路由页检查账号状态",
         ));
     }
-    if !daily_capped_ids.is_empty() {
+    if !daily_all_ids.is_empty() {
         return Err(super::officeace_daily_cap::daily_cap_error(
-            daily_capped_ids.len(),
+            daily_all_ids.len(),
         ));
     }
-    if !sleeping_ids.is_empty() {
+    let sleep_blocked_len = sleep_hard_ids.len() + sleep_soft_ids.len();
+    if sleep_blocked_len > 0 {
         return Err(super::account_sleep_shift::sleep_shift_error(
-            sleeping_ids.len(),
+            sleep_blocked_len,
         ));
     }
-    if !rhythm_blocked_ids.is_empty() {
+    let rhythm_blocked_len = rhythm_hard_ids.len() + rhythm_soft_ids.len();
+    if rhythm_blocked_len > 0 {
         return Err(super::account_rhythm::rhythm_paced_error(
-            rhythm_blocked_ids.len(),
+            rhythm_blocked_len,
+        ));
+    }
+    if share_blocked_officeace {
+        return Err(super::officeace_share_regulator::share_capped_error(
+            keys.request_model(),
         ));
     }
     decision["picked"] = Value::String(String::new());

@@ -49,10 +49,41 @@ pub fn beijing_day_bounds_ms(day: i64) -> (i64, i64) {
 /// 单个提供商的单号自然日上限配置（0 = 该维度关闭）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProviderDailyCap {
+    /// true = 双阶“止新不断老”（达到软阈值仅禁止新会话进入，已有 Sticky 会话继续完成，直到硬安全刹车）。
+    pub soft_drain: bool,
     pub default_requests: u64,
     pub unsubscribed_requests: u64,
     pub default_tokens: u64,
     pub unsubscribed_tokens: u64,
+    /// 净有效 Token 日限额（`max(0, prompt_tokens - cache_read_tokens) + completion_tokens`，0 = 关闭）。
+    pub default_effective_tokens: u64,
+    pub unsubscribed_effective_tokens: u64,
+    /// 硬安全刹车上限（仅当 `soft_drain == true` 时高于软上限作为兜底防刷；未配则按软上限 1.4x/1.5x 自动派生）。
+    pub default_hard_requests: u64,
+    pub unsubscribed_hard_requests: u64,
+    pub default_hard_tokens: u64,
+    pub unsubscribed_hard_tokens: u64,
+    pub default_hard_effective_tokens: u64,
+    pub unsubscribed_hard_effective_tokens: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedCaps {
+    pub soft_drain: bool,
+    pub soft_requests: u64,
+    pub soft_tokens: u64,
+    pub soft_effective_tokens: u64,
+    pub hard_requests: u64,
+    pub hard_tokens: u64,
+    pub hard_effective_tokens: u64,
+}
+
+fn scale_ceil(val: u64, num: u64, den: u64) -> u64 {
+    if val == 0 {
+        0
+    } else {
+        (val.saturating_mul(num).saturating_add(den - 1)) / den
+    }
 }
 
 impl ProviderDailyCap {
@@ -61,10 +92,23 @@ impl ProviderDailyCap {
             && self.unsubscribed_requests == 0
             && self.default_tokens == 0
             && self.unsubscribed_tokens == 0
+            && self.default_effective_tokens == 0
+            && self.unsubscribed_effective_tokens == 0
+            && self.default_hard_requests == 0
+            && self.unsubscribed_hard_requests == 0
+            && self.default_hard_tokens == 0
+            && self.unsubscribed_hard_tokens == 0
+            && self.default_hard_effective_tokens == 0
+            && self.unsubscribed_hard_effective_tokens == 0
     }
 
     pub fn uses_unsubscribed(&self) -> bool {
-        self.unsubscribed_requests > 0 || self.unsubscribed_tokens > 0
+        self.unsubscribed_requests > 0
+            || self.unsubscribed_tokens > 0
+            || self.unsubscribed_effective_tokens > 0
+            || self.unsubscribed_hard_requests > 0
+            || self.unsubscribed_hard_tokens > 0
+            || self.unsubscribed_hard_effective_tokens > 0
     }
 
     pub fn effective(&self, is_unsubscribed: bool) -> (u64, u64) {
@@ -79,6 +123,95 @@ impl ProviderDailyCap {
             self.default_tokens
         };
         (req_cap, tok_cap)
+    }
+
+    pub fn resolved_caps(&self, is_unsubscribed: bool) -> ResolvedCaps {
+        let soft_requests = if is_unsubscribed && self.unsubscribed_requests > 0 {
+            self.unsubscribed_requests
+        } else {
+            self.default_requests
+        };
+        let soft_tokens = if is_unsubscribed && self.unsubscribed_tokens > 0 {
+            self.unsubscribed_tokens
+        } else {
+            self.default_tokens
+        };
+        let soft_effective_tokens = if is_unsubscribed && self.unsubscribed_effective_tokens > 0 {
+            self.unsubscribed_effective_tokens
+        } else {
+            self.default_effective_tokens
+        };
+
+        let explicit_hard_req = if is_unsubscribed
+            && (self.unsubscribed_requests > 0 || self.unsubscribed_hard_requests > 0)
+        {
+            self.unsubscribed_hard_requests
+        } else {
+            self.default_hard_requests
+        };
+        let explicit_hard_tok = if is_unsubscribed
+            && (self.unsubscribed_tokens > 0 || self.unsubscribed_hard_tokens > 0)
+        {
+            self.unsubscribed_hard_tokens
+        } else {
+            self.default_hard_tokens
+        };
+        let explicit_hard_eff = if is_unsubscribed
+            && (self.unsubscribed_effective_tokens > 0
+                || self.unsubscribed_hard_effective_tokens > 0)
+        {
+            self.unsubscribed_hard_effective_tokens
+        } else {
+            self.default_hard_effective_tokens
+        };
+
+        let (hard_requests, hard_tokens, hard_effective_tokens) = if !self.soft_drain {
+            (
+                if explicit_hard_req > 0 {
+                    explicit_hard_req.max(soft_requests)
+                } else {
+                    soft_requests
+                },
+                if explicit_hard_tok > 0 {
+                    explicit_hard_tok.max(soft_tokens)
+                } else {
+                    soft_tokens
+                },
+                if explicit_hard_eff > 0 {
+                    explicit_hard_eff.max(soft_effective_tokens)
+                } else {
+                    soft_effective_tokens
+                },
+            )
+        } else {
+            (
+                if explicit_hard_req > 0 {
+                    explicit_hard_req.max(soft_requests)
+                } else {
+                    scale_ceil(soft_requests, 14, 10)
+                },
+                if explicit_hard_tok > 0 {
+                    explicit_hard_tok.max(soft_tokens)
+                } else {
+                    scale_ceil(soft_tokens, 15, 10)
+                },
+                if explicit_hard_eff > 0 {
+                    explicit_hard_eff.max(soft_effective_tokens)
+                } else {
+                    scale_ceil(soft_effective_tokens, 15, 10)
+                },
+            )
+        };
+
+        ResolvedCaps {
+            soft_drain: self.soft_drain,
+            soft_requests,
+            soft_tokens,
+            soft_effective_tokens,
+            hard_requests,
+            hard_tokens,
+            hard_effective_tokens,
+        }
     }
 }
 
@@ -131,28 +264,93 @@ impl DailyCapConfig {
                             default_requests: parse_positive_u64(raw_cap).unwrap_or(0),
                             ..ProviderDailyCap::default()
                         },
-                        Value::Object(sub) => ProviderDailyCap {
-                            default_requests: sub
+                        Value::Object(sub) => {
+                            let default_requests = sub
                                 .get("default")
                                 .or_else(|| sub.get("requests"))
                                 .and_then(parse_positive_u64)
-                                .unwrap_or(0),
-                            unsubscribed_requests: sub
+                                .unwrap_or(0);
+                            let unsubscribed_requests = sub
                                 .get("unsubscribed")
                                 .or_else(|| sub.get("unsubscribedRequests"))
                                 .and_then(parse_positive_u64)
-                                .unwrap_or(0),
-                            default_tokens: sub
+                                .unwrap_or(0);
+                            let default_tokens = sub
                                 .get("maxDailyTokens")
                                 .or_else(|| sub.get("tokens"))
                                 .and_then(parse_positive_u64)
-                                .unwrap_or(0),
-                            unsubscribed_tokens: sub
+                                .unwrap_or(0);
+                            let unsubscribed_tokens = sub
                                 .get("unsubscribedMaxDailyTokens")
                                 .or_else(|| sub.get("unsubscribedTokens"))
                                 .and_then(parse_positive_u64)
-                                .unwrap_or(0),
-                        },
+                                .unwrap_or(0);
+                            let default_effective_tokens = sub
+                                .get("maxDailyEffectiveTokens")
+                                .or_else(|| sub.get("effectiveTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let unsubscribed_effective_tokens = sub
+                                .get("unsubscribedMaxDailyEffectiveTokens")
+                                .or_else(|| sub.get("unsubscribedEffectiveTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let default_hard_requests = sub
+                                .get("defaultHard")
+                                .or_else(|| sub.get("hardRequests"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let unsubscribed_hard_requests = sub
+                                .get("unsubscribedHard")
+                                .or_else(|| sub.get("unsubscribedHardRequests"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let default_hard_tokens = sub
+                                .get("hardMaxDailyTokens")
+                                .or_else(|| sub.get("hardTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let unsubscribed_hard_tokens = sub
+                                .get("unsubscribedHardMaxDailyTokens")
+                                .or_else(|| sub.get("unsubscribedHardTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let default_hard_effective_tokens = sub
+                                .get("hardMaxDailyEffectiveTokens")
+                                .or_else(|| sub.get("hardEffectiveTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let unsubscribed_hard_effective_tokens = sub
+                                .get("unsubscribedHardMaxDailyEffectiveTokens")
+                                .or_else(|| sub.get("unsubscribedHardEffectiveTokens"))
+                                .and_then(parse_positive_u64)
+                                .unwrap_or(0);
+                            let has_explicit_hard = default_hard_requests > 0
+                                || unsubscribed_hard_requests > 0
+                                || default_hard_tokens > 0
+                                || unsubscribed_hard_tokens > 0
+                                || default_hard_effective_tokens > 0
+                                || unsubscribed_hard_effective_tokens > 0;
+                            let soft_drain = sub
+                                .get("softDrain")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(has_explicit_hard);
+                            ProviderDailyCap {
+                                soft_drain,
+                                default_requests,
+                                unsubscribed_requests,
+                                default_tokens,
+                                unsubscribed_tokens,
+                                default_effective_tokens,
+                                unsubscribed_effective_tokens,
+                                default_hard_requests,
+                                unsubscribed_hard_requests,
+                                default_hard_tokens,
+                                unsubscribed_hard_tokens,
+                                default_hard_effective_tokens,
+                                unsubscribed_hard_effective_tokens,
+                            }
+                        }
                         _ => ProviderDailyCap::default(),
                     };
                     if !parsed.is_empty() {
@@ -193,16 +391,25 @@ impl DailyCapConfig {
             .unwrap_or((0, 0))
     }
 
+    pub fn resolved_caps(&self, provider: &str, is_unsubscribed: bool) -> ResolvedCaps {
+        let key = provider.trim().to_ascii_lowercase();
+        self.providers
+            .get(&key)
+            .map(|p| p.resolved_caps(is_unsubscribed))
+            .unwrap_or_default()
+    }
+
     pub fn is_active(&self) -> bool {
         !self.providers.is_empty()
     }
 }
 
-/// 单个账号在当前北京自然日的累计用量（成功请求数 + 总 Token）。
+/// 单个账号在当前北京自然日的累计用量（成功请求数 + 总 Token + 净有效 Token）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DailyUsage {
     pub requests: u64,
     pub tokens: u64,
+    pub effective_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,9 +417,12 @@ struct CapBlock {
     usage: DailyUsage,
     req_cap: u64,
     tok_cap: u64,
+    eff_cap: u64,
     is_unsubscribed: bool,
+    is_hard: bool,
     hit_requests: bool,
     hit_tokens: bool,
+    hit_effective_tokens: bool,
 }
 
 fn parse_positive_u64(value: &Value) -> Option<u64> {
@@ -280,18 +490,20 @@ impl DailyCapTracker {
             let entry = self.counts.entry((prov.clone(), account_id)).or_default();
             entry.requests = entry.requests.max(db_val.requests);
             entry.tokens = entry.tokens.max(db_val.tokens);
+            entry.effective_tokens = entry.effective_tokens.max(db_val.effective_tokens);
         }
         self.seeded_providers.insert(prov);
     }
 
-    /// 记一次已结算成功的请求及其总 Token 消耗。只计入发起时刻（`record_ts_ms`）落在当日的请求，
+    /// 记一次已结算成功的请求及其总 Token 与净有效 Token 消耗。只计入发起时刻（`record_ts_ms`）落在当日的请求，
     /// 避免跨零点收尾的昨日请求污染今日配额。
-    pub fn note_settled_usage(
+    pub fn note_settled_usage_with_effective(
         &mut self,
         provider: &str,
         account_id: &str,
         record_ts_ms: i64,
         total_tokens: u64,
+        effective_tokens: u64,
         now_ms: i64,
     ) {
         self.ensure_day(now_ms);
@@ -308,6 +520,26 @@ impl DailyCapTracker {
             .or_default();
         entry.requests = entry.requests.saturating_add(1);
         entry.tokens = entry.tokens.saturating_add(total_tokens);
+        entry.effective_tokens = entry.effective_tokens.saturating_add(effective_tokens);
+    }
+
+    /// 记一次已结算成功的请求及其总 Token 消耗（未传净有效 Token 时按 `total_tokens` 计）。
+    pub fn note_settled_usage(
+        &mut self,
+        provider: &str,
+        account_id: &str,
+        record_ts_ms: i64,
+        total_tokens: u64,
+        now_ms: i64,
+    ) {
+        self.note_settled_usage_with_effective(
+            provider,
+            account_id,
+            record_ts_ms,
+            total_tokens,
+            total_tokens,
+            now_ms,
+        );
     }
 
     pub fn note_settled_success(
@@ -340,6 +572,10 @@ impl DailyCapTracker {
         self.usage_of(provider, account_id, now_ms).tokens
     }
 
+    pub fn effective_tokens_of(&mut self, provider: &str, account_id: &str, now_ms: i64) -> u64 {
+        self.usage_of(provider, account_id, now_ms).effective_tokens
+    }
+
     fn evaluate_block(
         &mut self,
         cfg: &DailyCapConfig,
@@ -351,21 +587,54 @@ impl DailyCapTracker {
         if account_id.is_empty() {
             return None;
         }
-        let (req_cap, tok_cap) = cfg.effective_caps(provider, is_unsubscribed);
-        if req_cap == 0 && tok_cap == 0 {
+        let resolved = cfg.resolved_caps(provider, is_unsubscribed);
+        if resolved.hard_requests == 0
+            && resolved.hard_tokens == 0
+            && resolved.hard_effective_tokens == 0
+            && resolved.soft_requests == 0
+            && resolved.soft_tokens == 0
+            && resolved.soft_effective_tokens == 0
+        {
             return None;
         }
         let usage = self.usage_of(provider, account_id, now_ms);
-        let hit_requests = req_cap > 0 && usage.requests >= req_cap;
-        let hit_tokens = tok_cap > 0 && usage.tokens >= tok_cap;
-        (hit_requests || hit_tokens).then_some(CapBlock {
-            usage,
-            req_cap,
-            tok_cap,
-            is_unsubscribed,
-            hit_requests,
-            hit_tokens,
-        })
+        let hit_hard_req = resolved.hard_requests > 0 && usage.requests >= resolved.hard_requests;
+        let hit_hard_tok = resolved.hard_tokens > 0 && usage.tokens >= resolved.hard_tokens;
+        let hit_hard_eff =
+            resolved.hard_effective_tokens > 0 && usage.effective_tokens >= resolved.hard_effective_tokens;
+        if hit_hard_req || hit_hard_tok || hit_hard_eff {
+            return Some(CapBlock {
+                usage,
+                req_cap: resolved.hard_requests,
+                tok_cap: resolved.hard_tokens,
+                eff_cap: resolved.hard_effective_tokens,
+                is_unsubscribed,
+                is_hard: true,
+                hit_requests: hit_hard_req,
+                hit_tokens: hit_hard_tok,
+                hit_effective_tokens: hit_hard_eff,
+            });
+        }
+        if resolved.soft_drain {
+            let hit_soft_req = resolved.soft_requests > 0 && usage.requests >= resolved.soft_requests;
+            let hit_soft_tok = resolved.soft_tokens > 0 && usage.tokens >= resolved.soft_tokens;
+            let hit_soft_eff = resolved.soft_effective_tokens > 0
+                && usage.effective_tokens >= resolved.soft_effective_tokens;
+            if hit_soft_req || hit_soft_tok || hit_soft_eff {
+                return Some(CapBlock {
+                    usage,
+                    req_cap: resolved.soft_requests,
+                    tok_cap: resolved.soft_tokens,
+                    eff_cap: resolved.soft_effective_tokens,
+                    is_unsubscribed,
+                    is_hard: false,
+                    hit_requests: hit_soft_req,
+                    hit_tokens: hit_soft_tok,
+                    hit_effective_tokens: hit_soft_eff,
+                });
+            }
+        }
+        None
     }
 
     pub fn is_capped_with_cohort(
@@ -398,7 +667,12 @@ impl DailyCapTracker {
         now_ms: i64,
     ) -> Option<String> {
         self.ensure_day(now_ms);
-        match self.last_cap_log_ms.get_mut(account_id) {
+        let log_key = if block.is_hard {
+            format!("{account_id}:hard")
+        } else {
+            format!("{account_id}:soft")
+        };
+        match self.last_cap_log_ms.get_mut(&log_key) {
             Some((last_ts, suppressed))
                 if now_ms.abs_diff(*last_ts) < LOG_THROTTLE_MS as u64 =>
             {
@@ -407,24 +681,29 @@ impl DailyCapTracker {
             }
             entry => {
                 let suppressed = entry.as_ref().map(|(_, s)| *s).unwrap_or(0);
-                self.last_cap_log_ms
-                    .insert(account_id.to_string(), (now_ms, 0));
+                self.last_cap_log_ms.insert(log_key, (now_ms, 0));
                 let cohort = if block.is_unsubscribed { " [unsubscribed]" } else { "" };
-                let reason = match (block.hit_requests, block.hit_tokens) {
-                    (true, true) => format!(
-                        "成功次数 {}/{} 且 Token {}/{}",
-                        block.usage.requests, block.req_cap, block.usage.tokens, block.tok_cap
-                    ),
-                    (true, false) => {
-                        format!("成功次数 {}/{}", block.usage.requests, block.req_cap)
-                    }
-                    (false, true) => {
-                        format!("Token 消耗 {}/{}", block.usage.tokens, block.tok_cap)
-                    }
-                    (false, false) => String::new(),
+                let mut parts = Vec::new();
+                if block.hit_requests {
+                    parts.push(format!("成功次数 {}/{}", block.usage.requests, block.req_cap));
+                }
+                if block.hit_tokens {
+                    parts.push(format!("总Token {}/{}", block.usage.tokens, block.tok_cap));
+                }
+                if block.hit_effective_tokens {
+                    parts.push(format!(
+                        "净有效Token {}/{}",
+                        block.usage.effective_tokens, block.eff_cap
+                    ));
+                }
+                let reason = parts.join(" 且 ");
+                let stage = if block.is_hard {
+                    "今日已达单号硬上限，已硬切断"
+                } else {
+                    "今日已达单号软上限（止新不断老：新会话已避让，已有 Sticky 继续收尾）"
                 };
                 Some(format!(
-                    "账号 {account_id} ({provider}{cohort}) 今日已达单号日上限（{reason}），已过滤（次日 00:00 +08:00 恢复；期间已折叠同类提示 {suppressed} 次）"
+                    "账号 {account_id} ({provider}{cohort}) {stage}（{reason}；次日 00:00 +08:00 恢复；期间已折叠同类提示 {suppressed} 次）"
                 ))
             }
         }
@@ -514,6 +793,11 @@ fn query_day_counts_from_db(db: &Db, provider: &str, day: i64) -> Option<HashMap
                     COALESCE(SUM(CASE \
                         WHEN total_tokens > 0 THEN total_tokens \
                         ELSE COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) \
+                    END), 0), \
+                    COALESCE(SUM(CASE \
+                        WHEN COALESCE(prompt_tokens, 0) > 0 OR COALESCE(completion_tokens, 0) > 0 \
+                            THEN MAX(0, COALESCE(prompt_tokens, 0) - COALESCE(cache_read_tokens, 0)) + MAX(0, COALESCE(completion_tokens, 0)) \
+                        ELSE MAX(0, COALESCE(total_tokens, 0) - COALESCE(cache_read_tokens, 0)) \
                     END), 0) \
              FROM requests \
              WHERE provider = ?1 \
@@ -530,17 +814,19 @@ fn query_day_counts_from_db(db: &Db, provider: &str, day: i64) -> Option<HashMap
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
         let mut out = HashMap::new();
         for row in rows {
-            let (account_id, requests, tokens) = row?;
-            if requests > 0 || tokens > 0 {
+            let (account_id, requests, tokens, effective_tokens) = row?;
+            if requests > 0 || tokens > 0 || effective_tokens > 0 {
                 out.insert(
                     account_id,
                     DailyUsage {
                         requests: requests.max(0) as u64,
                         tokens: tokens.max(0) as u64,
+                        effective_tokens: effective_tokens.max(0) as u64,
                     },
                 );
             }
@@ -617,12 +903,13 @@ fn ensure_seeded_for_providers<'a>(
     }
 }
 
-/// 终态请求落库成功后调用：原子增量记录今日成功请求数与 Token 消耗。
-pub fn note_settled_usage(
+/// 终态请求落库成功后调用：原子增量记录今日成功请求数、总 Token 与净有效 Token 消耗。
+pub fn note_settled_usage_with_effective(
     provider: &str,
     account_id: &str,
     record_ts_ms: i64,
     total_tokens: u64,
+    effective_tokens: u64,
 ) {
     if provider.trim().is_empty() || account_id.is_empty() {
         return;
@@ -633,7 +920,24 @@ pub fn note_settled_usage(
         return;
     }
     let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
-    guard.note_settled_usage(&prov_lower, account_id, record_ts_ms, total_tokens, now_ms);
+    guard.note_settled_usage_with_effective(
+        &prov_lower,
+        account_id,
+        record_ts_ms,
+        total_tokens,
+        effective_tokens,
+        now_ms,
+    );
+}
+
+/// 终态请求落库成功后调用：原子增量记录今日成功请求数与 Token 消耗。
+pub fn note_settled_usage(
+    provider: &str,
+    account_id: &str,
+    record_ts_ms: i64,
+    total_tokens: u64,
+) {
+    note_settled_usage_with_effective(provider, account_id, record_ts_ms, total_tokens, total_tokens);
 }
 
 pub fn note_settled_success(provider: &str, account_id: &str, record_ts_ms: i64) {
@@ -664,11 +968,11 @@ pub fn is_account_capped(account: &Value, now_ms: i64) -> bool {
     guard.is_capped_with_cohort(&cfg, provider, id, is_unsub, now_ms)
 }
 
-fn collect_capped_from_items<'a, I>(
+fn partition_capped_from_items<'a, I>(
     cfg: &DailyCapConfig,
     items: I,
     now_ms: i64,
-) -> HashSet<String>
+) -> (HashSet<String>, HashSet<String>)
 where
     I: IntoIterator<Item = (&'a str, &'a str, String)>,
 {
@@ -678,7 +982,7 @@ where
         .filter(|(provider, id, _)| cfg.has_provider_cap(provider) && !id.is_empty())
         .collect();
     if candidates.is_empty() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let resolved: Vec<(&'a str, &'a str, String, bool)> =
         crate::server::core::usage_records::with_balance_facts(|facts| {
@@ -693,13 +997,18 @@ where
                 })
                 .collect()
         });
-    let mut capped = HashSet::new();
+    let mut hard = HashSet::new();
+    let mut soft = HashSet::new();
     let mut logs: Vec<String> = Vec::new();
     {
         let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
         for (provider, id, out_key, is_unsub) in resolved {
             if let Some(block) = guard.evaluate_block(cfg, provider, id, is_unsub, now_ms) {
-                capped.insert(out_key);
+                if block.is_hard {
+                    hard.insert(out_key);
+                } else {
+                    soft.insert(out_key);
+                }
                 if let Some(line) = guard.maybe_format_block_log(id, provider, block, now_ms) {
                     logs.push(line);
                 }
@@ -709,21 +1018,21 @@ where
     for line in logs {
         logging::log("[OfficeAceCap]", &line);
     }
-    capped
+    (hard, soft)
 }
 
-/// 计算候选列表中已达日上限的 `attempt_key` 集合（供 `rotate` / `plan_route` / 队列预览使用）。
-pub fn capped_attempt_keys(accounts: &[Value], now_ms: i64) -> HashSet<String> {
+/// 分离计算候选列表中达硬上限与达软上限（止新不断老）的 `attempt_key` 集合。
+pub fn partition_attempt_keys(accounts: &[Value], now_ms: i64) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     ensure_seeded_for_providers(
         &cfg,
         accounts.iter().map(routing::provider_of),
         now_ms,
     );
-    collect_capped_from_items(
+    partition_capped_from_items(
         &cfg,
         accounts.iter().filter_map(|account| {
             let provider = routing::provider_of(account);
@@ -734,18 +1043,25 @@ pub fn capped_attempt_keys(accounts: &[Value], now_ms: i64) -> HashSet<String> {
     )
 }
 
-/// 计算指定 providers 下已达日上限的 `account_id` 集合（供 `scheduler_bridge::try_select_fast` 并入 `route_excluded_ids`）。
-pub fn capped_account_ids_for_providers(
+/// 计算候选列表中已达日上限的 `attempt_key` 集合（供 `plan_route` / 队列预览使用）。
+pub fn capped_attempt_keys(accounts: &[Value], now_ms: i64) -> HashSet<String> {
+    let (mut hard, soft) = partition_attempt_keys(accounts, now_ms);
+    hard.extend(soft);
+    hard
+}
+
+/// 分离计算指定 providers 下达硬上限与达软上限（止新不断老）的 `account_id` 集合。
+pub fn partition_account_ids_for_providers(
     snapshot: &RoutingSnapshot,
     providers: &[&str],
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     ensure_seeded_for_providers(&cfg, providers.iter().copied(), now_ms);
-    collect_capped_from_items(
+    partition_capped_from_items(
         &cfg,
         providers.iter().flat_map(|&provider| {
             snapshot
@@ -761,6 +1077,17 @@ pub fn capped_account_ids_for_providers(
         }),
         now_ms,
     )
+}
+
+/// 计算指定 providers 下已达日上限的 `account_id` 集合（硬上限 ∪ 软上限）。
+pub fn capped_account_ids_for_providers(
+    snapshot: &RoutingSnapshot,
+    providers: &[&str],
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) = partition_account_ids_for_providers(snapshot, providers, now_ms);
+    hard.extend(soft);
+    hard
 }
 
 #[cfg(test)]
@@ -813,10 +1140,29 @@ impl TestCapGuard {
         tokens: u64,
         now_ms: i64,
     ) {
+        self.seed_usage_with_effective(provider, account_id, requests, tokens, tokens, now_ms);
+    }
+
+    pub(crate) fn seed_usage_with_effective(
+        &self,
+        provider: &str,
+        account_id: &str,
+        requests: u64,
+        tokens: u64,
+        effective_tokens: u64,
+        now_ms: i64,
+    ) {
         let mut guard = tracker().lock().unwrap_or_else(|e| e.into_inner());
         guard.ensure_day(now_ms);
         let mut map = HashMap::new();
-        map.insert(account_id.to_string(), DailyUsage { requests, tokens });
+        map.insert(
+            account_id.to_string(),
+            DailyUsage {
+                requests,
+                tokens,
+                effective_tokens,
+            },
+        );
         guard.apply_seed(beijing_day(now_ms), provider, map);
     }
 }
@@ -1490,12 +1836,16 @@ mod tests {
             usage: DailyUsage {
                 requests: 50,
                 tokens: 1_000,
+                effective_tokens: 200,
             },
             req_cap: 50,
             tok_cap: 0,
+            eff_cap: 0,
             is_unsubscribed: true,
+            is_hard: true,
             hit_requests: true,
             hit_tokens: false,
+            hit_effective_tokens: false,
         };
         let first = tracker
             .maybe_format_block_log("oa-1", "officeace", block, now)
@@ -1517,5 +1867,251 @@ mod tests {
             .maybe_format_block_log("oa-1", "officeace", block, now + LOG_THROTTLE_MS)
             .expect("节流窗到期后应恢复输出并汇报折叠次数");
         assert!(after.contains("折叠同类提示 2 次"), "{after}");
+    }
+
+    #[test]
+    fn wave2_effective_token_accounting_excludes_cache_reads_in_live_and_db_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("u1-eff.db")).unwrap();
+        let now = logging::now_ms();
+        // 配置净有效 Token 软上限 1.6M（硬 2.5M）：10M 总 Token 里含 9M cache_read -> 净有效仅 1.1M，不得被误杀！
+        let kv_val = r#"{"officeace":{"softDrain":true,"unsubscribedMaxDailyEffectiveTokens":1600000,"unsubscribedHardMaxDailyEffectiveTokens":2500000}}"#;
+        db.with(|conn| {
+            conn.execute(
+                "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                rusqlite::params![KEY_OFFICEACE_DAILY_CAP, kv_val],
+            )
+            .unwrap();
+        });
+        let _guard = TestCapGuard::with_db(Some(db.clone()), now);
+        let stats = RequestStats::with_db(Some(db.clone()), Retention::default);
+
+        crate::server::core::usage_records::set_balance_fact_for_test(
+            "oa-cache",
+            Some(crate::server::core::usage_records::BalanceFact {
+                remaining: None,
+                unlimited: false,
+            }),
+        );
+
+        let mut e1 = NewRequestEntry::new("glm-5.3", 200);
+        e1.id = "eff-live-1".to_string();
+        e1.ts = Some(now);
+        e1.provider = Some("officeace".to_string());
+        e1.account_id = "oa-cache".to_string();
+        e1.prompt_tokens = 10_000_000;
+        e1.cache_read_tokens = 9_000_000;
+        e1.completion_tokens = 100_000;
+        e1.total_tokens = 10_100_000;
+        stats.record(e1);
+
+        let cfg = current_config(now);
+        {
+            let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
+            let usage = tr.usage_of("officeace", "oa-cache", now);
+            assert_eq!(usage.tokens, 10_100_000);
+            assert_eq!(usage.effective_tokens, 1_100_000);
+            assert!(
+                tr.evaluate_block(&cfg, "officeace", "oa-cache", true, now)
+                    .is_none(),
+                "10.1M raw tokens with 9M cache_read is only 1.1M effective < 1.6M soft cap"
+            );
+        }
+
+        // 再消耗 600k 非缓存净 Token -> 累计 1.7M effective -> 触发软限流（is_hard=false）
+        let mut e2 = NewRequestEntry::new("glm-5.3", 200);
+        e2.id = "eff-live-2".to_string();
+        e2.ts = Some(now);
+        e2.provider = Some("officeace".to_string());
+        e2.account_id = "oa-cache".to_string();
+        e2.prompt_tokens = 500_000;
+        e2.cache_read_tokens = 0;
+        e2.completion_tokens = 100_000;
+        e2.total_tokens = 600_000;
+        stats.record(e2);
+
+        {
+            let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
+            let blk = tr
+                .evaluate_block(&cfg, "officeace", "oa-cache", true, now)
+                .expect("1.7M effective must hit 1.6M soft cap");
+            assert!(!blk.is_hard);
+            assert!(blk.hit_effective_tokens);
+        }
+
+        // 清空内存 tracker 验证重启从 SQLite 播种出的 effective_tokens 完全一致（1.7M）
+        *tracker().lock().unwrap_or_else(|e| e.into_inner()) = DailyCapTracker::new(now);
+        ensure_seeded_for_providers(&cfg, std::iter::once("officeace"), now);
+        {
+            let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(tr.effective_tokens_of("officeace", "oa-cache", now), 1_700_000);
+            let blk = tr
+                .evaluate_block(&cfg, "officeace", "oa-cache", true, now)
+                .expect("DB re-seed must preserve 1.7M effective tokens");
+            assert!(!blk.is_hard);
+        }
+
+        // 再加 900k 净 Token -> 2.6M >= 2.5M hard cap -> is_hard=true
+        let mut e3 = NewRequestEntry::new("glm-5.3", 200);
+        e3.id = "eff-live-3".to_string();
+        e3.ts = Some(now);
+        e3.provider = Some("officeace".to_string());
+        e3.account_id = "oa-cache".to_string();
+        e3.prompt_tokens = 800_000;
+        e3.cache_read_tokens = 0;
+        e3.completion_tokens = 100_000;
+        e3.total_tokens = 900_000;
+        stats.record(e3);
+        {
+            let mut tr = tracker().lock().unwrap_or_else(|e| e.into_inner());
+            let blk = tr
+                .evaluate_block(&cfg, "officeace", "oa-cache", true, now)
+                .expect("2.6M effective must hit 2.5M hard cap");
+            assert!(blk.is_hard);
+        }
+
+        crate::server::core::usage_records::set_balance_fact_for_test("oa-cache", None);
+    }
+
+    #[test]
+    fn wave2_soft_drain_preserves_sticky_session_until_hard_brake() {
+        let _vis = crate::server::core::account_store::store_view::TestVisibleProvidersGuard::allow(&[
+            "officeace",
+        ]);
+        let now = logging::now_ms();
+        let (_dir, service) = setup_store_with_accounts(&[
+            ("oa-1", "officeace", 10, true),
+            ("oa-2", "officeace", 20, true),
+        ]);
+        let snapshot = service.store.routing_snapshot();
+        let oa_ids: Vec<String> = snapshot
+            .by_provider
+            .get("officeace")
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_string())
+            .collect();
+        let oa1 = oa_ids[0].clone();
+        let oa2 = oa_ids[1].clone();
+
+        crate::server::core::usage_records::set_balance_fact_for_test(
+            &oa1,
+            Some(crate::server::core::usage_records::BalanceFact {
+                remaining: None,
+                unlimited: false,
+            }),
+        );
+        crate::server::core::usage_records::set_balance_fact_for_test(
+            &oa2,
+            Some(crate::server::core::usage_records::BalanceFact {
+                remaining: None,
+                unlimited: false,
+            }),
+        );
+
+        let cfg = DailyCapConfig::parse_kv_value(Some(
+            r#"{"officeace":{"softDrain":true,"unsubscribed":110,"unsubscribedHard":160}}"#,
+        ));
+        let guard = TestCapGuard::new(Some(cfg), now);
+
+        service.scheduler.ensure_synced(&service.store, now);
+        service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+            node_id: oa1.clone(),
+            model: "glm-5.3".into(),
+            sticky_key: "sess-soft-keep".into(),
+            sticky_ttl_ms: 3_600_000,
+            kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                ttft_ms: Some(100),
+                total_ms: 200,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: now,
+        });
+        service.route.sticky_bind(
+            "sess-soft-keep",
+            "glm-5.3",
+            &oa1,
+            "header",
+            now,
+            3_600_000,
+            service.route.sticky_generation(),
+        );
+
+        // oa1 到达软上限 120 (< 硬上限 160)：进入 soft_drain，而非 hard
+        guard.seed_count("officeace", &oa1, 120, now);
+        let (hard, soft) = partition_account_ids_for_providers(&snapshot, &["officeace"], now);
+        assert!(!hard.contains(&oa1));
+        assert!(soft.contains(&oa1));
+
+        let keys = routing::CooldownKeys::new("glm-5.3");
+        let routing_cfg = test_routing(&service, "glm-5.3");
+
+        // 1) 已有 Sticky 会话在快路径和 legacy 路径都继续命中 oa1！
+        let (fast_sticky, l_s) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-soft-keep",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("sticky keeps soft-drained oa1");
+        assert_eq!(fast_sticky.account_id.as_deref(), Some(oa1.as_str()));
+        drop(l_s);
+
+        let legacy_sticky = rotate::select_target_account_sync(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-soft-keep",
+            &routing_cfg,
+        )
+        .expect("legacy sticky keeps soft-drained oa1");
+        assert_eq!(legacy_sticky.account_id.as_deref(), Some(oa1.as_str()));
+
+        // 2) 全新会话严格避开软上限的 oa1，落到 oa2
+        let (fast_new, l_n) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-fresh",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("new session avoids soft-drained oa1");
+        assert_eq!(fast_new.account_id.as_deref(), Some(oa2.as_str()));
+        drop(l_n);
+
+        // 3) oa1 继续消耗到硬安全刹车 160 -> 转入 hard -> Sticky 必须干净迁移到 oa2！
+        guard.seed_count("officeace", &oa1, 160, now);
+        let (hard2, soft2) = partition_account_ids_for_providers(&snapshot, &["officeace"], now);
+        assert!(hard2.contains(&oa1));
+        assert!(!soft2.contains(&oa1));
+
+        let (fast_migrated, l_m) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-soft-keep",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("hard brake migrates sticky to oa2");
+        assert_eq!(fast_migrated.account_id.as_deref(), Some(oa2.as_str()));
+        drop(l_m);
+
+        crate::server::core::usage_records::set_balance_fact_for_test(&oa1, None);
+        crate::server::core::usage_records::set_balance_fact_for_test(&oa2, None);
     }
 }

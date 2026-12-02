@@ -54,6 +54,26 @@ impl ShardedStickyTable {
         &self.shards[idx]
     }
 
+    /// Looks up a sticky binding in $O(1)$ without refreshing its sliding TTL.
+    pub fn peek_slot(
+        &self,
+        sticky_key: &str,
+        model: &str,
+        now_ms: i64,
+    ) -> Option<(SlotId, String)> {
+        if sticky_key.is_empty() {
+            return None;
+        }
+        let hash = composite_hash(sticky_key, model);
+        let shard = self.locate(hash).lock().unwrap_or_else(|e| e.into_inner());
+        match shard.entries.get(&hash) {
+            Some(entry) if entry.expires_at_ms > now_ms => {
+                Some((entry.slot_id, entry.node_id.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Looks up a sticky binding in $O(1)$ and refreshes its sliding TTL if alive.
     pub fn lookup_and_touch(
         &self,

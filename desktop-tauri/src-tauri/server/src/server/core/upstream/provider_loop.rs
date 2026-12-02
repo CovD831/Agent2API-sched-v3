@@ -646,35 +646,51 @@ pub(super) async fn forward_with_providers(
     // 错误，所以返回 Result）。
     let candidates = filter_by_key_scope(candidates, ctx.key_scope, &model)?;
     let candidates = super::native_payload::filter_candidates(&ctx, candidates)?;
-    // ── 小浣熊份额闸门（调度加固 R3）──────────────────────────
-    // raccoon 在全池 attempt 占比达到生效上限（软上限 70%，或全池
-    // 1 小时 200109 计数超阈值后的健康收窄值，两者共用 ShareGate
-    // 一个执行点）时，本轮把 raccoon 从候选链摘下、保第二条腿
-    // 温热。只在还有其他家可走时摘（raccoon 是唯一候选时照常放
-    // 行，与 readiness 闸门「全被挡住照旧返回原池」同一哲学）；
-    // 计数来自遥测喂入的滚动 1 小时全池窗，冷启动空窗放行。
+    let now_ms = logging::now_ms();
+    let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, &ctx.body);
+    let sticky_ttl_ms = ctx.routing.settings.sticky.ttl_ms().unwrap_or(0);
+    let sticky_provider = if !conv_key.is_empty() && sticky_ttl_ms > 0 {
+        service
+            .scheduler
+            .inner
+            .sticky_provider_for(&conv_key, &model, now_ms)
+    } else {
+        None
+    };
+    // ── 小浣熊份额闸门（调度加固 R3 + Wave 2 止新不断老）──────
+    // 仅新会话/无 sticky 或非 raccoon sticky 命中时从候选链摘除 raccoon；
+    // 已有 raccoon Sticky 会话继续放行并在选路内层对该会话仅开放已绑定节点。
     let candidates = if candidates.len() > 1
         && candidates.iter().any(|provider| provider == "raccoon")
-        && !super::raccoon_guard_state::share_allows_group(logging::now_ms())
+        && !super::raccoon_guard_state::share_allows_group(now_ms)
     {
-        logging::verbose(
-            "[RaccoonGuard]",
-            &format!("模型 {model} 本轮 raccoon 份额已达上限，候选链摘除 raccoon（份额闸门）"),
-        );
-        candidates
-            .into_iter()
-            .filter(|provider| provider != "raccoon")
-            .collect::<Vec<_>>()
+        if sticky_provider.as_deref() == Some("raccoon") {
+            logging::verbose(
+                "[RaccoonGuard]",
+                &format!(
+                    "模型 {model} 本轮 raccoon 份额已达上限，为已有 Sticky 会话放行收敛（止新不断老）"
+                ),
+            );
+            candidates
+        } else {
+            logging::verbose(
+                "[RaccoonGuard]",
+                &format!("模型 {model} 本轮 raccoon 份额已达上限，候选链摘除 raccoon（份额闸门）"),
+            );
+            candidates
+                .into_iter()
+                .filter(|provider| provider != "raccoon")
+                .collect::<Vec<_>>()
+        }
     } else {
         candidates
     };
-    // ── 果办（officeace）滚动窗口占比调节器（U2）────────────────
-    // 占比达到目标后无条件在选路前摘除 officeace，绝不放行回退；
-    // 无其余候选时显式返回 503（officeace_share_capped）。
-    let candidates = super::officeace_share_regulator::filter_providers(
+    // ── 果办（officeace）滚动窗口占比调节器（U2 + Sticky 止新不断老）──
+    let candidates = super::officeace_share_regulator::filter_providers_with_sticky(
         &model,
         candidates,
-        logging::now_ms(),
+        sticky_provider.as_deref(),
+        now_ms,
     )?;
     // 候选链已是 id 空间（`route_for_forward` 的返回值，见 router 的模块头）：
     // 内置家与自定义家的 id 同列，自定义 id 直接透传给选路与分派。

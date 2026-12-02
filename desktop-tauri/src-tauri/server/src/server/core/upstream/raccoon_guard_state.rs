@@ -86,6 +86,13 @@ impl AccountGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaccoonPeekState {
+    Clear,
+    SoftDrain,
+    HardBlock,
+}
+
 #[derive(Debug)]
 pub struct GuardState {
     cfg: RaccoonGuardConfig,
@@ -135,23 +142,36 @@ impl GuardState {
         entry
     }
 
-    /// 只读零副作用准入判定（供预筛选 `route_excluded_ids` 与 `try_peek_next_fast` 使用）：
-    /// 与 `admission` 同口径，但不创建状态条目，也不消耗 `RestrictedDecision::Probe` 配额。
-    pub fn is_admissible_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> bool {
+    /// 只读零副作用分类判定：`Clear` = 全放行；`SoftDrain` = 休息窗/软天花板/间距（止新不断老）；
+    /// `HardBlock` = `200109` 受限或 1 小时 attempt 数达失控硬上限（连 Sticky 也切走）。
+    pub fn classify_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> RaccoonPeekState {
         let Some(entry) = self.accounts.get(account_id) else {
-            return true;
+            return RaccoonPeekState::Clear;
         };
         match restricted_decide(&self.cfg, entry.restricted.as_ref(), now_ms) {
             RestrictedDecision::Blocked { .. } | RestrictedDecision::ProbeExhausted { .. } => {
-                return false;
+                return RaccoonPeekState::HardBlock;
             }
             RestrictedDecision::Probe => {
-                return true;
+                return RaccoonPeekState::Clear;
             }
             RestrictedDecision::Clear => {}
         }
+        let hard_ceiling = self.cfg.ceiling_for(cohort).saturating_mul(2);
+        if hard_ceiling > 0 {
+            let hour_start = now_ms - 3_600_000;
+            let in_hour = entry
+                .rhythm
+                .attempt_log
+                .iter()
+                .filter(|t| **t > hour_start)
+                .count() as u32;
+            if in_hour >= hard_ceiling {
+                return RaccoonPeekState::HardBlock;
+            }
+        }
         if entry.rhythm.phase == RhythmPhase::Rest && now_ms < entry.rhythm.rest_until_ms {
-            return false;
+            return RaccoonPeekState::SoftDrain;
         }
         if entry.rhythm.phase == RhythmPhase::Burst
             && entry.rhythm.attempts_in_burst > 0
@@ -159,12 +179,83 @@ impl GuardState {
             && now_ms - entry.rhythm.burst_started_ms >= self.cfg.burst_window_ms
             && self.cfg.rest_window_ms > 0
         {
-            return false;
+            return RaccoonPeekState::SoftDrain;
         }
-        matches!(
+        if matches!(
             rhythm_decide(&self.cfg, cohort, &entry.rhythm, account_id, now_ms),
             RhythmDecision::Allowed
+        ) {
+            RaccoonPeekState::Clear
+        } else {
+            RaccoonPeekState::SoftDrain
+        }
+    }
+
+    /// 只读零副作用准入判定（供非 sticky 预筛选使用）：
+    /// 与 `admission` 同口径，但不创建状态条目，也不消耗 `RestrictedDecision::Probe` 配额。
+    pub fn is_admissible_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> bool {
+        matches!(
+            self.classify_peek(account_id, cohort, now_ms),
+            RaccoonPeekState::Clear
         )
+    }
+
+    /// Sticky 感知的只读准入判定：已建链 Sticky 会话仅因 200109 受限或失控 2x 硬上限被拦。
+    pub fn is_admissible_peek_sticky(
+        &self,
+        account_id: &str,
+        cohort: Cohort,
+        is_sticky_hit: bool,
+        now_ms: i64,
+    ) -> bool {
+        if !is_sticky_hit {
+            return self.is_admissible_peek(account_id, cohort, now_ms);
+        }
+        !matches!(
+            self.classify_peek(account_id, cohort, now_ms),
+            RaccoonPeekState::HardBlock
+        )
+    }
+
+    /// Sticky 感知的准入判定：非 Sticky 按完整节律/休息窗过滤；已有 Sticky 会话只对 200109 受限
+    /// 与失控 2x 小时天花板强切，绝不因 10m 休息窗/间隔抖动/软天花板拆散上下文缓存。
+    pub fn admission_sticky(
+        &mut self,
+        account_id: &str,
+        cohort: Cohort,
+        is_sticky_hit: bool,
+        now_ms: i64,
+    ) -> bool {
+        if !is_sticky_hit {
+            return self.admission(account_id, cohort, now_ms);
+        }
+        let cfg = self.cfg.clone();
+        let entry = self.account_mut(account_id, cohort, now_ms);
+        rhythm_advance(&cfg, &mut entry.rhythm, now_ms);
+        match restricted_decide(&cfg, entry.restricted.as_ref(), now_ms) {
+            RestrictedDecision::Blocked { .. } | RestrictedDecision::ProbeExhausted { .. } => {
+                return false;
+            }
+            RestrictedDecision::Probe => {
+                if let Some(state) = entry.restricted.as_mut() {
+                    restricted_record_probe(&cfg, state, now_ms);
+                }
+                return true;
+            }
+            RestrictedDecision::Clear => {}
+        }
+        let hard_ceiling = cfg.ceiling_for(cohort).saturating_mul(2);
+        if hard_ceiling == 0 {
+            return true;
+        }
+        let hour_start = now_ms - 3_600_000;
+        let in_hour = entry
+            .rhythm
+            .attempt_log
+            .iter()
+            .filter(|t| **t > hour_start)
+            .count() as u32;
+        in_hour < hard_ceiling
     }
 
     /// 准入判定（选号层在候选定版前问）：restricted 优先（期内零
@@ -347,11 +438,28 @@ pub fn cohort_of(account: &Value) -> Cohort {
         .unwrap_or(Cohort::Untagged)
 }
 
+/// 选号层 Sticky 感知准入：已有 Sticky 仅因 200109 受限或 2x 失控天花板切换；非 Sticky 执行完整节律整形。
+pub fn admission_for_sticky(account: &Value, is_sticky_hit: bool, now_ms: i64) -> bool {
+    if routing::provider_of(account) != "raccoon" {
+        return true;
+    }
+    let Some(id) = routing::account_id(account) else {
+        return true;
+    };
+    let cohort = cohort_of(account);
+    with_state(|state| state.admission_sticky(id, cohort, is_sticky_hit, now_ms))
+}
+
 /// 选号层准入（快路径候选定版前问）：非 raccoon 一律放行；
 /// raccoon 走状态表判定（restricted/节律）。**不回写调度器
 /// feedback**——与 M3 速率天花板同一纪律：这是我方整形，不是
 /// 上游状态，伪造 RateLimited 会让调度器再冷却一遍。
 pub fn admission_for(account: &Value, now_ms: i64) -> bool {
+    admission_for_sticky(account, false, now_ms)
+}
+
+/// Sticky 感知只读零副作用准入判定。
+pub fn admission_peek_for_sticky(account: &Value, is_sticky_hit: bool, now_ms: i64) -> bool {
     if routing::provider_of(account) != "raccoon" {
         return true;
     }
@@ -359,35 +467,29 @@ pub fn admission_for(account: &Value, now_ms: i64) -> bool {
         return true;
     };
     let cohort = cohort_of(account);
-    with_state(|state| state.admission(id, cohort, now_ms))
+    with_state(|state| state.is_admissible_peek_sticky(id, cohort, is_sticky_hit, now_ms))
 }
 
 /// 只读零副作用准入判定（供 `try_peek_next_fast` 等试探链路使用）。
 pub fn admission_peek_for(account: &Value, now_ms: i64) -> bool {
-    if routing::provider_of(account) != "raccoon" {
-        return true;
-    }
-    let Some(id) = routing::account_id(account) else {
-        return true;
-    };
-    let cohort = cohort_of(account);
-    with_state(|state| state.is_admissible_peek(id, cohort, now_ms))
+    admission_peek_for_sticky(account, false, now_ms)
 }
 
-/// 批量筛出当前处于 `raccoon_guard` 拦截期的 raccoon 账号 id（一次加锁、零 probe 副作用）。
-pub fn blocked_account_ids_for_providers(
+/// 分离筛出当前处于 `raccoon_guard` 的 `(hard_blocked, soft_drained)` 账号 id（一次加锁、零 probe 副作用）。
+pub fn partition_account_ids_for_providers(
     snapshot: &crate::server::core::account_store::RoutingSnapshot,
     providers: &[&str],
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     if !providers.contains(&"raccoon") {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let Some(list) = snapshot.by_provider.get("raccoon") else {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     };
     with_state(|state| {
-        let mut blocked = HashSet::new();
+        let mut hard = HashSet::new();
+        let mut soft = HashSet::new();
         for acc in list {
             if matches!(acc.get("enabled"), Some(Value::Bool(false))) {
                 continue;
@@ -395,12 +497,29 @@ pub fn blocked_account_ids_for_providers(
             let Some(id) = routing::account_id(acc) else {
                 continue;
             };
-            if !state.is_admissible_peek(id, cohort_of(acc), now_ms) {
-                blocked.insert(id.to_string());
+            match state.classify_peek(id, cohort_of(acc), now_ms) {
+                RaccoonPeekState::Clear => {}
+                RaccoonPeekState::SoftDrain => {
+                    soft.insert(id.to_string());
+                }
+                RaccoonPeekState::HardBlock => {
+                    hard.insert(id.to_string());
+                }
             }
         }
-        blocked
+        (hard, soft)
     })
+}
+
+/// 批量筛出当前处于 `raccoon_guard` 拦截期的 raccoon 账号 id（硬 ∪ 软）。
+pub fn blocked_account_ids_for_providers(
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    providers: &[&str],
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) = partition_account_ids_for_providers(snapshot, providers, now_ms);
+    hard.extend(soft);
+    hard
 }
 
 /// 遥测喂入（attempt 定局点）：全 provider 记份额窗；raccoon 号
@@ -631,5 +750,70 @@ mod tests {
                 assert_eq!(excluded.len(), 1);
             },
         );
+    }
+
+    #[test]
+    fn sticky_survives_rest_interval_and_soft_ceiling_until_restricted_or_runaway() {
+        let c = cfg();
+        let mut state = GuardState::new(c.clone());
+        let t0 = 1_000_000_000_000i64;
+
+        // 1. 触发 10m 爆发窗转休息窗：非 sticky 被拦，已有 sticky 仍放行！
+        state.record_attempt("rc-rest", "raccoon", Cohort::Untagged, "m", false, t0);
+        let at_rest = t0 + c.burst_window_ms + 1;
+        assert_eq!(
+            state.classify_peek("rc-rest", Cohort::Untagged, at_rest),
+            RaccoonPeekState::SoftDrain
+        );
+        assert!(!state.admission("rc-rest", Cohort::Untagged, at_rest));
+        assert!(state.is_admissible_peek_sticky("rc-rest", Cohort::Untagged, true, at_rest));
+        assert!(state.admission_sticky("rc-rest", Cohort::Untagged, true, at_rest));
+
+        // 2. 达到默认软天花板 45/hr（< 90/hr 硬上限）：非 sticky 被拦，已有 sticky 继续放行！
+        for i in 0..c.ceiling_default_per_hour {
+            state.record_attempt(
+                "rc-ceil",
+                "raccoon",
+                Cohort::Untagged,
+                "m",
+                false,
+                t0 + i64::from(i) * 1_000,
+            );
+        }
+        let at_soft = t0 + i64::from(c.ceiling_default_per_hour) * 1_000 + 1;
+        assert_eq!(
+            state.classify_peek("rc-ceil", Cohort::Untagged, at_soft),
+            RaccoonPeekState::SoftDrain
+        );
+        assert!(!state.is_admissible_peek("rc-ceil", Cohort::Untagged, at_soft));
+        assert!(state.is_admissible_peek_sticky("rc-ceil", Cohort::Untagged, true, at_soft));
+        assert!(state.admission_sticky("rc-ceil", Cohort::Untagged, true, at_soft));
+
+        // 3. 达到 2x 失控硬上限 90/hr：进 HardBlock，连 sticky 也强切！
+        for i in c.ceiling_default_per_hour..(c.ceiling_default_per_hour * 2) {
+            state.record_attempt(
+                "rc-ceil",
+                "raccoon",
+                Cohort::Untagged,
+                "m",
+                false,
+                t0 + i64::from(i) * 1_000,
+            );
+        }
+        let at_hard = t0 + i64::from(c.ceiling_default_per_hour * 2) * 1_000 + 1;
+        assert_eq!(
+            state.classify_peek("rc-ceil", Cohort::Untagged, at_hard),
+            RaccoonPeekState::HardBlock
+        );
+        assert!(!state.is_admissible_peek_sticky("rc-ceil", Cohort::Untagged, true, at_hard));
+        assert!(!state.admission_sticky("rc-ceil", Cohort::Untagged, true, at_hard));
+
+        // 4. 命中 200109 Restricted：立即进 HardBlock，连 sticky 也立即强切！
+        state.record_attempt("rc-200109", "raccoon", Cohort::Untagged, "m", true, t0);
+        assert_eq!(
+            state.classify_peek("rc-200109", Cohort::Untagged, t0 + 1_000),
+            RaccoonPeekState::HardBlock
+        );
+        assert!(!state.admission_sticky("rc-200109", Cohort::Untagged, true, t0 + 1_000));
     }
 }

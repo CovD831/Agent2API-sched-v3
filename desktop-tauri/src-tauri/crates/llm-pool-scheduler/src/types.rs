@@ -126,6 +126,10 @@ pub struct ScheduleRequest<'a> {
     pub route_excluded_ids: Option<&'a std::collections::HashSet<String>>,
     /// Optional explicit allowlist of node IDs (e.g. `Selected` scope or routing group).
     pub route_allowed_ids: Option<&'a std::collections::HashSet<String>>,
+    /// Optional soft-drained node IDs ("止新不断老"): Step 1 Sticky Fast Path still serves
+    /// existing sticky sessions on these slots to preserve prompt cache, while Step 2 Tier
+    /// Sampling strictly skips them so zero new flows or migrations land on them.
+    pub soft_drain_ids: Option<&'a std::collections::HashSet<String>>,
     /// Optional pinned node ID (used by admin single-account model test).
     pub pinned_node_id: Option<&'a str>,
     /// Attempt index within this request (`0` = initial attempt).

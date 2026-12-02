@@ -91,11 +91,24 @@ impl RequestStats {
                     .total_tokens
                     .max(record.prompt_tokens.saturating_add(record.completion_tokens))
                     .max(0) as u64;
-                crate::server::core::upstream::officeace_daily_cap::note_settled_usage(
+                let effective_tokens = if record.prompt_tokens > 0 || record.completion_tokens > 0 {
+                    record
+                        .prompt_tokens
+                        .saturating_sub(record.cache_read_tokens.max(0))
+                        .max(0)
+                        .saturating_add(record.completion_tokens.max(0)) as u64
+                } else {
+                    record
+                        .total_tokens
+                        .saturating_sub(record.cache_read_tokens.max(0))
+                        .max(0) as u64
+                };
+                crate::server::core::upstream::officeace_daily_cap::note_settled_usage_with_effective(
                     &record.provider,
                     &record.account_id,
                     record.ts,
                     used_tokens,
+                    effective_tokens,
                 );
             }
             self.filters_cache.note_written(

@@ -39,6 +39,8 @@ pub struct ShareTargetConfig {
     window_ms: i64,
     default_target: Option<f64>,
     models: HashMap<String, f64>,
+    /// true = 占比达标后“止新不断老”：已有 `officeace` Sticky 会话仍继续完成以保住 Prompt Cache，新会话严格剥离 `officeace`。
+    preserve_sticky: bool,
 }
 
 impl Default for ShareTargetConfig {
@@ -48,6 +50,7 @@ impl Default for ShareTargetConfig {
             window_ms: DEFAULT_WINDOW_MS,
             default_target: None,
             models: HashMap::new(),
+            preserve_sticky: false,
         }
     }
 }
@@ -75,13 +78,19 @@ impl ShareTargetConfig {
             return Self::default();
         };
         let explicit_enabled = map.get("enabled").and_then(Value::as_bool);
+        let preserve_sticky = map
+            .get("preserveSticky")
+            .or_else(|| map.get("softDrain"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let window_ms = parse_window_ms(map);
         let mut default_target: Option<f64> = None;
         let mut models: HashMap<String, f64> = HashMap::new();
 
         for (raw_key, raw_val) in map {
             match raw_key.as_str() {
-                "enabled" | "windowMinutes" | "windowSeconds" | "models" => continue,
+                "enabled" | "windowMinutes" | "windowSeconds" | "models" | "preserveSticky"
+                | "softDrain" => continue,
                 "default" | "*" => {
                     if let Some(pct) = parse_target_pct(raw_val) {
                         default_target = Some(pct);
@@ -120,7 +129,12 @@ impl ShareTargetConfig {
             window_ms,
             default_target,
             models,
+            preserve_sticky,
         }
+    }
+
+    pub fn preserves_sticky(&self) -> bool {
+        self.preserve_sticky
     }
 
     /// 返回指定模型当前的 `officeace` 占比上限（`0.0..100.0`）；`None` 表示该模型不受限或未启用。
@@ -565,12 +579,11 @@ pub fn share_capped_error(model: &str) -> GatewayError {
     .with_code("officeace_share_capped")
 }
 
-/// 在 `provider_loop::forward_with_providers` 对提供商候选链无条件执行果办占比闸门。
-///
-/// 当果办达到目标且被移除后若无任何剩余提供商，直接返回 `503 officeace_share_capped`（绝不放行）。
-pub fn filter_providers(
+/// 在 `provider_loop::forward_with_providers` 对提供商候选链执行果办占比闸门（支持 Sticky 止新不断老）。
+pub fn filter_providers_with_sticky(
     model: &str,
     candidates: Vec<String>,
+    sticky_provider: Option<&str>,
     now_ms: i64,
 ) -> Result<Vec<String>, GatewayError> {
     let has_officeace = candidates
@@ -600,6 +613,12 @@ pub fn filter_providers(
         return Ok(candidates);
     }
 
+    if cfg.preserves_sticky()
+        && sticky_provider.is_some_and(|p| p.eq_ignore_ascii_case(OFFICEACE_PROVIDER))
+    {
+        return Ok(candidates);
+    }
+
     let filtered: Vec<String> = candidates
         .into_iter()
         .filter(|p| !p.eq_ignore_ascii_case(OFFICEACE_PROVIDER))
@@ -610,21 +629,34 @@ pub fn filter_providers(
     Ok(filtered)
 }
 
-/// 选路内层（`scheduler_bridge` / `rotate`）纵深防御过滤：仅在 `officeace` 仍在列表中且超限时剔除。
-pub fn filter_active_providers<'a>(
+/// 在 `provider_loop::forward_with_providers` 对提供商候选链无条件执行果办占比闸门。
+///
+/// 当果办达到目标且被移除后若无任何剩余提供商，直接返回 `503 officeace_share_capped`（绝不放行）。
+pub fn filter_providers(
+    model: &str,
+    candidates: Vec<String>,
+    now_ms: i64,
+) -> Result<Vec<String>, GatewayError> {
+    filter_providers_with_sticky(model, candidates, None, now_ms)
+}
+
+/// 选路内层（`scheduler_bridge` / `rotate`）纵深防御过滤（支持 `preserveSticky` 止新不断老）：
+/// 返回 `(剩余提供商列表, share_blocked_officeace, officeace_sticky_only)`。
+pub fn filter_active_providers_with_sticky<'a>(
     model: &str,
     providers: Vec<&'a str>,
+    sticky_provider: Option<&str>,
     now_ms: i64,
-) -> (Vec<&'a str>, bool) {
+) -> (Vec<&'a str>, bool, bool) {
     let has_officeace = providers
         .iter()
         .any(|p| p.eq_ignore_ascii_case(OFFICEACE_PROVIDER));
     if !has_officeace {
-        return (providers, false);
+        return (providers, false, false);
     }
     let cfg = current_config(now_ms);
     if cfg.target_for(model).is_none() {
-        return (providers, false);
+        return (providers, false, false);
     }
 
     let (should_block, log_line) = {
@@ -638,15 +670,31 @@ pub fn filter_active_providers<'a>(
         logging::log("[OfficeAceShare]", &line);
     }
 
-    if should_block {
-        let remaining: Vec<&'a str> = providers
-            .into_iter()
-            .filter(|p| !p.eq_ignore_ascii_case(OFFICEACE_PROVIDER))
-            .collect();
-        (remaining, true)
-    } else {
-        (providers, false)
+    if !should_block {
+        return (providers, false, false);
     }
+
+    if cfg.preserves_sticky()
+        && sticky_provider.is_some_and(|p| p.eq_ignore_ascii_case(OFFICEACE_PROVIDER))
+    {
+        return (providers, true, true);
+    }
+
+    let remaining: Vec<&'a str> = providers
+        .into_iter()
+        .filter(|p| !p.eq_ignore_ascii_case(OFFICEACE_PROVIDER))
+        .collect();
+    (remaining, true, false)
+}
+
+/// 选路内层（`scheduler_bridge` / `rotate`）纵深防御过滤：仅在 `officeace` 仍在列表中且超限时剔除。
+pub fn filter_active_providers<'a>(
+    model: &str,
+    providers: Vec<&'a str>,
+    now_ms: i64,
+) -> (Vec<&'a str>, bool) {
+    let (remaining, blocked, _) = filter_active_providers_with_sticky(model, providers, None, now_ms);
+    (remaining, blocked)
 }
 
 #[cfg(test)]
@@ -1242,5 +1290,169 @@ mod tests {
         assert!(cfg.is_active());
         assert_eq!(cfg.target_for("glm-5.3"), Some(85.0));
         assert_eq!(cfg.target_for("deepseek-v4.1-flash"), Some(90.0));
+    }
+
+    #[test]
+    fn u2_preserve_sticky_keeps_existing_officeace_session_while_blocking_new_and_failover() {
+        let _vis = TestVisibleProvidersGuard::allow(&["officeace", "loomy"]);
+        let model = "glm-5.3";
+        let (_dir, service) = setup_store(&[
+            ("oa-1", "officeace", 10, true),
+            ("lm-1", "loomy", 20, true),
+        ]);
+        let snapshot = service.store.routing_snapshot();
+        let oa1 = snapshot.by_provider.get("officeace").unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let lm1 = snapshot.by_provider.get("loomy").unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let keys = routing::CooldownKeys::new(model);
+        let routing_cfg = test_routing(&service, model);
+
+        let now = logging::now_ms();
+        let parsed = ShareTargetConfig::parse_kv_value(Some(
+            r#"{"enabled":true,"preserveSticky":true,"windowMinutes":15,"models":{"glm-5.3":75}}"#,
+        ));
+        assert!(parsed.preserves_sticky());
+        // preserveSticky 不能被误解析为模型名
+        assert_eq!(parsed.target_for("preserveSticky"), None);
+        let _guard = TestShareGuard::new(Some(parsed));
+
+        service.scheduler.ensure_synced(&service.store, now);
+        service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+            node_id: oa1.clone(),
+            model: model.into(),
+            sticky_key: "sess-sticky-keep".into(),
+            sticky_ttl_ms: 3_600_000,
+            kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                ttft_ms: Some(100),
+                total_ms: 200,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: now,
+        });
+        service.route.sticky_bind(
+            "sess-sticky-keep",
+            model,
+            &oa1,
+            "header",
+            now,
+            3_600_000,
+            service.route.sticky_generation(),
+        );
+
+        // 达到 80% >= 75% 目标
+        for _ in 0..8 {
+            record_primary_pick(model, "officeace", now);
+        }
+        for _ in 0..2 {
+            record_primary_pick(model, "loomy", now);
+        }
+
+        // 1) filter_providers_with_sticky 对 sticky=officeace 放行，对新会话剔除 officeace
+        assert_eq!(
+            filter_providers_with_sticky(
+                model,
+                vec!["officeace".into(), "loomy".into()],
+                Some("officeace"),
+                now,
+            )
+            .unwrap(),
+            vec!["officeace".to_string(), "loomy".to_string()]
+        );
+        assert_eq!(
+            filter_providers_with_sticky(
+                model,
+                vec!["officeace".into(), "loomy".into()],
+                None,
+                now,
+            )
+            .unwrap(),
+            vec!["loomy".to_string()]
+        );
+
+        // 2) sess-sticky-keep 仍命中 oa1 且 sticky_hit=true（fast + legacy 均成立）
+        let (fast_sticky, lease_sticky) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[],
+            None,
+            "sess-sticky-keep",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("sticky session preserves oa-1");
+        assert_eq!(fast_sticky.provider, "officeace");
+        assert_eq!(fast_sticky.account_id.as_deref(), Some(oa1.as_str()));
+        assert_eq!(
+            fast_sticky
+                .decision
+                .as_ref()
+                .and_then(|d| d.get("stickyHit"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        drop(lease_sticky);
+
+        let legacy_sticky = rotate::select_target_account_sync(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[],
+            None,
+            "sess-sticky-keep",
+            &routing_cfg,
+        )
+        .expect("legacy preserves sticky oa-1");
+        assert_eq!(legacy_sticky.account_id.as_deref(), Some(oa1.as_str()));
+
+        // 3) 全新会话严格剥离 officeace，只落到 loomy
+        let (fast_new, lease_new) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[],
+            None,
+            "sess-new",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("new session avoids officeace");
+        assert_eq!(fast_new.provider, "loomy");
+        assert_eq!(fast_new.account_id.as_deref(), Some(lm1.as_str()));
+        drop(lease_new);
+
+        // 4) 重试故障转移（tried=[oa1]）不得再回到 officeace，应直接转到 loomy！
+        let (fast_retry, lease_retry) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[oa1.clone()],
+            None,
+            "sess-sticky-keep",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("failover switches cleanly to loomy");
+        assert_eq!(fast_retry.provider, "loomy");
+        drop(lease_retry);
+
+        // 5) tried=[oa1, lm1] / tried=[lm1] 无其他可用时绝不回到 officeace
+        let next = rotate::pick_next_account(
+            &service,
+            &["officeace", "loomy"],
+            &keys,
+            &[lm1],
+            None,
+            &routing_cfg,
+        );
+        assert!(next.is_none(), "failover retry must not bypass share cap");
     }
 }

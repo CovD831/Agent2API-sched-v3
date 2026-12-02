@@ -47,6 +47,8 @@ pub struct ProviderSleepRule {
     pub duty_cycle_minutes: u32,
     /// 可选：每个周期内的休息分钟数（必须严格小于 `duty_cycle_minutes`）。
     pub rest_minutes: u32,
+    /// true = 硬切断（连 Sticky 会话也强制迁移）；false（默认）= 止新不断老（软排水）。
+    pub hard_cut: bool,
 }
 
 impl ProviderSleepRule {
@@ -127,6 +129,10 @@ impl SleepShiftConfig {
                 } else {
                     (0, 0)
                 };
+            let hard_cut = obj
+                .get("hardCut")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let rule = ProviderSleepRule {
                 enabled,
                 sleep_hours,
@@ -135,6 +141,7 @@ impl SleepShiftConfig {
                 min_active_accounts,
                 duty_cycle_minutes,
                 rest_minutes,
+                hard_cut,
             };
             if rule.is_effective() {
                 providers.insert(key, rule);
@@ -408,18 +415,19 @@ fn maybe_log_sleep_summary(provider: &str, total: usize, sleeping: usize, now_ms
     }
 }
 
-/// 计算指定 providers 下处于睡眠班次的 `account_id` 集合（供 `scheduler_bridge::try_select_fast` 使用）。
-pub fn sleeping_account_ids_for_providers(
+/// 分离计算指定 providers 下处于睡眠班次的 `(hard_ids, soft_ids)`：默认软排水（止新不断老），仅 `hardCut: true` 才进 hard。
+pub fn partition_account_ids_for_providers(
     snapshot: &RoutingSnapshot,
     providers: &[&str],
     excluded_already: &HashSet<String>,
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
-    let mut sleeping = HashSet::new();
+    let mut hard = HashSet::new();
+    let mut soft = HashSet::new();
     let mut logs: Vec<(&str, usize, usize)> = Vec::new();
     for &provider in providers {
         let Some(rule) = cfg.rule_for(provider) else {
@@ -440,24 +448,40 @@ pub fn sleeping_account_ids_for_providers(
         let chosen = sleeping_ids_for_provider(&eligible_ids, rule, now_ms);
         if !chosen.is_empty() {
             logs.push((provider, eligible_ids.len(), chosen.len()));
-            sleeping.extend(chosen);
+            if rule.hard_cut {
+                hard.extend(chosen);
+            } else {
+                soft.extend(chosen);
+            }
         }
     }
     for (provider, total, slp) in logs {
         maybe_log_sleep_summary(provider, total, slp, now_ms);
     }
-    sleeping
+    (hard, soft)
 }
 
-/// 按给定账号切片计算处于睡眠班次的 `attempt_key` 集合（供 `rotate` 使用）。
-pub fn sleeping_attempt_keys(
+/// 计算指定 providers 下处于睡眠班次的 `account_id` 集合（硬切 ∪ 软排水）。
+pub fn sleeping_account_ids_for_providers(
+    snapshot: &RoutingSnapshot,
+    providers: &[&str],
+    excluded_already: &HashSet<String>,
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) = partition_account_ids_for_providers(snapshot, providers, excluded_already, now_ms);
+    hard.extend(soft);
+    hard
+}
+
+/// 按给定账号切片分离处于睡眠班次的 `(hard_attempt_keys, soft_attempt_keys)`。
+pub fn partition_attempt_keys(
     accounts: &[Value],
     excluded_attempt_keys: &HashSet<String>,
     now_ms: i64,
-) -> HashSet<String> {
+) -> (HashSet<String>, HashSet<String>) {
     let cfg = current_config(now_ms);
     if !cfg.is_active() {
-        return HashSet::new();
+        return (HashSet::new(), HashSet::new());
     }
     let mut by_provider: HashMap<&str, Vec<(&Value, &str, String)>> = HashMap::new();
     for account in accounts {
@@ -474,7 +498,8 @@ pub fn sleeping_attempt_keys(
         }
         by_provider.entry(provider).or_default().push((account, id, key));
     }
-    let mut sleeping = HashSet::new();
+    let mut hard = HashSet::new();
+    let mut soft = HashSet::new();
     for (provider, items) in by_provider {
         let Some(rule) = cfg.rule_for(provider) else {
             continue;
@@ -484,14 +509,26 @@ pub fn sleeping_attempt_keys(
         if !chosen_ids.is_empty() {
             let unique_total = ids.iter().collect::<HashSet<_>>().len();
             maybe_log_sleep_summary(provider, unique_total, chosen_ids.len(), now_ms);
+            let target = if rule.hard_cut { &mut hard } else { &mut soft };
             for (_, id, key) in items {
                 if chosen_ids.contains(id) {
-                    sleeping.insert(key);
+                    target.insert(key);
                 }
             }
         }
     }
-    sleeping
+    (hard, soft)
+}
+
+/// 按给定账号切片计算处于睡眠班次的 `attempt_key` 集合（供 `routing::plan_route` / 预览使用）。
+pub fn sleeping_attempt_keys(
+    accounts: &[Value],
+    excluded_attempt_keys: &HashSet<String>,
+    now_ms: i64,
+) -> HashSet<String> {
+    let (mut hard, soft) = partition_attempt_keys(accounts, excluded_attempt_keys, now_ms);
+    hard.extend(soft);
+    hard
 }
 
 /// 按给定账号切片计算处于睡眠班次的 `account_id` 集合（供 `routing::pick_account_by_priority` 使用）。
@@ -631,6 +668,7 @@ mod tests {
             min_active_accounts: 0,
             duty_cycle_minutes: 0,
             rest_minutes: 0,
+            hard_cut: false,
         };
         let ids: Vec<String> = (0..200).map(|i| format!("officeace-acc-{i:03}")).collect();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -666,6 +704,7 @@ mod tests {
             min_active_accounts: 3,
             duty_cycle_minutes: 0,
             rest_minutes: 0,
+            hard_cut: false,
         };
         let t_0200 = bj_ms(2026, 12, 2, 2, 0);
         let t_1200 = bj_ms(2026, 12, 2, 12, 0);
@@ -695,6 +734,7 @@ mod tests {
             min_active_accounts: 0,
             duty_cycle_minutes: 60,
             rest_minutes: 15,
+            hard_cut: false,
         };
         let ids: Vec<String> = (0..120).map(|i| format!("oa-duty-{i:03}")).collect();
         let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -855,5 +895,171 @@ mod tests {
         assert!(!should_emit_throttled_log(Some(t0), t0 + 50));
         assert!(should_emit_throttled_log(Some(t0), t0 + LOG_THROTTLE_MS));
         assert!(should_emit_throttled_log(Some(t0), t0 - LOG_THROTTLE_MS));
+    }
+
+    #[test]
+    fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
+        let _vis = crate::server::core::account_store::store_view::TestVisibleProvidersGuard::allow(&[
+            "officeace",
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("sleep-soft.db")).unwrap();
+        let store = AccountStore::with_db(Some(db.clone()));
+        let mut real_ids = Vec::new();
+        for (hint, prio) in [("oa-slp-1", 10), ("oa-slp-2", 20)] {
+            let added = store
+                .plugin_upsert_account(
+                    hint,
+                    "officeace",
+                    hint,
+                    &json!({ "uid": hint, "accessToken": format!("at-{hint}") }),
+                    &json!({ "nickname": hint }),
+                    false,
+                )
+                .unwrap();
+            let id = added["id"].as_str().unwrap().to_string();
+            store
+                .update_account(&id, &json!({ "priority": prio, "enabled": true }))
+                .unwrap();
+            real_ids.push(id);
+        }
+
+        let _guard = TestSleepGuard::with_db(Some(db.clone()));
+        let now_real = logging::now_ms();
+        let cur_bj_hour =
+            ((now_real.saturating_add(BEIJING_OFFSET_MS)).rem_euclid(DAY_MS) / 3_600_000) as u32;
+        let active_win_start = (cur_bj_hour + 23) % 24;
+
+        db.with(|conn| {
+            let val = format!(
+                r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1}}}}}}"#
+            );
+            conn.execute(
+                "INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)",
+                rusqlite::params![KEY_ACCOUNT_SLEEP_SHIFT, val],
+            )
+            .unwrap();
+        });
+        *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+
+        let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+        let keys = routing::CooldownKeys::new("glm-5.3");
+        let mut routing_cfg =
+            RequestRouting::capture_request("glm-5.3", &service.store, &json!({}), None, true)
+                .unwrap();
+        routing_cfg.settings.sticky = crate::server::config::StickyMode::Session;
+        routing_cfg.settings.strategy = crate::server::config::RouteStrategy::Order;
+
+        let snapshot = service.store.routing_snapshot();
+        let (hard_slp, soft_slp) =
+            partition_account_ids_for_providers(&snapshot, &["officeace"], &HashSet::new(), now_real);
+        assert!(hard_slp.is_empty(), "default hardCut=false must not put sleeping accounts in hard set");
+        assert_eq!(soft_slp.len(), 1);
+        let sleeping_id = soft_slp.iter().next().unwrap().clone();
+        let awake_id = real_ids
+            .iter()
+            .find(|id| *id != &sleeping_id)
+            .unwrap()
+            .clone();
+
+        // Bind sess-slp onto the sleeping account BEFORE it drifts into sleep
+        service.scheduler.ensure_synced(&service.store, now_real);
+        service.scheduler.inner.record_feedback(llm_pool_scheduler::AttemptFeedback {
+            node_id: sleeping_id.clone(),
+            model: "glm-5.3".into(),
+            sticky_key: "sess-slp".into(),
+            sticky_ttl_ms: 3_600_000,
+            kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                ttft_ms: Some(100),
+                total_ms: 200,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: now_real,
+        });
+        service.route.sticky_bind(
+            "sess-slp",
+            "glm-5.3",
+            &sleeping_id,
+            "header",
+            now_real,
+            3_600_000,
+            service.route.sticky_generation(),
+        );
+
+        // Existing sticky keeps sleeping_id; new session picks awake_id (fast + legacy)
+        let (fast_sticky, l_s) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-slp",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("sticky keeps sleeping account");
+        assert_eq!(fast_sticky.account_id.as_deref(), Some(sleeping_id.as_str()));
+        drop(l_s);
+
+        let legacy_sticky = rotate::select_target_account_sync(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-slp",
+            &routing_cfg,
+        )
+        .expect("legacy sticky keeps sleeping account");
+        assert_eq!(legacy_sticky.account_id.as_deref(), Some(sleeping_id.as_str()));
+
+        let (fast_new, l_n) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-brand-new",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("new session picks awake");
+        assert_eq!(fast_new.account_id.as_deref(), Some(awake_id.as_str()));
+        drop(l_n);
+
+        // Enable hardCut: true -> moves sleeping account to hard set -> sticky cleanly migrates to awake_id
+        db.with(|conn| {
+            let val = format!(
+                r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"hardCut":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1}}}}}}"#
+            );
+            conn.execute(
+                "INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)",
+                rusqlite::params![KEY_ACCOUNT_SLEEP_SHIFT, val],
+            )
+            .unwrap();
+        });
+        *kv_cache().lock().unwrap_or_else(|e| e.into_inner()) = KvCache::default();
+
+        let (hard2, soft2) =
+            partition_account_ids_for_providers(&snapshot, &["officeace"], &HashSet::new(), now_real);
+        assert!(hard2.contains(&sleeping_id));
+        assert!(soft2.is_empty());
+
+        let (fast_hard, l_h) = scheduler_bridge::try_select_fast(
+            &service,
+            &["officeace"],
+            &keys,
+            &[],
+            None,
+            "sess-slp",
+            &routing_cfg,
+        )
+        .unwrap()
+        .expect("hardCut migrates sticky");
+        assert_eq!(fast_hard.account_id.as_deref(), Some(awake_id.as_str()));
+        drop(l_h);
     }
 }
