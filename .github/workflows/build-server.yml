@@ -77,13 +77,19 @@ jobs:
           else
             PUBLISH_RELEASE="false"
           fi
+          if [ "$REF_TYPE" = "branch" ] && [ "$REF_NAME" = "main" ]; then
+            PUSH_LATEST="true"
+          else
+            PUSH_LATEST="false"
+          fi
           {
             echo "tag=$TAG"
             echo "opt_level=$OPT_LEVEL"
             echo "image_repo=$IMAGE_REPO"
             echo "publish_release=$PUBLISH_RELEASE"
+            echo "push_latest=$PUSH_LATEST"
           } >> "$GITHUB_OUTPUT"
-          echo "Metadata: tag=$TAG opt_level=$OPT_LEVEL image_repo=$IMAGE_REPO publish_release=$PUBLISH_RELEASE"
+          echo "Metadata: tag=$TAG opt_level=$OPT_LEVEL image_repo=$IMAGE_REPO publish_release=$PUBLISH_RELEASE push_latest=$PUSH_LATEST"
 
       - name: Prepare host cache directories
         run: |
@@ -183,12 +189,17 @@ jobs:
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           TAG: ${{ steps.meta.outputs.tag }}
+          PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
         run: |
           set -euo pipefail
+          EXTRA_TAGS=()
+          if [ "$PUSH_LATEST" = "true" ]; then
+            EXTRA_TAGS+=(-t "${IMAGE_REPO}:latest")
+          fi
           docker build -f Dockerfile.ci \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             -t "${IMAGE_REPO}:${TAG}" \
-            -t "${IMAGE_REPO}:latest" \
+            ${EXTRA_TAGS[@]+"${EXTRA_TAGS[@]}"} \
             .
           docker run --rm --entrypoint sh "${IMAGE_REPO}:${TAG}" -c '
             set -e
@@ -208,10 +219,13 @@ jobs:
         env:
           IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
           TAG: ${{ steps.meta.outputs.tag }}
+          PUSH_LATEST: ${{ steps.meta.outputs.push_latest }}
         run: |
           set -euo pipefail
           docker push "${IMAGE_REPO}:${TAG}"
-          docker push "${IMAGE_REPO}:latest"
+          if [ "$PUSH_LATEST" = "true" ]; then
+            docker push "${IMAGE_REPO}:latest"
+          fi
           docker inspect --format '{{json .RepoDigests}}' "${IMAGE_REPO}:${TAG}"
 
       - name: Package tarball and checksum
