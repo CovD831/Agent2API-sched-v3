@@ -8,7 +8,7 @@ use crate::server::core::plugin_host::wasm::{
 };
 
 impl super::RequestTelemetry {
-    pub(crate) fn install_catpaw_output(&self, output: Arc<OutputSlot>) -> Result<(), WireError> {
+    pub(in crate::server) fn install_catpaw_output(&self, output: Arc<OutputSlot>) -> Result<(), WireError> {
         if self.catpaw_output_taken.load(Ordering::Acquire) { return Err(unconfirmed()); }
         let mut deferred = None;
         let result = (|| {
@@ -22,7 +22,7 @@ impl super::RequestTelemetry {
         result
     }
 
-    pub(crate) fn take_catpaw_output(&self) -> Result<Option<OutputGuard>, WireError> {
+    pub(in crate::server) fn take_catpaw_output(&self) -> Result<Option<OutputGuard>, WireError> {
         if self.catpaw_output_taken.load(Ordering::Acquire) {
             return Err(unconfirmed());
         }

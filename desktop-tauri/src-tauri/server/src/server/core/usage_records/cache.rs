@@ -140,14 +140,3 @@ pub(super) fn snapshot() -> Arc<HashMap<String, Arc<UsageRecord>>> {
     let Some(db) = database() else { return Arc::new(HashMap::new()); };
     global().snapshot_with(&db)
 }
-
-/// 单账号写回后在库锁外增量同步缓存，避免 4,000+ 行全表重扫；若并发写入错序则清缓存交由下次安全重载。
-pub(super) fn note_updated(account_id: &str, record: UsageRecord, rev_before: u64, rev_after: u64) {
-    let Some(db) = database() else { return };
-    global().note_updated_with(&db, account_id, record, rev_before, rev_after);
-}
-
-pub(super) fn note_attempt(account_id: &str, now: i64, rev_before: u64, rev_after: u64) {
-    let Some(db) = database() else { return };
-    global().note_attempt_with(&db, account_id, now, rev_before, rev_after);
-}

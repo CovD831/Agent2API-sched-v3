@@ -1,7 +1,129 @@
-use super::*;
-use crate::server::core::upstream::usage::RequestTelemetry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use serde_json::json;
+
+use super::super::error_policy_send;
+use super::super::images::ImageResponse;
+use super::super::request::{TransportRequest, UpstreamRequestError};
+use super::super::rotate;
+use super::*;
+use crate::server::config;
+use crate::server::core::providers::adapter::{adapter_for, ProviderAdapter, RetryAdvice, UpstreamErrorClass};
+use crate::server::core::providers::{readiness, ProviderKind};
+use crate::server::core::upstream::usage::RequestTelemetry;
+use crate::server::errors::GatewayError;
+use crate::server::logging;
+
+const TRANSIENT_RETRY_STATUSES: &[u16] = &[408, 500, 502, 503, 504];
+const PAYLOAD_SIZE_REJECTION_STATUSES: &[u16] = &[413];
+const DETERMINISTIC_NOT_FOUND_STATUSES: &[u16] = &[404];
+
+fn direct_switch_status(status: i64) -> bool {
+    u16::try_from(status)
+        .map(|code| config::retry_settings().no_retry(code))
+        .unwrap_or(false)
+}
+
+pub(super) fn transient_retry_advice(status: u16, remaining: usize) -> Option<RetryAdvice> {
+    if remaining == 0 || !TRANSIENT_RETRY_STATUSES.contains(&status) {
+        return None;
+    }
+    Some(RetryAdvice {
+        delay_ms: config::retry_settings().delay_ms(),
+        reason: format!("上游瞬时错误（HTTP {status}）"),
+    })
+}
+
+pub(super) fn transport_retry_advice(error: &UpstreamRequestError, remaining: usize) -> Option<RetryAdvice> {
+    if remaining == 0 {
+        return None;
+    }
+    Some(RetryAdvice {
+        delay_ms: config::retry_settings().delay_ms(),
+        reason: error.reason.clone(),
+    })
+}
+
+pub(super) fn fallback_retry_advice(
+    class: &UpstreamErrorClass,
+    remaining: usize,
+    status: u16,
+) -> Option<RetryAdvice> {
+    if remaining == 0 {
+        return None;
+    }
+    match class {
+        UpstreamErrorClass::QuotaLimited { .. }
+        | UpstreamErrorClass::TokenExpired { .. }
+        | UpstreamErrorClass::ContentBlocked { .. } => None,
+        UpstreamErrorClass::Fatal { .. }
+            if PAYLOAD_SIZE_REJECTION_STATUSES.contains(&status)
+                || DETERMINISTIC_NOT_FOUND_STATUSES.contains(&status) =>
+        {
+            None
+        }
+        UpstreamErrorClass::Fatal { .. } => Some(RetryAdvice {
+            delay_ms: config::retry_settings().delay_ms(),
+            reason: format!("上游错误（HTTP {status}），换账号前先原地重发"),
+        }),
+    }
+}
+
+fn mark_conversation_limited(
+    service: &UpstreamService,
+    account_id: &str,
+    group: &[String],
+    class: &UpstreamErrorClass,
+    message: &str,
+) {
+    let UpstreamErrorClass::QuotaLimited {
+        status,
+        upstream_code,
+        reset_at,
+        ..
+    } = class
+    else {
+        return;
+    };
+    for name in group {
+        rotate::mark_account_limited(
+            service,
+            account_id,
+            name,
+            i32::from(*status),
+            *upstream_code,
+            *reset_at,
+            message,
+        );
+    }
+}
+
+pub(super) async fn send_with_retry(
+    adapter: &dyn ProviderAdapter,
+    transport: &TransportRequest,
+    budget: &mut RetryBudget,
+    capture: Option<&crate::server::core::debug_traffic::TrafficCapture>,
+    telemetry: &Arc<RequestTelemetry>,
+    _degraded: bool,
+    images: Option<crate::server::core::providers::images::ImageResponseKind>,
+    network: Option<&crate::server::core::providers::policy::NetworkPolicy>,
+) -> Result<ImageResponse, OutboundFailure> {
+    error_policy_send::send_with_retry(adapter, transport, budget, capture, telemetry, images, network).await
+}
+
+fn quota_refusal_error(client_text: String, reset_at: i64, is_quota: bool) -> GatewayError {
+    if !is_quota {
+        return GatewayError::with_status(502, client_text);
+    }
+    let error = GatewayError::with_status(429, client_text);
+    let seconds = (reset_at - logging::now_ms()) / 1000;
+    if seconds > 0 {
+        error.with_retry_after_seconds(seconds as u64)
+    } else {
+        error
+    }
+}
 
 async fn mock_upstream(
     status: u16,
@@ -176,8 +298,12 @@ fn daily_pool_cooldown_keeps_the_supplied_midnight_boundary() {
     let (_dir, service, id) = temp_service();
     let now = crate::server::core::beijing::now();
     let tomorrow = now.date_naive().succ_opt().expect("次日有效");
-    let midnight = tomorrow.and_hms_opt(0, 0, 0).unwrap()
-        .and_local_timezone(crate::server::core::beijing::offset()).single().unwrap();
+    let midnight = tomorrow
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_local_timezone(crate::server::core::beijing::offset())
+        .single()
+        .unwrap();
     let reset_at = midnight.timestamp_millis();
     let message = "日额度已用尽";
     let class = UpstreamErrorClass::QuotaLimited {
@@ -340,4 +466,47 @@ fn a_deterministic_404_skips_the_in_place_resend() {
         fallback_retry_advice(&bad_request, 3, 400).is_some(),
         "404 的豁免不许顺手把 400 也豁免了"
     );
+}
+
+mod local_failure {
+    //! 「本机就发不出去」这一条在编排层的两条判据。
+
+    use super::direct_switch_status;
+    use super::readiness;
+    use super::TRANSIENT_RETRY_STATUSES;
+
+    #[test]
+    fn a_local_failure_is_never_resent_in_place() {
+        assert!(
+            !TRANSIENT_RETRY_STATUSES.contains(&readiness::LOCAL_PRECONDITION_STATUS),
+            "本地前置条件的出路只有换号一条"
+        );
+        assert!(TRANSIENT_RETRY_STATUSES.contains(&503));
+    }
+
+    #[test]
+    fn the_local_status_is_not_a_user_configurable_switch_code() {
+        assert!(!direct_switch_status(i64::from(readiness::LOCAL_PRECONDITION_STATUS)));
+    }
+
+    #[test]
+    fn a_quota_refusal_reaches_the_client_as_429_with_the_wait_it_knows() {
+        let now = crate::server::logging::now_ms();
+        let error = super::quota_refusal_error("配额拒绝".to_string(), now + 90_000, true);
+        assert_eq!(429, error.status_code);
+        assert_eq!(Some(90), error.retry_after_secs);
+        let unknown = super::quota_refusal_error("配额拒绝".to_string(), 0, true);
+        assert_eq!(429, unknown.status_code);
+        assert_eq!(None, unknown.retry_after_secs);
+        let stale = super::quota_refusal_error("配额拒绝".to_string(), now - 60_000, true);
+        assert_eq!(None, stale.retry_after_secs);
+    }
+
+    #[test]
+    fn a_content_refusal_stays_502_so_clients_do_not_queue_on_the_same_body() {
+        let now = crate::server::logging::now_ms();
+        let error = super::quota_refusal_error("内容拒答".to_string(), now + 90_000, false);
+        assert_eq!(502, error.status_code);
+        assert_eq!(None, error.retry_after_secs, "内容型不该带 Retry-After");
+    }
 }

@@ -993,15 +993,6 @@ pub(super) fn priority_of(account: &Value) -> Option<i64> {
     account.get("priority").and_then(Value::as_i64)
 }
 
-/// 限额文案里的恢复时间片段：`（<时间> 恢复）`，空串表示没有明确恢复时间
-pub(super) fn reset_hint(reset_text: &str) -> String {
-    if reset_text.is_empty() {
-        String::new()
-    } else {
-        format!("（{reset_text} 恢复）")
-    }
-}
-
 /// 恢复时间的本地化展示（对应 Node 的 `toLocaleString('zh-CN', { hour12:false })`）。
 /// 与 errors.rs 的 reset_at_text 同口径：统一按 UTC+8 渲染，
 /// 因为上游给的恢复时间本身就是 UTC+8 标定的，用本机时区会让用户对不上原文。

@@ -98,11 +98,6 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
         } else { 0 } }
 }
 
-#[cfg(test)]
-pub(super) fn for_error(provider: &str, model: &str, error: &GatewayError, explicit_stop: bool) -> ErrorDecision {
-    for_error_with(&config::snapshot(), provider, model, error, explicit_stop)
-}
-
 pub(super) fn for_error_with(snapshot: &config::ErrorPolicySnapshot, provider: &str, model: &str,
     error: &GatewayError, explicit_stop: bool) -> ErrorDecision {
     let local = error.native_response.is_none() && error.conversation_class.is_none();

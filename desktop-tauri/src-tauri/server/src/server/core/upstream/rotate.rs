@@ -137,28 +137,6 @@ pub(super) async fn session_for(
 /// 返回的 `RouteTarget::decision` 是本次选路的**决策快照**（排序 + 每位原因 +
 /// 被跳过者），由调用方挂进 telemetry 落请求日志 ——「上一个请求为什么走它」
 /// 的数据源。
-pub(super) async fn select_target_account(
-    service: &UpstreamService,
-    providers: &[&str],
-    keys: &routing::CooldownKeys<'_>,
-    tried_ids: &[String],
-    pinned: Option<&str>,
-    conv_key: &str,
-    request_routing: &super::route_context::RequestRouting,
-) -> Result<RouteTarget, GatewayError> {
-    select_target_account_with_lease(
-        service,
-        providers,
-        keys,
-        tried_ids,
-        pinned,
-        conv_key,
-        request_routing,
-    )
-    .await
-    .map(|(target, _)| target)
-}
-
 pub(super) async fn select_target_account_with_lease(
     service: &UpstreamService,
     providers: &[&str],
@@ -322,116 +300,15 @@ pub(super) fn select_target_account_sync(
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
     let now = now_u2;
-    // 单号自然日上限（U1）：硬上限无条件剔除；软排水模式下保留当前 Sticky 命中项（止新不断老）。
-    let (daily_hard_ids, daily_soft_ids) = if pinned.is_none() {
-        service
-            .governance
-            .partition_daily_cap_attempt_keys(&accounts, now)
-    } else {
-        (
-            std::collections::HashSet::new(),
-            std::collections::HashSet::new(),
-        )
-    };
-    let mut daily_all_ids = daily_hard_ids.clone();
-    daily_all_ids.extend(daily_soft_ids.iter().cloned());
-
-    let is_soft_drain_blocked = |account: &Value, soft_set: &std::collections::HashSet<String>| {
-        let key = crate::server::core::routing_groups::attempt_key(account);
-        if sticky_hit_key == Some(key.as_str()) {
-            false
-        } else {
-            soft_set.contains(&key)
-        }
-    };
-    let is_share_soft_blocked = |account: &Value| {
-        if share_sticky_only_providers.is_empty() {
-            return false;
-        }
-        let prov = routing::provider_of(account);
-        if !share_sticky_only_providers
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(prov))
-        {
-            return false;
-        }
-        let key = crate::server::core::routing_groups::attempt_key(account);
-        sticky_hit_key != Some(key.as_str())
-    };
-
-    let candidates: Vec<Value> = if daily_hard_ids.is_empty()
-        && daily_soft_ids.is_empty()
-        && share_sticky_only_providers.is_empty()
-    {
-        candidates
-    } else {
-        candidates
-            .into_iter()
-            .filter(|account| {
-                let key = crate::server::core::routing_groups::attempt_key(account);
-                !daily_hard_ids.contains(&key)
-                    && !is_soft_drain_blocked(account, &daily_soft_ids)
-                    && !is_share_soft_blocked(account)
-            })
-            .collect()
-    };
-    // 确定性队列作息轮班：非指定单号场景下对新会话避开睡眠账号，已有 Sticky 默认止新不断老。
-    let (sleep_hard_ids, sleep_soft_ids) = if pinned.is_none() {
-        service
-            .governance
-            .partition_sleep_attempt_keys(&candidates, &daily_all_ids, now)
-    } else {
-        (
-            std::collections::HashSet::new(),
-            std::collections::HashSet::new(),
-        )
-    };
-    let candidates: Vec<Value> = if sleep_hard_ids.is_empty() && sleep_soft_ids.is_empty() {
-        candidates
-    } else {
-        candidates
-            .into_iter()
-            .filter(|account| {
-                let key = crate::server::core::routing_groups::attempt_key(account);
-                !sleep_hard_ids.contains(&key) && !is_soft_drain_blocked(account, &sleep_soft_ids)
-            })
-            .collect()
-    };
-    // 全渠道拟人化使用节律：硬刹车无条件剔除，休息/软天花板/间距默认止新不断老。
-    let (rhythm_hard_ids, rhythm_soft_ids) =
-        if pinned.is_none() && service.governance.is_rhythm_active(now) {
-            let mut rhythm_base = daily_all_ids.clone();
-            rhythm_base.extend(sleep_hard_ids.iter().cloned());
-            rhythm_base.extend(sleep_soft_ids.iter().cloned());
-            service
-                .governance
-                .partition_rhythm_attempt_keys(&candidates, &rhythm_base, now)
-        } else {
-            (
-                std::collections::HashSet::new(),
-                std::collections::HashSet::new(),
-            )
-        };
-    let candidates: Vec<Value> = if rhythm_hard_ids.is_empty() && rhythm_soft_ids.is_empty() {
-        candidates
-    } else {
-        candidates
-            .into_iter()
-            .filter(|account| {
-                let key = crate::server::core::routing_groups::attempt_key(account);
-                !rhythm_hard_ids.contains(&key) && !is_soft_drain_blocked(account, &rhythm_soft_ids)
-            })
-            .collect()
-    };
-    let effective_daily_capped: std::collections::HashSet<String> = {
-        let mut s = daily_hard_ids.clone();
-        for k in &daily_soft_ids {
-            if sticky_hit_key != Some(k.as_str()) {
-                s.insert(k.clone());
-            }
-        }
-        s
-    };
+    let (candidates, gov) = apply_governance_filters(
+        service,
+        &accounts,
+        candidates,
+        sticky_hit_key,
+        &share_sticky_only_providers,
+        pinned,
+        now,
+    );
     // 轮转游标只在「本请求的第一次选路」前进：429 顺延的后续选路沿用同一
     // 起点往后走，否则一条请求会连跳好几位。
     //
@@ -481,30 +358,7 @@ pub(super) fn select_target_account_sync(
     // 同一时机、按同一候选全集算出，下面两次 plan_route 共用一份。
     let rate_capped = service.governance.rate_capped_ids(&accounts, now);
     let urgency = service.governance.urgency_map(&accounts, now);
-    let active_accounts: std::borrow::Cow<'_, [Value]> =
-        if sleep_hard_ids.is_empty()
-            && sleep_soft_ids.is_empty()
-            && rhythm_hard_ids.is_empty()
-            && rhythm_soft_ids.is_empty()
-            && share_sticky_only_providers.is_empty()
-        {
-            std::borrow::Cow::Borrowed(&accounts)
-        } else {
-            std::borrow::Cow::Owned(
-                accounts
-                    .iter()
-                    .filter(|account| {
-                        let key = crate::server::core::routing_groups::attempt_key(account);
-                        !sleep_hard_ids.contains(&key)
-                            && !rhythm_hard_ids.contains(&key)
-                            && !is_soft_drain_blocked(account, &sleep_soft_ids)
-                            && !is_soft_drain_blocked(account, &rhythm_soft_ids)
-                            && !is_share_soft_blocked(account)
-                    })
-                    .cloned()
-                    .collect(),
-            )
-        };
+    let active_accounts = gov.active_accounts(&accounts, sticky_hit_key, &share_sticky_only_providers);
     let mut plan = routing::plan_route(
         &active_accounts, keys, &counts, tried_ids, now,
         &routing::PlanMeta {
@@ -514,7 +368,7 @@ pub(super) fn select_target_account_sync(
             open: &snap.open,
             limiter_blocked: &balance_blocked_ids,
             rate_capped: &rate_capped,
-            daily_capped: &effective_daily_capped,
+            daily_capped: &gov.effective_daily_capped,
             urgency: &urgency,
             cursor,
             provider_cursors: provider_cursors.as_ref(),
@@ -537,7 +391,7 @@ pub(super) fn select_target_account_sync(
                 open: &snap.open,
                 limiter_blocked: &balance_blocked_ids,
                 rate_capped: &rate_capped,
-                daily_capped: &effective_daily_capped,
+                daily_capped: &gov.effective_daily_capped,
                 urgency: &urgency,
                 cursor,
                 provider_cursors: provider_cursors.as_ref(),
@@ -589,33 +443,13 @@ pub(super) fn select_target_account_sync(
             .iter()
             .filter(|account| !matches!(account.get("enabled"), Some(Value::Bool(false))))
             .count();
-        if !daily_all_ids.is_empty() && enabled_total > 0 {
-            return Err(
-                crate::server::core::governance::daily_cap::daily_cap_error(daily_all_ids.len()),
-            );
-        }
-        let sleep_blocked_len = sleep_hard_ids.len() + sleep_soft_ids.len();
-        if sleep_blocked_len > 0 && enabled_total > 0 {
-            return Err(
-                crate::server::core::governance::sleep_shift::sleep_shift_error(sleep_blocked_len),
-            );
-        }
-        let rhythm_blocked_len = rhythm_hard_ids.len() + rhythm_soft_ids.len();
-        if rhythm_blocked_len > 0 && enabled_total > 0 {
-            return Err(
-                crate::server::core::governance::usage_rhythm::rhythm_paced_error(
-                    rhythm_blocked_len,
-                ),
-            );
-        }
-        if let Some(blocked) = share_blocked_provider.as_deref() {
-            if enabled_total > 0 {
-                return Err(
-                    crate::server::core::governance::share_regulator::share_capped_error(
-                        keys.request_model(),
-                        blocked,
-                    ),
-                );
+        if enabled_total > 0 {
+            if let Some(error) = governance_blocked_error(
+                &gov,
+                share_blocked_provider.as_deref(),
+                keys.request_model(),
+            ) {
+                return Err(error);
             }
         }
         if !balance_blocked_ids.is_empty() && enabled_total > 0 {
@@ -648,27 +482,7 @@ pub(super) fn select_target_account_sync(
             .with_code("image_account_unavailable"));
     }
     // 冷却兜底仍需有账号并发余量；所有账号满额时交由准入队列等待。
-    let mut best_effort: Option<Value> = None;
-    let mut best_reset = f64::INFINITY;
-    for account in &enabled {
-        let Some(id) = routing::account_id(account) else {
-            continue;
-        };
-        if tried_ids.iter().any(|tried| tried == &crate::server::core::routing_groups::attempt_key(account)) {
-            continue;
-        }
-        // 已达并发上限的账号不进「正常兜底」候选 —— 它们是 ② 的原料
-        let limit = routing::max_concurrent_of(account);
-        if limit > 0 && counts.get(id).copied().unwrap_or(0) >= limit as usize {
-            continue;
-        }
-        let reset = routing::rate_limit_reset_at(account, keys, now);
-        let reset = if reset > 0 { reset as f64 } else { f64::INFINITY };
-        if reset < best_reset {
-            best_reset = reset;
-            best_effort = Some(account.clone());
-        }
-    }
+    let best_effort = pick_earliest_cooling_account(&enabled, tried_ids, &counts, keys, now);
     if let Some(account) = best_effort {
         if let Some(id) = routing::account_id(&account).map(str::to_string) {
             if let Some(entry) = service.store.get_session_by_id(&id) {
@@ -711,30 +525,12 @@ pub(super) fn select_target_account_sync(
             503, "当前模型路由中的账号都没有可用凭证，请在路由页检查账号状态",
         ));
     }
-    if !daily_all_ids.is_empty() {
-        return Err(
-            crate::server::core::governance::daily_cap::daily_cap_error(daily_all_ids.len()),
-        );
-    }
-    let sleep_blocked_len = sleep_hard_ids.len() + sleep_soft_ids.len();
-    if sleep_blocked_len > 0 {
-        return Err(
-            crate::server::core::governance::sleep_shift::sleep_shift_error(sleep_blocked_len),
-        );
-    }
-    let rhythm_blocked_len = rhythm_hard_ids.len() + rhythm_soft_ids.len();
-    if rhythm_blocked_len > 0 {
-        return Err(
-            crate::server::core::governance::usage_rhythm::rhythm_paced_error(rhythm_blocked_len),
-        );
-    }
-    if let Some(blocked) = share_blocked_provider.as_deref() {
-        return Err(
-            crate::server::core::governance::share_regulator::share_capped_error(
-                keys.request_model(),
-                blocked,
-            ),
-        );
+    if let Some(error) = governance_blocked_error(
+        &gov,
+        share_blocked_provider.as_deref(),
+        keys.request_model(),
+    ) {
+        return Err(error);
     }
     decision["picked"] = Value::String(String::new());
     Ok(RouteTarget {
@@ -747,6 +543,245 @@ pub(super) fn select_target_account_sync(
         decision: Some(decision),
         attempt_deadline_ms: None,
     })
+}
+
+struct GovernanceFilterState {
+    daily_all_ids: std::collections::HashSet<String>,
+    effective_daily_capped: std::collections::HashSet<String>,
+    sleep_hard_ids: std::collections::HashSet<String>,
+    sleep_soft_ids: std::collections::HashSet<String>,
+    rhythm_hard_ids: std::collections::HashSet<String>,
+    rhythm_soft_ids: std::collections::HashSet<String>,
+}
+
+impl GovernanceFilterState {
+    fn active_accounts<'a>(
+        &self,
+        accounts: &'a [Value],
+        sticky_hit_key: Option<&str>,
+        share_sticky_only_providers: &[String],
+    ) -> std::borrow::Cow<'a, [Value]> {
+        if self.sleep_hard_ids.is_empty()
+            && self.sleep_soft_ids.is_empty()
+            && self.rhythm_hard_ids.is_empty()
+            && self.rhythm_soft_ids.is_empty()
+            && share_sticky_only_providers.is_empty()
+        {
+            return std::borrow::Cow::Borrowed(accounts);
+        }
+        std::borrow::Cow::Owned(
+            accounts
+                .iter()
+                .filter(|account| {
+                    let key = crate::server::core::routing_groups::attempt_key(account);
+                    !self.sleep_hard_ids.contains(&key)
+                        && !self.rhythm_hard_ids.contains(&key)
+                        && !is_soft_drain_blocked(&key, sticky_hit_key, &self.sleep_soft_ids)
+                        && !is_soft_drain_blocked(&key, sticky_hit_key, &self.rhythm_soft_ids)
+                        && !is_share_soft_blocked(
+                            account,
+                            &key,
+                            sticky_hit_key,
+                            share_sticky_only_providers,
+                        )
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+fn is_soft_drain_blocked(
+    key: &str,
+    sticky_hit_key: Option<&str>,
+    soft_set: &std::collections::HashSet<String>,
+) -> bool {
+    sticky_hit_key != Some(key) && soft_set.contains(key)
+}
+
+fn is_share_soft_blocked(
+    account: &Value,
+    key: &str,
+    sticky_hit_key: Option<&str>,
+    share_sticky_only_providers: &[String],
+) -> bool {
+    if share_sticky_only_providers.is_empty() || sticky_hit_key == Some(key) {
+        return false;
+    }
+    let prov = routing::provider_of(account);
+    share_sticky_only_providers
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(prov))
+}
+
+fn apply_governance_filters(
+    service: &UpstreamService,
+    accounts: &[Value],
+    candidates: Vec<Value>,
+    sticky_hit_key: Option<&str>,
+    share_sticky_only_providers: &[String],
+    pinned: Option<&str>,
+    now: i64,
+) -> (Vec<Value>, GovernanceFilterState) {
+    let (daily_hard_ids, daily_soft_ids) = if pinned.is_none() {
+        service.governance.partition_daily_cap_attempt_keys(accounts, now)
+    } else {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
+    };
+    let mut daily_all_ids = daily_hard_ids.clone();
+    daily_all_ids.extend(daily_soft_ids.iter().cloned());
+
+    let candidates: Vec<Value> = if daily_hard_ids.is_empty()
+        && daily_soft_ids.is_empty()
+        && share_sticky_only_providers.is_empty()
+    {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !daily_hard_ids.contains(&key)
+                    && !is_soft_drain_blocked(&key, sticky_hit_key, &daily_soft_ids)
+                    && !is_share_soft_blocked(
+                        account,
+                        &key,
+                        sticky_hit_key,
+                        share_sticky_only_providers,
+                    )
+            })
+            .collect()
+    };
+
+    let (sleep_hard_ids, sleep_soft_ids) = if pinned.is_none() {
+        service
+            .governance
+            .partition_sleep_attempt_keys(&candidates, &daily_all_ids, now)
+    } else {
+        (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        )
+    };
+    let candidates: Vec<Value> = if sleep_hard_ids.is_empty() && sleep_soft_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !sleep_hard_ids.contains(&key)
+                    && !is_soft_drain_blocked(&key, sticky_hit_key, &sleep_soft_ids)
+            })
+            .collect()
+    };
+
+    let (rhythm_hard_ids, rhythm_soft_ids) =
+        if pinned.is_none() && service.governance.is_rhythm_active(now) {
+            let mut rhythm_base = daily_all_ids.clone();
+            rhythm_base.extend(sleep_hard_ids.iter().cloned());
+            rhythm_base.extend(sleep_soft_ids.iter().cloned());
+            service
+                .governance
+                .partition_rhythm_attempt_keys(&candidates, &rhythm_base, now)
+        } else {
+            (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            )
+        };
+    let candidates: Vec<Value> = if rhythm_hard_ids.is_empty() && rhythm_soft_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !rhythm_hard_ids.contains(&key)
+                    && !is_soft_drain_blocked(&key, sticky_hit_key, &rhythm_soft_ids)
+            })
+            .collect()
+    };
+
+    let mut effective_daily_capped = daily_hard_ids;
+    for key in &daily_soft_ids {
+        if sticky_hit_key != Some(key.as_str()) {
+            effective_daily_capped.insert(key.clone());
+        }
+    }
+
+    let state = GovernanceFilterState {
+        daily_all_ids,
+        effective_daily_capped,
+        sleep_hard_ids,
+        sleep_soft_ids,
+        rhythm_hard_ids,
+        rhythm_soft_ids,
+    };
+    (candidates, state)
+}
+
+fn governance_blocked_error(
+    gov: &GovernanceFilterState,
+    share_blocked_provider: Option<&str>,
+    request_model: &str,
+) -> Option<GatewayError> {
+    if !gov.daily_all_ids.is_empty() {
+        return Some(crate::server::core::governance::daily_cap::daily_cap_error(
+            gov.daily_all_ids.len(),
+        ));
+    }
+    let sleep_blocked_len = gov.sleep_hard_ids.len() + gov.sleep_soft_ids.len();
+    if sleep_blocked_len > 0 {
+        return Some(crate::server::core::governance::sleep_shift::sleep_shift_error(
+            sleep_blocked_len,
+        ));
+    }
+    let rhythm_blocked_len = gov.rhythm_hard_ids.len() + gov.rhythm_soft_ids.len();
+    if rhythm_blocked_len > 0 {
+        return Some(
+            crate::server::core::governance::usage_rhythm::rhythm_paced_error(rhythm_blocked_len),
+        );
+    }
+    share_blocked_provider.map(|blocked| {
+        crate::server::core::governance::share_regulator::share_capped_error(request_model, blocked)
+    })
+}
+
+fn pick_earliest_cooling_account(
+    enabled: &[Value],
+    tried_ids: &[String],
+    counts: &HashMap<String, usize>,
+    keys: &routing::CooldownKeys<'_>,
+    now: i64,
+) -> Option<Value> {
+    let mut best_effort: Option<Value> = None;
+    let mut best_reset = f64::INFINITY;
+    for account in enabled {
+        let Some(id) = routing::account_id(account) else {
+            continue;
+        };
+        if tried_ids
+            .iter()
+            .any(|tried| tried == &crate::server::core::routing_groups::attempt_key(account))
+        {
+            continue;
+        }
+        let limit = routing::max_concurrent_of(account);
+        if limit > 0 && counts.get(id).copied().unwrap_or(0) >= limit as usize {
+            continue;
+        }
+        let reset = routing::rate_limit_reset_at(account, keys, now);
+        let reset = if reset > 0 { reset as f64 } else { f64::INFINITY };
+        if reset < best_reset {
+            best_reset = reset;
+            best_effort = Some(account.clone());
+        }
+    }
+    best_effort
 }
 
 /// 账号记录上的 provider id（缺失按默认 provider）。
@@ -889,6 +924,7 @@ pub(super) fn with_proxy_notice(
 /// `model` 必须是**上游实际收到的真名**（不是客户端请求名）—— 调用方从
 /// `SendBody::wire_model` 取（见 `upstream::payload`）。传请求名会把冷却写在
 /// 上游永远不会记额度的键上，判定侧也就查不到它（见 `routing::CooldownKeys`）。
+#[cfg(test)]
 pub(super) fn mark_account_limited(
     service: &UpstreamService,
     account_id: &str,
@@ -963,24 +999,7 @@ pub(super) fn account_limit_reset_at(service: &UpstreamService, account_id: &str
 /// `accounts_in_providers` 只按 provider 过滤、**不过滤禁用账号**（那是选路
 /// 层的事），所以这里自己剔一遍：一个被禁用的账号即便留着未过期的冷却记录也
 /// 不算候选，报它的恢复时刻会把用户引向一个系统根本不会去的账号。
-pub(super) fn earliest_limit_reset_at(
-    service: &UpstreamService,
-    providers: &[&str],
-    keys: &routing::CooldownKeys<'_>,
-) -> i64 {
-    let now = logging::now_ms();
-    let accounts: Vec<Value> = scoped_accounts(service, providers, keys.request_model(), None, None)
-        .into_iter()
-        .filter(|account| !matches!(account.get("enabled"), Some(Value::Bool(false))))
-        .collect();
-    earliest_limit_reset_at_in(&accounts, keys, now)
-}
-
-/// [`earliest_limit_reset_at`] 的纯函数内核（账号清单与「现在」都由调用方给，
-/// 便于单测直接覆盖排序语义）。
-///
-/// 过期的冷却不必再筛：`rate_limit_reset_at` 只回**未来**时刻或 0
-/// （见那里的说明），所以这里直接对非零值取最小。
+#[cfg(test)]
 fn earliest_limit_reset_at_in(
     accounts: &[Value],
     keys: &routing::CooldownKeys<'_>,

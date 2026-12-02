@@ -242,7 +242,7 @@ pub(crate) fn set_balance_fact_for_test(account_id: &str, fact: Option<BalanceFa
 
 // ─── 写 ──────────────────────────────────────────────────────
 
-pub(crate) fn mark_attempt_in(db: &Db, cache: &cache::Cache, account_id: &str, now: i64) -> bool {
+fn mark_attempt_in(db: &Db, cache: &cache::Cache, account_id: &str, now: i64) -> bool {
     let revisions = db.with_mut(|conn| -> Option<(u64, u64)> {
         let rev_before = db.usage_revision();
         conn.execute(
@@ -264,7 +264,8 @@ pub(crate) fn mark_attempt_in(db: &Db, cache: &cache::Cache, account_id: &str, n
     }
 }
 
-pub(crate) fn write_result_in(
+#[cfg(test)]
+fn write_result_in(
     db: &Db,
     cache: &cache::Cache,
     account_id: &str,

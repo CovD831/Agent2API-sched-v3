@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 
 use crate::server::core::protocol::SseLineBuffer;
 use crate::server::core::providers::images::ImageResponseKind;
-use crate::server::errors::GatewayError;
 
 use super::usage::RequestTelemetry;
 
@@ -746,8 +745,4 @@ fn failure_from(payload: &Value, http_status: u16) -> ImageFailure {
         status,
         body: json!({ "code": code, "message": format!("{upstream_status} {message}").trim() }),
     }
-}
-
-pub(super) fn output_error(message: impl Into<String>) -> GatewayError {
-    GatewayError::with_status(502, message).with_code("image_generation_error")
 }

@@ -504,32 +504,6 @@ impl RequestStats {
         }
     }
 
-    /// 在已取锁的前提下执行一次数据库读操作。
-    ///
-    /// `None` = 库不可用（未打开 / 连接中毒）或 SQL 失败，由调用方决定降级值
-    /// （各方法的说明里写了为什么是那个值）。
-    ///
-    /// 失败只打**控制台**：绝不能走 `logging::log` —— 日志要写同一个库，
-    /// `std::sync::Mutex` 不可重入，会当场死锁。
-    fn with_conn<T>(
-        &self,
-        _guard: &MutexGuard<'_, ()>,
-        action: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
-    ) -> Option<T> {
-        let db = self.db.as_ref()?;
-        match db.with(action) {
-            Some(Ok(value)) => Some(value),
-            Some(Err(error)) => {
-                eprintln!("[Stats] 统计数据库操作失败: {error}");
-                None
-            }
-            None => {
-                eprintln!("[Stats] 统计数据库不可用（连接已标记中毒）");
-                None
-            }
-        }
-    }
-
     /// 使用 WAL 只读连接池执行纯读操作，不持有 `self.inner` 与写连接锁。
     fn with_read_conn<T>(
         &self,
@@ -549,7 +523,7 @@ impl RequestStats {
         }
     }
 
-    /// 与 [`RequestStats::with_conn`] 同理，但给 `&mut Connection` ——
+    /// 在已取锁的前提下执行一次 `&mut Connection` 数据库写操作 ——
     /// **需要事务的操作用它**：记账、请求清理与保留期裁剪。
     fn with_conn_mut<T>(
         &self,

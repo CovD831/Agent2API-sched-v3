@@ -66,10 +66,14 @@ pub(super) async fn forward(
         error_policy::attach(&mut error, &decision);
         error_policy::note(telemetry, &decision, None);
         if policy.suspend_account && !account.is_empty() {
-            crate::server::core::blocking::in_place(|| store.suspend_upstream_account(account, &policy.reason));
+            if let Err(err) = crate::server::core::blocking::in_place(|| store.suspend_upstream_account(account, &policy.reason)) {
+                crate::server::logging::verbose("[Upstream]", &format!("暂停账号 {account} 失败: {err}"));
+            }
         } else if decision.hard_stop && !account.is_empty() {
             if let Some(until) = policy.account_cooldown_until {
-                crate::server::core::blocking::in_place(|| store.cooldown_upstream_account(account, until, &policy.reason));
+                if let Err(err) = crate::server::core::blocking::in_place(|| store.cooldown_upstream_account(account, until, &policy.reason)) {
+                    crate::server::logging::verbose("[Upstream]", &format!("写入账号 {account} 冷却失败: {err}"));
+                }
             }
         }
         if decision.hard_stop || policy.suspend_account { return Err(error); }

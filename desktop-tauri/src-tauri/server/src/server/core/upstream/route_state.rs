@@ -34,10 +34,6 @@ use std::sync::Mutex;
 
 use axum::http::HeaderMap;
 
-/// 失败退避的起步时长（15 分钟）与上限（1 小时）。
-pub(super) const BACKOFF_BASE_MS: i64 = 15 * 60 * 1000;
-const BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
-
 /// 限流垫底的时长（30 分钟）。
 ///
 /// ── 为什么需要它（上游原实现没有，2026-10-13 修）─────────────────
@@ -56,6 +52,7 @@ const BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
 ///   - 垫底：固定 30 分钟（不翻倍 —— 它标记的是「疑似共享池被别人抢」，
 ///     不是「这个账号本身有问题」，重犯不该加重）。
 /// 到点自动回到队列，与「冷却到点自动回来」同一口径。
+#[cfg(test)]
 const SINK_TTL_MS: i64 = 30 * 60 * 1000;
 
 /// 一次退避记录：休息到 `until`；`strikes` 是连续失败笔数（决定翻倍档）。
@@ -470,13 +467,6 @@ impl RouteState {
         counters
     }
 
-    /// 记一笔失败退避，按当前规则翻倍并封顶。
-    pub(super) fn backoff_mark(&self, account_id: &str, now: i64) -> i64 {
-        let settings = crate::server::config::error_policy::snapshot();
-        if !settings.settings.backoff { return 0; }
-        self.backoff_mark_for(account_id, now, settings.settings.backoff_seconds, settings.settings.backoff_cap_seconds)
-    }
-
     pub(super) fn backoff_mark_for(&self, account_id: &str, now: i64, seconds: u64, cap: u64) -> i64 {
         let Ok(mut table) = self.backoff.lock() else { return 0; };
         let entry = table.entry(account_id.to_string()).or_insert(BackoffEntry { until: 0, strikes: 0 });
@@ -495,6 +485,7 @@ impl RouteState {
     }
 
     /// 记一笔垫底（还有额度时被 429 的账号）。
+    #[cfg(test)]
     pub(super) fn sink_mark(&self, account_id: &str, now: i64) {
         self.sink_mark_for(account_id, now, crate::server::config::error_policy::snapshot().settings.sink_seconds);
     }

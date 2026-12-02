@@ -1,11 +1,19 @@
+use super::tests::{
+    fallback_retry_advice, send_with_retry, transient_retry_advice, transport_retry_advice,
+};
 use super::*;
 use crate::server::core::account_store::AccountStore;
-use crate::server::core::providers::adapter::{ChatRequestPlan, ModelRefreshOutcome};
+use crate::server::core::providers::adapter::{
+    ChatRequestPlan, ModelRefreshOutcome, ProviderAdapter, RetryDecision,
+};
 use crate::server::core::providers::images::ImageResponseKind;
 use crate::server::core::providers::policy::ErrorPolicy;
+use crate::server::core::providers::ProviderKind;
+use crate::server::core::upstream::request::TransportRequest;
 use crate::server::core::upstream::usage::RequestTelemetry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Default)]
 struct TestAdapter {
