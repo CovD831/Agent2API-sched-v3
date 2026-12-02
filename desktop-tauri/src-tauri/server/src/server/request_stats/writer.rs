@@ -103,7 +103,7 @@ impl RequestStats {
                         .saturating_sub(record.cache_read_tokens.max(0))
                         .max(0) as u64
                 };
-                crate::server::core::upstream::officeace_daily_cap::note_settled_usage_with_effective(
+                self.notify_settled_usage(
                     &record.provider,
                     &record.account_id,
                     record.ts,

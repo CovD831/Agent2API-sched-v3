@@ -30,7 +30,7 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                 if connection.try_rebind(target.account_id.clone(), limit) {
                     connection.set_scheduler_lease(lease);
                     if pinned.is_none() && tried.is_empty() && target.account_id.is_some() {
-                        super::officeace_share_regulator::record_primary_pick(
+                        service.governance.record_primary_pick(
                             keys.request_model(),
                             &target.provider,
                             crate::server::logging::now_ms(),
@@ -47,7 +47,11 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
             Err(error)
                 if matches!(
                     error.code.as_deref(),
-                    Some("daily_cap_reached" | "officeace_share_capped")
+                    Some(
+                        "daily_cap_reached"
+                            | "officeace_share_capped"
+                            | "provider_share_capped"
+                    )
                 ) =>
             {
                 return Err(error);

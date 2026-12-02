@@ -26,6 +26,22 @@ use chrono::{DateTime, FixedOffset, Offset};
 
 /// UTC+8 的固定偏移（秒）。
 pub const OFFSET_SECONDS: i32 = 8 * 3600;
+/// UTC+8 的固定偏移（毫秒）。
+pub const OFFSET_MS: i64 = (OFFSET_SECONDS as i64) * 1_000;
+/// 单日毫秒数。
+pub const DAY_MS: i64 = 86_400_000;
+
+/// 毫秒时间戳对应的北京时间自然日序号（自 1970-01-01 +08:00 起算）。
+pub fn day_index(now_ms: i64) -> i64 {
+    now_ms.saturating_add(OFFSET_MS).div_euclid(DAY_MS)
+}
+
+/// 指定北京时间自然日序号对应的 `[start_ms, end_ms)` 闭开区间（Unix 毫秒）。
+pub fn day_bounds_ms(day: i64) -> (i64, i64) {
+    let start = day.saturating_mul(DAY_MS).saturating_sub(OFFSET_MS);
+    let end = start.saturating_add(DAY_MS);
+    (start, end)
+}
 
 /// 固定 UTC+8 时区对象。
 ///
@@ -60,4 +76,34 @@ pub fn date_key_of_ms(ms: i64) -> Option<String> {
 /// 北京时间的今天（`YYYY-MM-DD`）。
 pub fn today_key() -> String {
     date_key(now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_index_and_bounds_switch_at_utc_plus_8_midnight() {
+        // 2026-01-01 15:59:59.999 UTC = 2026-01-01 23:59:59.999 +08:00
+        let before_midnight = chrono::DateTime::parse_from_rfc3339("2026-01-01T15:59:59.999Z")
+            .unwrap()
+            .timestamp_millis();
+        // 2026-01-01 16:00:00.000 UTC = 2026-01-02 00:00:00.000 +08:00
+        let at_midnight = chrono::DateTime::parse_from_rfc3339("2026-01-01T16:00:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+
+        let d0 = day_index(before_midnight);
+        let d1 = day_index(at_midnight);
+        assert_eq!(d1, d0 + 1);
+        assert_eq!(date_key_of_ms(before_midnight).as_deref(), Some("2026-01-01"));
+        assert_eq!(date_key_of_ms(at_midnight).as_deref(), Some("2026-01-02"));
+
+        let (s0, e0) = day_bounds_ms(d0);
+        let (s1, e1) = day_bounds_ms(d1);
+        assert_eq!(e0, at_midnight);
+        assert_eq!(s1, at_midnight);
+        assert_eq!(e0 - s0, DAY_MS);
+        assert_eq!(e1 - s1, DAY_MS);
+    }
 }

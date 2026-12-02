@@ -232,10 +232,8 @@ pub fn pick_account_by_priority(
     exclude_ids: &[String],
     now: i64,
 ) -> Option<Value> {
-    let sleeping_ids = super::upstream::account_sleep_shift::sleeping_account_ids_for_accounts(
-        accounts,
-        now,
-    );
+    let gov = super::governance::global();
+    let sleeping_ids = gov.sleeping_account_ids_for_accounts(accounts, now);
     let mut candidates: Vec<Value> = accounts
         .iter()
         .filter(|account| {
@@ -252,11 +250,8 @@ pub fn pick_account_by_priority(
                 // 并发过滤放在 usability 之后：先答「这个账号让不让你用」，
                 // 再答「它忙不忙」—— 禁用 / 限流的原因不变，这里只追加一条。
                 && !at_concurrency_limit(account, id, counts)
-                // 速率天花板（模块 3）：与 plan_route 同一谓词，暂时
-                // 跳过、不改状态（谓词自带 provider 生效范围判定）。
-                && !super::upstream::account_health::is_rate_capped(account, now)
-                // 单号自然日上限（U1）：达到今日成功配额后本轮过滤，次日北京零点恢复。
-                && !super::upstream::officeace_daily_cap::is_account_capped(account, now)
+                && !gov.is_rate_capped(account, now)
+                && !gov.is_account_daily_capped(account, now)
         })
         .cloned()
         .collect();
@@ -505,7 +500,7 @@ pub struct RoutePlan {
 ///
 /// `tier` 是档位（2 = 一天内到期、1 = 三天内到期；不临期的账号
 /// 根本不进表），`score` 是余额÷剩余天数（同档内分先后的分数）。
-/// 产出在 `upstream::account_health::urgency_map`（事实来自 usage
+/// 产出在 `governance::account_health::urgency_map`（事实来自 usage
 /// 读数），本模块只消费——保持 plan_route「纯函数读快照」的形态。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UrgencyRank {

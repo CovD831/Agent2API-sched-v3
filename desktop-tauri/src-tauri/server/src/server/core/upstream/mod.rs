@@ -61,19 +61,11 @@ pub mod refusal;
 pub mod request;
 pub mod native;
 mod native_payload;
-pub(crate) mod model_gate;
-pub(crate) mod account_health;
-pub(crate) mod account_rhythm;
-pub(crate) mod account_sleep_shift;
-pub(crate) mod officeace_daily_cap;
-pub(crate) mod officeace_share_regulator;
 mod payload;
 mod provider_loop;
 mod plugin_forward;
 pub(crate) mod replay_guard;
 pub(crate) mod retry_after;
-pub(crate) mod raccoon_guard;
-pub(crate) mod raccoon_guard_state;
 mod rotate;
 mod route_state;
 pub(crate) mod route_context;
@@ -212,6 +204,7 @@ pub struct UpstreamService {
     route: std::sync::Arc<route_state::RouteState>,
     /// 独立通用调度器（`llm-pool-scheduler`）运行期句柄：承载 O(1)/O(k) 选路、四波段积分滞回与浪涌保护。
     pub(super) scheduler: std::sync::Arc<scheduler_bridge::GatewayScheduler>,
+    pub(crate) governance: std::sync::Arc<crate::server::core::governance::GovernanceEngine>,
 }
 
 /// 一次转发的入参
@@ -339,6 +332,14 @@ impl RouteTarget {
 
 impl UpstreamService {
     pub fn new(store: AccountStore, auth: AuthService) -> Self {
+        Self::with_governance(store, auth, crate::server::core::governance::global())
+    }
+
+    pub fn with_governance(
+        store: AccountStore,
+        auth: AuthService,
+        governance: std::sync::Arc<crate::server::core::governance::GovernanceEngine>,
+    ) -> Self {
         Self {
             store,
             auth,
@@ -346,7 +347,12 @@ impl UpstreamService {
             connections: Connections::new(),
             route: std::sync::Arc::new(route_state::RouteState::new()),
             scheduler: scheduler_bridge::GatewayScheduler::new_registered(),
+            governance,
         }
+    }
+
+    pub fn governance(&self) -> &std::sync::Arc<crate::server::core::governance::GovernanceEngine> {
+        &self.governance
     }
 
     pub fn route_ttft_ms(&self) -> HashMap<String, i64> {
@@ -1105,6 +1111,196 @@ fn converge_upstream_credential_error(error: GatewayError) -> GatewayError {
         "upstream credential unavailable: all candidate accounts failed credential checks, please retry later",
     )
     .with_code("upstream_credential_unavailable")
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct TestRoutePick {
+    pub provider: String,
+    pub account_id: Option<String>,
+    pub decision: Option<Value>,
+}
+
+#[cfg(test)]
+impl TestRoutePick {
+    fn from_target(t: RouteTarget) -> Self {
+        Self {
+            provider: t.provider,
+            account_id: t.account_id,
+            decision: t.decision,
+        }
+    }
+
+    pub fn sticky_hit(&self) -> Option<bool> {
+        self.decision
+            .as_ref()
+            .and_then(|d| d.get("stickyHit"))
+            .and_then(Value::as_bool)
+    }
+}
+
+#[cfg(test)]
+impl UpstreamService {
+    pub(crate) fn store_for_test(&self) -> &AccountStore {
+        &self.store
+    }
+
+    pub(crate) fn bind_sticky_for_test(
+        &self,
+        conv_key: &str,
+        model: &str,
+        account_id: &str,
+        now: i64,
+        ttl_ms: i64,
+    ) {
+        self.scheduler.ensure_synced(&self.store, now);
+        self.scheduler
+            .inner
+            .record_feedback(llm_pool_scheduler::AttemptFeedback {
+                node_id: account_id.to_string(),
+                model: model.to_string(),
+                sticky_key: conv_key.to_string(),
+                sticky_ttl_ms: ttl_ms,
+                kind: llm_pool_scheduler::AttemptFeedbackKind::Success {
+                    ttft_ms: Some(100),
+                    total_ms: 200,
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: now,
+            });
+        self.route.sticky_bind(
+            conv_key,
+            model,
+            account_id,
+            "header",
+            now,
+            ttl_ms,
+            self.route.sticky_generation(),
+        );
+    }
+
+    pub(crate) fn trip_channel_open_for_test(&self, provider: &str, model: &str, now: i64) {
+        for i in 0..6 {
+            self.scheduler.inner.channel_health().record_outage_failure(
+                provider,
+                model,
+                &format!("trip-node-{i}"),
+                now,
+            );
+        }
+        assert!(
+            self.scheduler
+                .inner
+                .channel_health()
+                .is_open_or_half_open(provider, model, now),
+            "channel {provider}:{model} circuit must open after 6 distinct outages"
+        );
+    }
+
+    pub(crate) fn try_select_fast_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried_ids: &[String],
+        pinned: Option<&str>,
+        conv_key: &str,
+        request_routing: &route_context::RequestRouting,
+    ) -> Option<Result<TestRoutePick, GatewayError>> {
+        match scheduler_bridge::try_select_fast(
+            self,
+            providers,
+            keys,
+            tried_ids,
+            pinned,
+            conv_key,
+            request_routing,
+        )? {
+            Ok((target, lease)) => {
+                drop(lease);
+                Some(Ok(TestRoutePick::from_target(target)))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    pub(crate) fn try_peek_next_fast_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried_ids: &[String],
+        pinned: Option<&str>,
+        request_routing: &route_context::RequestRouting,
+    ) -> Option<Option<Value>> {
+        scheduler_bridge::try_peek_next_fast(
+            self,
+            providers,
+            keys,
+            tried_ids,
+            pinned,
+            request_routing,
+        )
+    }
+
+    pub(crate) fn select_target_account_sync_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried_ids: &[String],
+        pinned: Option<&str>,
+        conv_key: &str,
+        request_routing: &route_context::RequestRouting,
+    ) -> Result<TestRoutePick, GatewayError> {
+        rotate::select_target_account_sync(
+            self,
+            providers,
+            keys,
+            tried_ids,
+            pinned,
+            conv_key,
+            request_routing,
+        )
+        .map(TestRoutePick::from_target)
+    }
+
+    pub(crate) fn pick_next_account_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried_ids: &[String],
+        pinned: Option<&str>,
+        request_routing: &route_context::RequestRouting,
+    ) -> Option<Value> {
+        rotate::pick_next_account(self, providers, keys, tried_ids, pinned, request_routing)
+    }
+
+    pub(crate) async fn admission_select_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried: &[String],
+        pinned: Option<&str>,
+        conv_key: &str,
+        request_routing: &route_context::RequestRouting,
+    ) -> Result<TestRoutePick, GatewayError> {
+        let mut conn = ConnectionGuard::new(self.connections());
+        let tel = Arc::new(usage::RequestTelemetry::new());
+        account_admission::select(
+            self,
+            providers,
+            keys,
+            tried,
+            pinned,
+            conv_key,
+            request_routing,
+            &mut conn,
+            &tel,
+        )
+        .await
+        .map(TestRoutePick::from_target)
+    }
 }
 
 #[cfg(test)]

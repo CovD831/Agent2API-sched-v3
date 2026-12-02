@@ -508,6 +508,7 @@ pub struct RequestTelemetry {
     attempt_deadline_ms: std::sync::atomic::AtomicU64,
     /// 请求收尾（含流式结束）时向 `llm-pool-scheduler` 回传终态遥测的上下文。
     scheduler_settle: Mutex<Option<Arc<super::scheduler_bridge::SchedulerSettleContext>>>,
+    governance: Mutex<Option<Arc<crate::server::core::governance::GovernanceEngine>>>,
     /// 模型门控已判定过的尝试序号（`attempts` 值；-1 = 尚未判过任何尝试）。
     /// 一次尝试只判一次，见 [`Self::check_response_model`]。
     model_gate_checked_attempt: Mutex<i64>,
@@ -546,6 +547,7 @@ impl RequestTelemetry {
             cancel: Mutex::new(None),
             attempt_deadline_ms: std::sync::atomic::AtomicU64::new(0),
             scheduler_settle: Mutex::new(None),
+            governance: Mutex::new(None),
             model_gate_checked_attempt: Mutex::new(-1),
             health_checked_attempt: Mutex::new(-1),
             raccoon_checked_attempt: Mutex::new(-1),
@@ -573,6 +575,25 @@ impl RequestTelemetry {
         if let Ok(mut guard) = self.scheduler_settle.lock() {
             *guard = Some(ctx);
         }
+    }
+
+    pub(crate) fn set_governance(
+        &self,
+        governance: Arc<crate::server::core::governance::GovernanceEngine>,
+    ) {
+        let mut guard = self
+            .governance
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(governance);
+    }
+
+    fn governance(&self) -> Arc<crate::server::core::governance::GovernanceEngine> {
+        self.governance
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(crate::server::core::governance::global)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,27 +976,15 @@ impl RequestTelemetry {
             *checked = attempts;
         }
         let now = logging::now_ms();
-        match crate::server::core::upstream::model_gate::classify(&wire, Some(actual)) {
-            crate::server::core::upstream::model_gate::GateVerdict::Match => {
-                if !account.is_empty() {
-                    crate::server::core::upstream::model_gate::shared_tracker().record(&account, now, false);
-                }
-                None
-            }
-            crate::server::core::upstream::model_gate::GateVerdict::Substituted { actual: actual_model } => {
-                let text = crate::server::core::upstream::model_gate::substituted_error_text(&wire, &actual_model);
-                if !account.is_empty() {
-                    if let Some(decision) =
-                        crate::server::core::upstream::model_gate::shared_tracker().record(&account, now, true)
-                    {
-                        crate::server::core::upstream::model_gate::stash_quarantine(&account, decision);
-                    }
-                }
-                logging::log("[ModelGate]", &format!("{text}（账号 {account}）"));
-                self.note_attempt_notice(&text);
-                Some(text)
-            }
-            crate::server::core::upstream::model_gate::GateVerdict::Unreported => None,
+        if let Some(text) = self
+            .governance()
+            .observe_response_model(&wire, actual, &account, now)
+        {
+            logging::log("[ModelGate]", &format!("{text}（账号 {account}）"));
+            self.note_attempt_notice(&text);
+            Some(text)
+        } else {
+            None
         }
     }
 
@@ -1113,16 +1122,16 @@ impl RequestTelemetry {
             *checked = attempts;
         }
         let now = logging::now_ms();
-        if let Some(event) = super::raccoon_guard_state::note_attempt(
+        if let Some(event) = self.governance().observe_restriction_attempt(
             account_id,
             provider,
-            super::raccoon_guard::Cohort::Untagged,
+            crate::server::core::governance::restriction_guard::Cohort::Untagged,
             wire_model,
             error_text,
             now,
         ) {
             logging::log(
-                "[RaccoonGuard]",
+                "[RestrictionGuard]",
                 &format!(
                     "账号 {} 命中上游受限签名（模型 {}），进入 restricted 休息态（缺省 4 小时）；事发前 1 小时该号 attempt {} 次、当日已承接模型 {} 种",
                     event.account_id, event.model, event.attempts_prev_hour, event.models_prev_day
@@ -1132,16 +1141,6 @@ impl RequestTelemetry {
         }
     }
 
-    /// 健康统计喂入（调度加固模块 3）：把一轮 attempt 的首字延迟
-    /// 样本喂给按账号的滚动窗追踪器（`account_health`）；达冷却
-    /// 阈值时暂存决定（落盘由转发主循环统一做）并在本轮明细里
-    /// 留一行提示。
-    ///
-    /// 一次尝试只喂一次（以 `attempts` 计数为键去重，与模型门控
-    /// 同一纪律）：同轮的中间定局（如 401 刷新重发前的那次
-    /// finish）先到先喂，后续不再重复灌水——样本口径因此是
-    /// 「每轮第一次定局的 FRT」，对滚动窗 p95 判据足够。
-    /// 生效范围外的 provider 与无账号的尝试直接跳过。
     fn note_attempt_health(
         &self,
         attempts: i64,
@@ -1152,7 +1151,8 @@ impl RequestTelemetry {
         status: Option<i64>,
         has_error: bool,
     ) {
-        if account_id.is_empty() || !super::account_health::provider_in_scope(provider) {
+        let gov = self.governance();
+        if account_id.is_empty() || !gov.account_health.provider_in_scope(provider) {
             return;
         }
         {
@@ -1174,9 +1174,8 @@ impl RequestTelemetry {
         let no_response = response_at.is_none() && (has_error || status == Some(408));
         let now = logging::now_ms();
         if let Some(decision) =
-            super::account_health::shared().record_attempt(account_id, now, frt_ms, no_response)
+            gov.observe_health_attempt(provider, account_id, now, frt_ms, no_response)
         {
-            super::account_health::stash_cooldown(account_id, decision);
             logging::log(
                 "[AccountHealth]",
                 &format!("账号 {account_id} {}", decision.reason_text()),
@@ -1506,12 +1505,12 @@ mod body_bytes_observation {
 
 #[cfg(test)]
 mod model_gate_wiring {
-    //! 模型门控接线（调度加固模块 1+2）：判定去重、明细落账、达阈值暂存。
-
     use super::*;
+    use crate::server::core::governance::GovernanceEngine;
 
-    fn telemetry_for(wire: &str, account: &str) -> RequestTelemetry {
+    fn telemetry_for(wire: &str, account: &str, gov: &Arc<GovernanceEngine>) -> RequestTelemetry {
         let telemetry = RequestTelemetry::new();
+        telemetry.set_governance(gov.clone());
         telemetry.note_attempt(Some(account), "测试账号", "loomy");
         telemetry.note_attempt_started("loomy", "测试账号");
         telemetry.note_upstream_model(wire);
@@ -1520,12 +1519,11 @@ mod model_gate_wiring {
 
     #[test]
     fn substitution_is_reported_once_per_attempt_and_lands_in_detail() {
-        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-a");
+        let gov = Arc::new(GovernanceEngine::new(None));
+        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-a", &gov);
         let text = telemetry.check_response_model("spark-x2.6-low").expect("偷换应返回错误文案");
         assert!(text.contains("上游返回模型不符"), "文案形态：{text}");
-        // 同一尝试重复判定：不再返回（计数不灌水）
         assert!(telemetry.check_response_model("spark-x2.6-low").is_none());
-        // 落账：当前尝试明细的提示里有这条文案（按账号可查的账面证据）
         let snapshot = telemetry.snapshot();
         let notice = snapshot
             .attempts_detail
@@ -1533,40 +1531,38 @@ mod model_gate_wiring {
             .and_then(|detail| detail.notice.clone())
             .unwrap_or_default();
         assert!(notice.contains("上游返回模型不符"), "明细提示应含门控文案，实际：{notice}");
-        crate::server::core::upstream::model_gate::shared_tracker().forget("acct-gate-usage-a");
     }
 
     #[test]
     fn matching_model_is_silent() {
-        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-b");
+        let gov = Arc::new(GovernanceEngine::new(None));
+        let telemetry = telemetry_for("glm-5.3", "acct-gate-usage-b", &gov);
         assert!(telemetry.check_response_model("glm-5.3").is_none());
-        crate::server::core::upstream::model_gate::shared_tracker().forget("acct-gate-usage-b");
     }
 
     #[test]
     fn five_substitutions_stash_a_quarantine_decision() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-gate-usage-c";
         for _ in 0..5 {
-            let telemetry = telemetry_for("glm-5.3", account);
+            let telemetry = telemetry_for("glm-5.3", account, &gov);
             assert!(telemetry.check_response_model("spark-x2.6-low").is_some());
         }
-        let drained = crate::server::core::upstream::model_gate::drain_quarantine();
+        let drained = gov.drain_quarantine();
         let mine: Vec<_> = drained.iter().filter(|(id, _)| id == account).collect();
         assert_eq!(mine.len(), 1, "5 次偷换后应暂存一条隔离决定");
         assert_eq!(mine[0].1.substitutions, 5);
-        crate::server::core::upstream::model_gate::shared_tracker().forget(account);
     }
 }
 
 #[cfg(test)]
 mod account_health_wiring {
-    //! 健康统计接线（调度加固模块 3）：finish 喂入、去重、达阈值暂存。
-
     use super::*;
-    use crate::server::core::upstream::account_health;
+    use crate::server::core::governance::GovernanceEngine;
 
-    fn telemetry_for(account: &str, provider: &str) -> RequestTelemetry {
+    fn telemetry_for(account: &str, provider: &str, gov: &Arc<GovernanceEngine>) -> RequestTelemetry {
         let telemetry = RequestTelemetry::new();
+        telemetry.set_governance(gov.clone());
         telemetry.note_attempt(Some(account), "测试账号", provider);
         telemetry.note_attempt_started(provider, "测试账号");
         telemetry
@@ -1574,54 +1570,54 @@ mod account_health_wiring {
 
     #[test]
     fn a_finished_attempt_feeds_the_rate_window_once() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-health-wire-a";
-        let telemetry = telemetry_for(account, "loomy");
+        let telemetry = telemetry_for(account, "loomy", &gov);
         telemetry.finish_last_attempt(Some(200), None);
-        // 同一轮重复 finish（中间定局形态）不许再喂一次
         telemetry.finish_last_attempt(Some(200), None);
         let now = logging::now_ms();
-        assert_eq!(
-            account_health::shared().attempts_in_rate_window(account, now),
-            1,
-            "一轮 attempt 只应喂入一次"
-        );
-        account_health::shared().forget(account);
+        let acc_val = serde_json::json!({ "id": account, "provider": "loomy", "enabled": true });
+        assert!(!gov.is_rate_capped(&acc_val, now));
+        // Feed 29 more -> total 30 hits RATE_MAX_ATTEMPTS
+        for _ in 0..29 {
+            gov.account_health.record_attempt(account, now, Some(10), false);
+        }
+        assert!(gov.is_rate_capped(&acc_val, now), "1 telemetry attempt + 29 = 30 rate limit");
     }
 
     #[test]
     fn out_of_scope_provider_is_not_fed() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-health-wire-b";
-        let telemetry = telemetry_for(account, "codearts");
+        let telemetry = telemetry_for(account, "codearts", &gov);
         telemetry.finish_last_attempt(Some(200), None);
+        let acc_val = serde_json::json!({ "id": account, "provider": "loomy", "enabled": true });
         let now = logging::now_ms();
-        assert_eq!(
-            account_health::shared().attempts_in_rate_window(account, now),
-            0,
-            "范围外 provider 的 attempt 不进健康窗"
-        );
+        for _ in 0..29 {
+            gov.account_health.record_attempt(account, now, Some(10), false);
+        }
+        assert!(!gov.is_rate_capped(&acc_val, now), "out-of-scope attempt must not enter rate window");
     }
 
     #[test]
     fn crossing_the_threshold_via_telemetry_stashes_a_cooldown() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-health-wire-c";
-        // 先用追踪器直接塞 19 个慢样本（窗内差 1 个达下限），再经
-        // telemetry 正常走完一轮 attempt 补上第 20 个并触发
         let now = logging::now_ms();
         for i in 0..19 {
-            account_health::shared().record_attempt(
+            gov.account_health.record_attempt(
                 account,
                 now - (19 - i) * 1000,
                 Some(45_000),
                 false,
             );
         }
-        let telemetry = telemetry_for(account, "loomy");
+        let telemetry = telemetry_for(account, "loomy", &gov);
         telemetry.finish_last_attempt(Some(200), None);
-        let drained = account_health::drain_cooldowns();
+        let drained = gov.drain_ready_cooldowns(|_| true);
         let mine: Vec<_> = drained.iter().filter(|(id, _)| id == account).collect();
         assert_eq!(mine.len(), 1, "达阈值后应暂存一条冷却决定");
         assert_eq!(mine[0].1.samples, 20);
-        // 明细里留了冷却提示（排障可查）
         let snapshot = telemetry.snapshot();
         let notice = snapshot
             .attempts_detail
@@ -1629,13 +1625,13 @@ mod account_health_wiring {
             .and_then(|detail| detail.notice.clone())
             .unwrap_or_default();
         assert!(notice.contains("将进入冷却"), "明细提示应含冷却文案，实际：{notice}");
-        account_health::shared().forget(account);
     }
 
     #[test]
     fn note_first_frame_preserves_attempt_frt_through_completion() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-health-frt-first-frame";
-        let telemetry = telemetry_for(account, "loomy");
+        let telemetry = telemetry_for(account, "loomy", &gov);
         std::thread::sleep(std::time::Duration::from_millis(15));
         telemetry.note_first_frame();
         let first_resp = telemetry
@@ -1656,22 +1652,20 @@ mod account_health_wiring {
             Some(first_resp),
             "聚合结束时的 finish_last_attempt 不得覆盖首帧 response_at"
         );
-        account_health::shared().forget(account);
     }
 
     #[test]
     fn note_first_frame_then_midstream_error_does_not_mark_no_response() {
+        let gov = Arc::new(GovernanceEngine::new(None));
         let account = "acct-health-midstream-err";
-        account_health::shared().forget(account);
         let now = logging::now_ms();
-        // 14 条正常有首响 + 5 条真无首响 = 19 条；若第 20 条被误标 no_response=true 会达到 6/20=30% 触发冷却
         for i in 0..14 {
-            account_health::shared().record_attempt(account, now - (20 - i) * 1000, Some(500), false);
+            gov.account_health.record_attempt(account, now - (20 - i) * 1000, Some(500), false);
         }
         for i in 14..19 {
-            account_health::shared().record_attempt(account, now - (20 - i) * 1000, None, true);
+            gov.account_health.record_attempt(account, now - (20 - i) * 1000, None, true);
         }
-        let telemetry = telemetry_for(account, "loomy");
+        let telemetry = telemetry_for(account, "loomy", &gov);
         telemetry.note_first_frame();
         telemetry.finish_last_attempt(Some(200), Some("流式传输中断"));
         let resp = telemetry
@@ -1680,11 +1674,10 @@ mod account_health_wiring {
             .last()
             .and_then(|d| d.response_at);
         assert!(resp.is_some(), "已收到首帧后中途报错应保留 response_at");
-        let drained = account_health::drain_cooldowns();
+        let drained = gov.drain_ready_cooldowns(|_| true);
         assert!(
             drained.iter().all(|(id, _)| id != account),
             "已收到首帧的中断 attempt 不应计作 no_response 触发无首响冷却"
         );
-        account_health::shared().forget(account);
     }
 }

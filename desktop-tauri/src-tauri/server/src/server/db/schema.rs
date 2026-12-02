@@ -207,17 +207,19 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 上游客户端版本号的持久化缓存、同步排期与手动冷却（core::upstream_versions）。
     // 属于本机同步状态而非配置项；不进云同步，也不能在修改普通配置时被误删。
     "upstreamVersionCache",
-    // 果办紧急调度门控（U1 单号日上限）：由 core::upstream::officeace_daily_cap 直接
-    // 按短 TTL 从 kv 表热读取；配置全量写回不得把它当成「已删掉的配置项」清掉。
+    // 账号自然日配额上限（core::governance::daily_cap）：主配置键与历史兼容别名，
+    // 由治理引擎按短 TTL 从 kv 表热读取；配置全量写回不得清掉。
+    "accountDailyCap",
     "officeaceDailyCap",
-    // 果办紧急调度门控（U2 滚动占比闸门）：由 core::upstream::officeace_share_regulator 直接
-    // 按短 TTL 从 kv 表热读取；配置全量写回不得把它当成「已删掉的配置项」清掉。
+    // 提供商滚动窗口占比上限（core::governance::share_regulator）：主配置键与历史兼容别名，
+    // 由治理引擎按短 TTL 从 kv 表热读取；配置全量写回不得清掉。
+    "providerShareTarget",
     "officeaceShareTarget",
-    // 确定性队列作息轮班门控：由 core::upstream::account_sleep_shift 按短 TTL 热读取，
-    // 配置全量写回不得把它当成「已删掉的配置项」清掉。
+    // 确定性队列作息轮班门控（core::governance::sleep_shift）：按短 TTL 热读取，
+    // 配置全量写回不得清掉。
     "accountSleepShift",
-    // 全渠道单号人效节律门控（每小时软上限 / 爆发-休息周期 / 请求间距抖动）：
-    // 由 core::upstream::account_rhythm 按短 TTL 热读取，配置写回不得清掉。
+    // 全渠道单号使用节律门控（core::governance::usage_rhythm）：按短 TTL 热读取，
+    // 配置全量写回不得清掉。
     "accountUsageRhythm",
     // 限流事件台账保留天数（core::limiter::counter 读取，默认 14 天）。
     "limiterEventRetentionDays",

@@ -1478,8 +1478,8 @@ mod tests {
 
                 // 3) model_gate::quarantine_patch 落库保留 quarantined + spark_substitution
                 let quar_patch = Value::Object(
-                    crate::server::core::upstream::model_gate::quarantine_patch(
-                        &crate::server::core::upstream::model_gate::QuarantineDecision {
+                    crate::server::core::governance::model_gate::quarantine_patch(
+                        &crate::server::core::governance::model_gate::QuarantineDecision {
                             substitutions: 5,
                             total: 8,
                         },

@@ -158,6 +158,23 @@ impl Harness {
             sink: Some(false),
             ..Default::default()
         });
+        let governance = Arc::new(crate::server::core::governance::GovernanceEngine::new(Some(
+            db.clone(),
+        )));
+        let request_stats = Arc::new(RequestStats::with_db(Some(db.clone()), Retention::default));
+        let cap_governance = governance.clone();
+        request_stats.set_settled_observer(Some(Arc::new(
+            move |provider, account_id, record_ts_ms, total_tokens, effective_tokens| {
+                cap_governance.note_settled_usage_with_effective(
+                    provider,
+                    account_id,
+                    record_ts_ms,
+                    total_tokens,
+                    effective_tokens,
+                    crate::server::logging::now_ms(),
+                );
+            },
+        )));
         let state = ServerState {
             port: 0,
             panel_port: None,
@@ -167,13 +184,18 @@ impl Harness {
             ui_dir: None,
             ui_assets: None,
             login: LoginService::new(store.clone()),
-            upstream: UpstreamService::new(store.clone(), auth.clone()),
+            upstream: UpstreamService::with_governance(
+                store.clone(),
+                auth.clone(),
+                governance.clone(),
+            ),
+            governance,
             auto_checkin: AutoCheckin::new(store.clone(), billing.clone()),
             update: UpdateManager::new(directory.path().join("updates")),
             store,
             auth,
             billing,
-            request_stats: Arc::new(RequestStats::with_db(Some(db.clone()), Retention::default)),
+            request_stats,
             advertisements: crate::server::core::advertisements::AdvertisementCache::new(Some(db.clone())),
             panel_events_stop: tokio_util::sync::CancellationToken::new(),
             db: Some(db),

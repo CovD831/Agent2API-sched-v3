@@ -222,6 +222,8 @@ pub struct ServerState {
     /// 模型目录句柄（内置清单 + /v3/config 远程刷新；内部 RwLock）
     /// 对话转发器句柄（选路 / 429 轮换 / SSE 透传 / 去重排队）
     upstream: UpstreamService,
+    /// 统一路由治理引擎（每日限额 / 占比调节 / 作息轮班 / 节律 / 健康冷却 / 模型门控 / 限制防护）
+    governance: Arc<core::governance::GovernanceEngine>,
     /// 定时签到句柄（轮询调度 + 启动补签；内部 Mutex + 后台任务）
     auto_checkin: AutoCheckin,
     /// 软件更新句柄（GitHub Release 检测 / 安装包下载；内部 Mutex）
@@ -403,14 +405,8 @@ impl ServerState {
         // 聚合读同一个库（schema v9 的聚合索引），装句柄即可 —— 事实表的刷新
         // 由 usage_query 的心跳循环驱动（见 limiter 模块头）。
         core::limiter::install(db.clone());
-        // 果办（officeace）单号自然日上限（U1）：默认 0（关闭），由 kv.officeaceDailyCap 5s TTL 热读门控。
-        core::upstream::officeace_daily_cap::install(db.clone());
-        // 果办（officeace）滚动窗口占比调节器（U2）：默认关闭，由 kv.officeaceShareTarget 5s TTL 热读门控。
-        core::upstream::officeace_share_regulator::install(db.clone());
-        // 确定性队列作息轮班（默认关闭，由 kv.accountSleepShift 5s TTL 热读门控）。
-        core::upstream::account_sleep_shift::install(db.clone());
-        // 全渠道单号拟人化使用节律（默认关闭，由 kv.accountUsageRhythm 5s TTL 热读门控）。
-        core::upstream::account_rhythm::install(db.clone());
+        let governance = Arc::new(core::governance::GovernanceEngine::new(db.clone()));
+        core::governance::install_global(governance.clone());
         // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
         // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
         // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。
@@ -517,7 +513,8 @@ impl ServerState {
         // 的 RPC 缓存在这里首次填充），于是首个 `/v1/models` 请求不必等一次 RPC。
         // 必须在上面那次 `install` 之后 —— 账号库先就绪，插件才能读到记录。
         core::providers::adapter::restore_cached_catalogs();
-        let upstream = UpstreamService::new(store.clone(), auth.clone());
+        let upstream =
+            UpstreamService::with_governance(store.clone(), auth.clone(), governance.clone());
 
         // ── 定时签到与软件更新（切片 6）──────────────────────────
         // 两者都是进程级句柄（同 config / logging 的模式）：
@@ -550,6 +547,23 @@ impl ServerState {
                 daily_days: settings.daily_days,
             }
         }));
+        let cap_governance = governance.clone();
+        request_stats.set_settled_observer(Some(Arc::new(
+            move |provider, account_id, record_ts_ms, total_tokens, effective_tokens| {
+                cap_governance.note_settled_usage_with_effective(
+                    provider,
+                    account_id,
+                    record_ts_ms,
+                    total_tokens,
+                    effective_tokens,
+                    logging::now_ms(),
+                );
+            },
+        )));
+        let refresh_governance = governance.clone();
+        core::usage_records::set_refresh_observer(Some(Arc::new(move |account_id, ok| {
+            refresh_governance.note_balance_refresh(account_id, ok, logging::now_ms());
+        })));
         // 启动即收尾上次运行遗留的进行中行（详情见方法注释）：不等到第一条
         // 请求进来才清理，界面打开时看到的就已经是「已中断」的终态
         core::billing::keepalive::install_stats(request_stats.clone());
@@ -603,6 +617,7 @@ impl ServerState {
             login,
             billing,
             upstream,
+            governance,
             auto_checkin,
             update,
             request_stats,
@@ -846,6 +861,11 @@ impl ServerState {
     /// 对话转发器句柄
     pub fn upstream(&self) -> &UpstreamService {
         &self.upstream
+    }
+
+    /// 统一路由治理引擎句柄
+    pub fn governance(&self) -> &Arc<core::governance::GovernanceEngine> {
+        &self.governance
     }
 
     /// 定时签到句柄（/api/auto-checkin* 三条路由 + 启动调度）

@@ -263,6 +263,9 @@ mod orphan_sweep_flag_tests {
 }
 
 
+/// Callback invoked once per newly committed successful production request record.
+pub type SettledUsageObserver = Arc<dyn Fn(&str, &str, i64, u64, u64) + Send + Sync>;
+
 pub(super) struct PendingStarted {
     pub(super) id: String,
     pub(super) ts: i64,
@@ -334,6 +337,7 @@ pub struct RequestStats {
     /// 待合并批写的进行中起始记录（锁序要求：只能单独加锁，或先拿 `self.guard()` 再加本锁）。
     pending_started: Mutex<HashMap<String, PendingStarted>>,
     started_flush_scheduled: AtomicBool,
+    settled_observer: RwLock<Option<SettledUsageObserver>>,
 }
 
 impl RequestStats {
@@ -380,6 +384,38 @@ impl RequestStats {
             daily_buffer: Mutex::new(daily::DailyBuffer::default()),
             pending_started: Mutex::new(HashMap::new()),
             started_flush_scheduled: AtomicBool::new(false),
+            settled_observer: RwLock::new(None),
+        }
+    }
+
+    pub fn set_settled_observer(&self, observer: Option<SettledUsageObserver>) {
+        *self
+            .settled_observer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = observer;
+    }
+
+    pub(super) fn notify_settled_usage(
+        &self,
+        provider: &str,
+        account_id: &str,
+        record_ts_ms: i64,
+        total_tokens: u64,
+        effective_tokens: u64,
+    ) {
+        let observer = self
+            .settled_observer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(
+                provider,
+                account_id,
+                record_ts_ms,
+                total_tokens,
+                effective_tokens,
+            );
         }
     }
 

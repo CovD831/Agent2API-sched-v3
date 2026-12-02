@@ -260,19 +260,13 @@ pub(crate) fn sorting_lightweight(entries: &[SortAccount<'_>], now: i64) -> Acco
             }
             Ordering::Equal
         });
-        // 小浣熊配餐＋陈旧余额（调度加固 R2/R4）：仅 raccoon 组在
-        // 既有规则排完后做一次**稳定**重排——新鲜度在前（陈旧号
-        // 余额未知、不按陈旧 remaining 参与前面的余额排序结论，
-        // 在这里整体沉底）、同新鲜度内当日模型种数少者优先（把
-        // 新模型需求摊给还没接过几个模型的号）。其他 provider
-        // 一律不进此分支；键来自进程内状态表（raccoon_guard_state）。
+        // 余额新鲜度在前、同新鲜度内当日模型种数少者优先；键来自治理引擎状态表。
         if provider == "raccoon" {
+            let gov = crate::server::core::governance::global();
             members.sort_by_key(|account| {
                 account
                     .id
-                    .map(|id| {
-                        crate::server::core::upstream::raccoon_guard_state::candidate_key_for(id, now)
-                    })
+                    .map(|id| gov.candidate_key_for(id, now))
                     .unwrap_or((1, 0))
             });
         }

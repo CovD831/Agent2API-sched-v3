@@ -441,14 +441,17 @@ fn retry_log_line(reason: &str, delay_ms: u64, used: usize, total: usize) -> Str
 /// 计数窗口。落盘失败只记日志不抛错 —— 门控是保护层，自己的故障
 /// 不能反过来打断正常转发。
 fn apply_model_gate_quarantines(service: &UpstreamService) {
-    for (account_id, decision) in super::model_gate::drain_quarantine() {
-        let patch = Value::Object(super::model_gate::quarantine_patch(&decision, logging::now_ms()));
+    for (account_id, decision) in service.governance.drain_quarantine() {
+        let patch = Value::Object(crate::server::core::governance::model_gate::quarantine_patch(
+            &decision,
+            logging::now_ms(),
+        ));
         let applied = crate::server::core::blocking::in_place(|| {
             service.store.update_account(&account_id, &patch)
         });
         match applied {
             Ok(_) => {
-                super::model_gate::shared_tracker().forget(&account_id);
+                service.governance.forget_model_gate(&account_id);
                 logging::log(
                     "[ModelGate]",
                     &format!(
@@ -483,8 +486,9 @@ fn apply_model_gate_quarantines(service: &UpstreamService) {
 /// 接丢弃（试探中的号若持续慢，试探评估与下一轮触发会处理）。
 /// 落盘失败只记日志不抛错——保护层故障不能打断正常转发。
 fn apply_account_health_cooldowns(service: &UpstreamService) {
-    for (account_id, decision) in
-        super::account_health::drain_ready_cooldowns(|id| service.connections.count_of(id) == 0)
+    for (account_id, decision) in service
+        .governance
+        .drain_ready_cooldowns(|id| service.connections.count_of(id) == 0)
     {
         let now = logging::now_ms();
         let applied = crate::server::core::blocking::in_place(|| {
@@ -515,7 +519,7 @@ fn apply_account_health_cooldowns(service: &UpstreamService) {
         });
         match applied {
             Ok(true) => {
-                super::account_health::shared().forget(&account_id);
+                service.governance.forget_health(&account_id);
                 logging::log(
                     "[AccountHealth]",
                     &format!(
@@ -547,10 +551,8 @@ pub(super) async fn forward_with_providers(
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
-    // 模型门控：先把此前响应处理中暂存的隔离决定落盘（流式响应在
-    // 转发返回后才判出的决定靠下一条请求的入口消费，见模块 2 说明）。
+    ctx.telemetry.set_governance(service.governance.clone());
     apply_model_gate_quarantines(service);
-    // 健康冷却：同点消费此前暂存的冷却决定（见上面函数说明）。
     apply_account_health_cooldowns(service);
     let model = model_of(ctx.body);
     if ctx.routing.group.is_some() {

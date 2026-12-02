@@ -51,6 +51,21 @@ const LEGACY_SNAPSHOT_KEY: &str = "usageQuerySnapshot";
 
 static DB: OnceLock<Option<Db>> = OnceLock::new();
 
+/// Callback notified whenever an account balance refresh completes (`(account_id, ok)`).
+pub type RefreshObserver = Arc<dyn Fn(&str, bool) + Send + Sync>;
+
+static REFRESH_OBSERVER: OnceLock<RwLock<Option<RefreshObserver>>> = OnceLock::new();
+
+fn refresh_observer_slot() -> &'static RwLock<Option<RefreshObserver>> {
+    REFRESH_OBSERVER.get_or_init(|| RwLock::new(None))
+}
+
+pub fn set_refresh_observer(observer: Option<RefreshObserver>) {
+    *refresh_observer_slot()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = observer;
+}
+
 /// 余额事实：选路跳过判定读的**内存副本**（账号 id → 最近一次成功读数）。
 #[derive(Clone, Copy, Debug)]
 pub struct BalanceFact {
@@ -366,11 +381,14 @@ pub fn mark_attempt(account_id: &str) {
 pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str, request_id: &str) -> bool {
     let Some(db) = database() else { return false };
     let written = write_result_with_fact_in(&db, cache::global(), account_id, outcome, query_config, request_id);
-    // 小浣熊加固 R4 喂入：每次余额刷新结果（成/败）喂进程内状态
-    // 表——成功刷新该号的新鲜度时刻，全池滚动 15 分钟成功率跌破
-    // 告警线时状态表记一条告警日志（只告警，不动路由）。
     if let Some((ok, _, _)) = written {
-        crate::server::core::upstream::raccoon_guard_state::note_refresh_result(account_id, ok);
+        let observer = refresh_observer_slot()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(observer) = observer {
+            observer(account_id, ok);
+        }
     }
     if matches!(written, Some((true, _, _))) {
         if let Some(usage) = &outcome.usage {

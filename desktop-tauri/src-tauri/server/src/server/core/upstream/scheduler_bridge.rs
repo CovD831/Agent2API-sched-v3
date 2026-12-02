@@ -478,19 +478,24 @@ fn try_select_fast_inner(
         None
     };
 
-    // 果办滚动占比闸门（U2 + Sticky 止新不断老）：
-    // preserveSticky=true 时允许已有 officeace Sticky 继续完成，仅对新流量与重试剥离 officeace。
-    let (scoped_providers, share_blocked_officeace, officeace_sticky_only) =
-        super::officeace_share_regulator::filter_active_providers_with_sticky(
+    // Per-provider rolling share gate + sticky preservation.
+    let (scoped_providers, share_blocked_provider, share_sticky_only_providers) =
+        service.governance.filter_share_providers(
             keys.request_model(),
             scoped_providers,
             sticky_provider.as_deref(),
             now,
+            crate::server::core::governance::share_regulator::LogMode::BlockOnly,
         );
-    if scoped_providers.is_empty() && share_blocked_officeace {
-        return Some(Err(super::officeace_share_regulator::share_capped_error(
-            keys.request_model(),
-        )));
+    if scoped_providers.is_empty() {
+        if let Some(blocked) = share_blocked_provider.as_deref() {
+            return Some(Err(
+                crate::server::core::governance::share_regulator::share_capped_error(
+                    keys.request_model(),
+                    blocked,
+                ),
+            ));
+        }
     }
 
     let ungated: Vec<&str> = scoped_providers
@@ -504,54 +509,37 @@ fn try_select_fast_inner(
         ungated
     };
 
-    let has_non_open_non_raccoon = active_providers.iter().any(|p| {
-        *p != "raccoon"
-            && !service
-                .scheduler
-                .inner
-                .channel_health()
-                .is_open_or_half_open(p, keys.request_model(), now)
-    });
-    let mut raccoon_sticky_only = false;
-    let active_providers: Vec<&str> = if active_providers.len() > 1
-        && has_non_open_non_raccoon
-        && active_providers.contains(&"raccoon")
-        && !super::raccoon_guard_state::share_allows_group(now)
-    {
-        if sticky_provider.as_deref() == Some("raccoon") {
-            raccoon_sticky_only = true;
-            active_providers
-        } else {
-            active_providers
-                .into_iter()
-                .filter(|p| *p != "raccoon")
-                .collect()
-        }
-    } else {
-        active_providers
-    };
-
-    let (daily_hard, daily_soft) =
-        super::officeace_daily_cap::partition_account_ids_for_providers(
-            &snapshot,
-            &active_providers,
+    let (active_providers, restriction_sticky_only) =
+        service.governance.apply_restriction_provider_gate(
+            active_providers,
+            sticky_provider.as_deref(),
+            |p| {
+                service
+                    .scheduler
+                    .inner
+                    .channel_health()
+                    .is_open_or_half_open(p, keys.request_model(), now)
+            },
             now,
         );
+
+    let (daily_hard, daily_soft) = service
+        .governance
+        .partition_daily_cap_for_providers(&snapshot, &active_providers, now);
     let mut daily_all = daily_hard.clone();
     daily_all.extend(daily_soft.iter().cloned());
 
-    let (sleep_hard, sleep_soft) =
-        super::account_sleep_shift::partition_account_ids_for_providers(
-            &snapshot,
-            &active_providers,
-            &daily_all,
-            now,
-        );
-    let (rhythm_hard, rhythm_soft) = if super::account_rhythm::current_config(now).is_active() {
+    let (sleep_hard, sleep_soft) = service.governance.partition_sleep_for_providers(
+        &snapshot,
+        &active_providers,
+        &daily_all,
+        now,
+    );
+    let (rhythm_hard, rhythm_soft) = if service.governance.is_rhythm_active(now) {
         let mut rhythm_base = daily_all.clone();
         rhythm_base.extend(sleep_hard.iter().cloned());
         rhythm_base.extend(sleep_soft.iter().cloned());
-        super::account_rhythm::partition_account_ids_for_providers(
+        service.governance.partition_rhythm_for_providers(
             &snapshot,
             &active_providers,
             &rhythm_base,
@@ -563,17 +551,12 @@ fn try_select_fast_inner(
             std::collections::HashSet::new(),
         )
     };
-    let (raccoon_hard, raccoon_soft) =
-        super::raccoon_guard_state::partition_account_ids_for_providers(
-            &snapshot,
-            &active_providers,
-            now,
-        );
-    let rate_capped = super::account_health::rate_capped_account_ids_for_providers(
-        &snapshot,
-        &active_providers,
-        now,
-    );
+    let (raccoon_hard, raccoon_soft) = service
+        .governance
+        .partition_restriction_account_ids(&snapshot, &active_providers, now);
+    let rate_capped = service
+        .governance
+        .rate_capped_account_ids_for_providers(&snapshot, &active_providers, now);
     let merged_route_excluded: Option<std::collections::HashSet<String>> =
         if daily_hard.is_empty()
             && sleep_hard.is_empty()
@@ -599,12 +582,15 @@ fn try_select_fast_inner(
         .as_ref()
         .or(request_routing.excluded_set.as_deref());
 
+    let mut sticky_only_providers = share_sticky_only_providers;
+    if let Some(prov) = restriction_sticky_only {
+        sticky_only_providers.push(prov);
+    }
     let soft_drain_set: Option<std::collections::HashSet<String>> = if daily_soft.is_empty()
         && sleep_soft.is_empty()
         && rhythm_soft.is_empty()
         && raccoon_soft.is_empty()
-        && !officeace_sticky_only
-        && !raccoon_sticky_only
+        && sticky_only_providers.is_empty()
     {
         None
     } else {
@@ -613,17 +599,8 @@ fn try_select_fast_inner(
         soft.extend(sleep_soft.iter().cloned());
         soft.extend(rhythm_soft.iter().cloned());
         soft.extend(raccoon_soft.iter().cloned());
-        if officeace_sticky_only {
-            if let Some(list) = snapshot.by_provider.get("officeace") {
-                for acc in list {
-                    if let Some(id) = routing::account_id(acc) {
-                        soft.insert(id.to_string());
-                    }
-                }
-            }
-        }
-        if raccoon_sticky_only {
-            if let Some(list) = snapshot.by_provider.get("raccoon") {
+        for provider in &sticky_only_providers {
+            if let Some(list) = snapshot.by_provider.get(provider.as_str()) {
                 for acc in list {
                     if let Some(id) = routing::account_id(acc) {
                         soft.insert(id.to_string());
@@ -721,24 +698,19 @@ fn try_select_fast_inner(
                 // 状态，伪造一条 RateLimited 会把号在调度器里也
                 // 冷却掉，等于双重处罚；这里只做本地排除重选，
                 // 窗口滑过自动回来。
-                if super::account_health::is_rate_capped(pub_acc, now) {
+                if service.governance.is_rate_capped(pub_acc, now) {
                     lease.release();
                     local_excluded.push(decision.node_id);
                     continue;
                 }
-                // 小浣熊节律/受限准入（调度加固 R1/R3）：休息窗、
-                // 滚动小时天花板、200109 受限期内的 raccoon 号本轮
-                // 跳过。与速率天花板同一纪律——只本地排除重选、
-                // 不回写 feedback（我方整形不是上游状态）。非
-                // raccoon 账号在谓词内直接放行。
                 let raccoon_ok = if commit_probe {
-                    super::raccoon_guard_state::admission_for_sticky(
+                    service.governance.admission_for_sticky(
                         pub_acc,
                         decision.sticky_hit,
                         now,
                     )
                 } else {
-                    super::raccoon_guard_state::admission_peek_for_sticky(
+                    service.governance.admission_peek_for_sticky(
                         pub_acc,
                         decision.sticky_hit,
                         now,
@@ -770,7 +742,9 @@ fn try_select_fast_inner(
                     continue;
                 };
 
-                super::account_rhythm::note_dispatch(&decision.provider, &decision.node_id, now);
+                service
+                    .governance
+                    .note_dispatch(&decision.provider, &decision.node_id, now);
 
                 // Keep legacy StickySessions UI panel mirrored on hit/bind without O(M) scan overhead
                 let mut dec_json = json!({
@@ -853,14 +827,18 @@ fn try_select_fast_inner(
                 if !commit_probe {
                     return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
                 }
-                if share_blocked_officeace
-                    && active_providers
+                if let Some(blocked) = share_blocked_provider.as_deref() {
+                    if active_providers
                         .iter()
-                        .all(|p| p.eq_ignore_ascii_case("officeace"))
-                {
-                    return Some(Err(super::officeace_share_regulator::share_capped_error(
-                        keys.request_model(),
-                    )));
+                        .all(|p| p.eq_ignore_ascii_case(blocked))
+                    {
+                        return Some(Err(
+                            crate::server::core::governance::share_regulator::share_capped_error(
+                                keys.request_model(),
+                                blocked,
+                            ),
+                        ));
+                    }
                 }
                 if all_enabled_accounts_daily_capped(
                     &snapshot,
@@ -868,9 +846,11 @@ fn try_select_fast_inner(
                     &daily_all,
                     request_routing.excluded_set.as_deref(),
                 ) {
-                    return Some(Err(super::officeace_daily_cap::daily_cap_error(
-                        daily_all.len(),
-                    )));
+                    return Some(Err(
+                        crate::server::core::governance::daily_cap::daily_cap_error(
+                            daily_all.len(),
+                        ),
+                    ));
                 }
                 // Fall back to legacy diagnostic formatter so exact 503 reason text (disabled vs limiter vs empty) is preserved
                 return None;
@@ -1118,6 +1098,7 @@ pub(crate) fn is_upstream_outage_transient(
                 | "quota_band_exhausted"
                 | "route_empty"
                 | "officeace_share_capped"
+                | "provider_share_capped"
         )
     ) {
         return false;

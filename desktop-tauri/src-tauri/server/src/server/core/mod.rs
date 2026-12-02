@@ -100,6 +100,7 @@ pub mod debug_traffic;
 pub mod degrade;
 pub mod egress;
 pub mod endpoints;
+pub mod governance;
 pub mod growth_scheduler;
 pub mod import_ccswitch;
 pub mod key_scope;
