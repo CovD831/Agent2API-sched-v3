@@ -369,6 +369,37 @@ pub fn rate_capped_ids(accounts: &[Value], now_ms: i64) -> HashSet<String> {
         .collect()
 }
 
+/// 批量筛出当前被速率天花板/待冷却队列拦住的账号 id（供 `try_select_fast` 预并入排除集）。
+pub fn rate_capped_account_ids_for_providers(
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    providers: &[&str],
+    now_ms: i64,
+) -> HashSet<String> {
+    if !providers.iter().any(|p| provider_in_scope(p)) {
+        return HashSet::new();
+    }
+    let mut blocked = HashSet::new();
+    for &provider in providers {
+        if !provider_in_scope(provider) {
+            continue;
+        }
+        let Some(list) = snapshot.by_provider.get(provider) else {
+            continue;
+        };
+        for acc in list {
+            if matches!(acc.get("enabled"), Some(Value::Bool(false))) {
+                continue;
+            }
+            if is_rate_capped(acc, now_ms) {
+                if let Some(id) = routing::account_id(acc) {
+                    blocked.insert(id.to_string());
+                }
+            }
+        }
+    }
+    blocked
+}
+
 /// 紧迫度（纯函数）：余额 ÷ 剩余天数 → 档位＋分数。
 ///
 /// 「剩余天数」取最早到期积分包（见 `account_order::urgency_facts`）

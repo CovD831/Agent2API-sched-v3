@@ -59,7 +59,9 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
         error_policy::exclude_provider(service, providers, keys.request_model(), &target.provider, tried, ctx.pinned_account, &ctx.routing);
     }
     if let Some(id) = target.attempt_key() { tried.retain(|other| other != &id); tried.push(id); }
-    let Some(next) = rotate::pick_next_account(service, providers, keys, tried, ctx.pinned_account, &ctx.routing) else {
+    let Some(next) = crate::server::core::blocking::in_place(|| {
+        rotate::pick_next_account(service, providers, keys, tried, ctx.pinned_account, &ctx.routing)
+    }) else {
         ctx.telemetry.note_error_policy(json!({ "reason": "当前路由没有其他可用对象" })); return false;
     };
     if !super::provider_loop::take_switch(switches_left, switch_total) {

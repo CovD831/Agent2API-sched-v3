@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use super::{counter, groups, sources, types::*};
@@ -5,6 +7,12 @@ use super::{counter, groups, sources, types::*};
 #[cfg(test)]
 #[path = "evaluate_tests.rs"]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SingleBlockInfo {
+    pub is_local: bool,
+    pub reset_at_ms: Option<i64>,
+}
 
 pub fn compare(value: f64, condition: &Condition) -> bool {
     match condition.comparison {
@@ -14,9 +22,15 @@ pub fn compare(value: f64, condition: &Condition) -> bool {
     }
 }
 
-pub fn read(account: &Value, condition: &Condition, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> Reading {
+fn read_record(
+    account: &Value,
+    condition: &Condition,
+    record: Option<&sources::SourceFacts>,
+    counts: &counter::Facts,
+    now: i64,
+) -> Reading {
     let id = account.get("id").and_then(Value::as_str).unwrap_or("");
-    let record = facts.get(id).filter(|facts| sources::current_for(account, facts));
+    let record = record.filter(|facts| sources::current_for(account, facts));
     let source = record.and_then(|record| record.sources.iter().find(|source| source.id == condition.source_id));
     let metadata = source.or(condition.source.as_ref());
     let mut reading = Reading::default();
@@ -91,8 +105,23 @@ pub fn read(account: &Value, condition: &Condition, facts: &sources::Facts, coun
     reading
 }
 
-pub fn state(account: &Value, group: &Group, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> GroupState {
-    let readings: Vec<Reading> = group.conditions.iter().map(|condition| read(account, condition, facts, counts, now)).collect();
+pub fn read(account: &Value, condition: &Condition, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> Reading {
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    read_record(account, condition, facts.get(id), counts, now)
+}
+
+fn state_record(
+    account: &Value,
+    group: &Group,
+    record: Option<&sources::SourceFacts>,
+    counts: &counter::Facts,
+    now: i64,
+) -> GroupState {
+    let readings: Vec<Reading> = group
+        .conditions
+        .iter()
+        .map(|condition| read_record(account, condition, record, counts, now))
+        .collect();
     // 与优先于或，只有成立的合取分支才能贡献拦截范围。
     let mut branches: Vec<Vec<usize>> = Vec::new();
     for (index, condition) in group.conditions.iter().enumerate() {
@@ -125,21 +154,153 @@ pub fn state(account: &Value, group: &Group, facts: &sources::Facts, counts: &co
     GroupState { hit, account: hit && (group.target == Target::Account || account_hit), models, conditions: readings }
 }
 
+pub fn state(account: &Value, group: &Group, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> GroupState {
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    state_record(account, group, facts.get(id), counts, now)
+}
+
+fn group_uses_local_counts(group: &Group) -> bool {
+    group
+        .conditions
+        .iter()
+        .any(|condition| matches!(condition.metric, Metric::Tokens | Metric::Requests))
+}
+
+fn matches_blocked_group(st: &GroupState, model: &str) -> bool {
+    st.hit && (st.account || (!model.is_empty() && st.models.iter().any(|wanted| wanted.eq_ignore_ascii_case(model))))
+}
+
 pub fn blocked(account: &Value, model: &str, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> bool {
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let record = facts.get(id);
     groups::effective_groups(account).iter().any(|group| {
-        if group.action != Action::Skip { return false; }
-        let state = state(account, group, facts, counts, now);
-        if !state.hit { return false; }
-        state.account || (!model.is_empty() && state.models.iter().any(|wanted| wanted.eq_ignore_ascii_case(model)))
+        group.enabled
+            && group.action == Action::Skip
+            && matches_blocked_group(&state_record(account, group, record, counts, now), model)
     })
+}
+
+/// 批量 `Arc` 快照判定（支持惰性加载本地计数，消除全表深拷贝）。
+pub fn blocked_with_arcs(
+    account: &Value,
+    model: &str,
+    facts: &sources::ArcFacts,
+    counts: &counter::Facts,
+    now: i64,
+) -> bool {
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let record = facts.get(id).map(Arc::as_ref);
+    groups::effective_groups(account).iter().any(|group| {
+        group.enabled
+            && group.action == Action::Skip
+            && matches_blocked_group(&state_record(account, group, record, counts, now), model)
+    })
+}
+
+/// 批量 `Arc` 快照 + 惰性加载全局计数（无本地用量规则的批次完全零锁定计数表）。
+pub fn blocked_with_lazy_counts<'a>(
+    account: &Value,
+    model: &str,
+    facts: &sources::ArcFacts,
+    empty_counts: &'a counter::Facts,
+    lazy_counts: &'a mut Option<counter::Facts>,
+    now: i64,
+) -> bool {
+    let groups = groups::effective_groups(account);
+    let skip_groups: Vec<&Group> = groups
+        .iter()
+        .filter(|group| group.enabled && group.action == Action::Skip)
+        .collect();
+    if skip_groups.is_empty() {
+        return false;
+    }
+    let needs_local = skip_groups.iter().any(|group| group_uses_local_counts(group));
+    let counts = if needs_local {
+        lazy_counts.get_or_insert_with(counter::facts)
+    } else {
+        empty_counts
+    };
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let record = facts.get(id).map(Arc::as_ref);
+    skip_groups
+        .into_iter()
+        .any(|group| matches_blocked_group(&state_record(account, group, record, counts, now), model))
+}
+
+/// 单账号 O(1) 限制器拦截详情：零全局锁深拷贝；无 Skip 规则时零锁直出。
+pub fn blocked_single_detail(account: &Value, model: &str, now: i64) -> Option<SingleBlockInfo> {
+    let groups = groups::effective_groups(account);
+    let skip_groups: Vec<&Group> = groups
+        .iter()
+        .filter(|group| group.enabled && group.action == Action::Skip)
+        .collect();
+    if skip_groups.is_empty() {
+        return None;
+    }
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let source_fact = sources::fact_for_account(id);
+    let empty_counts = counter::Facts::new();
+    let needs_counts = skip_groups.iter().any(|group| group_uses_local_counts(group));
+    let fetched_counts = if needs_counts {
+        Some(counter::facts_for_account(id))
+    } else {
+        None
+    };
+    let counts = fetched_counts.as_ref().unwrap_or(&empty_counts);
+    for group in skip_groups {
+        let st = state_record(account, group, source_fact.as_deref(), counts, now);
+        if matches_blocked_group(&st, model) {
+            let is_local = st.conditions.iter().any(|r| r.hit && r.local);
+            let reset_at_ms = st
+                .conditions
+                .iter()
+                .filter(|r| r.hit && r.resets_at > now)
+                .map(|r| r.resets_at)
+                .min();
+            return Some(SingleBlockInfo {
+                is_local,
+                reset_at_ms,
+            });
+        }
+    }
+    None
 }
 
 pub fn disable_hit(account: &Value, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> bool {
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let record = facts.get(id);
     groups::effective_groups(account).iter().any(|group| {
-        group.action == Action::Disable && state(account, group, facts, counts, now).hit
+        group.enabled && group.action == Action::Disable && state_record(account, group, record, counts, now).hit
     })
 }
 
+/// 单账号 O(1) 自动禁用检测：无 Disable 规则时零锁直出。
+pub fn disable_hit_single(account: &Value, now: i64) -> bool {
+    let groups = groups::effective_groups(account);
+    let disable_groups: Vec<&Group> = groups
+        .iter()
+        .filter(|group| group.enabled && group.action == Action::Disable)
+        .collect();
+    if disable_groups.is_empty() {
+        return false;
+    }
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let source_fact = sources::fact_for_account(id);
+    let empty_counts = counter::Facts::new();
+    let needs_counts = disable_groups.iter().any(|group| group_uses_local_counts(group));
+    let fetched_counts = if needs_counts {
+        Some(counter::facts_for_account(id))
+    } else {
+        None
+    };
+    let counts = fetched_counts.as_ref().unwrap_or(&empty_counts);
+    disable_groups
+        .into_iter()
+        .any(|group| state_record(account, group, source_fact.as_deref(), counts, now).hit)
+}
+
 pub fn states(account: &Value, facts: &sources::Facts, counts: &counter::Facts, now: i64) -> Vec<GroupState> {
-    groups::effective_groups(account).iter().map(|group| state(account, group, facts, counts, now)).collect()
+    let id = account.get("id").and_then(Value::as_str).unwrap_or("");
+    let record = facts.get(id);
+    groups::effective_groups(account).iter().map(|group| state_record(account, group, record, counts, now)).collect()
 }

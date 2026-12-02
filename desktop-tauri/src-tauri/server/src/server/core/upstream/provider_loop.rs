@@ -1074,10 +1074,16 @@ async fn attempt_queue(
                 Err(error) => {
                     if ctx.telemetry.replay_guard().blocked() { return Err(error); }
                     if super::vision_compat::handles_error(ctx, &error) { return Err(error); }
+                    let failed_wire_model = failed_target
+                        .account
+                        .as_ref()
+                        .map(|a| cooldown_keys.for_account(a))
+                        .unwrap_or_else(|| cooldown_keys.for_provider(&failed_target.provider));
                     let _ = super::scheduler_bridge::report_attempt_failure(
                         service,
                         stateful_account_id.as_deref(),
                         &model,
+                        &failed_wire_model,
                         &conv_key,
                         sticky_ttl_ms,
                         failed_target.attempt_deadline_ms,
@@ -1771,6 +1777,7 @@ async fn attempt_queue(
                         service,
                         target.account_id.as_deref(),
                         &model,
+                        &wire_model,
                         &conv_key,
                         sticky_ttl_ms,
                         target.attempt_deadline_ms,

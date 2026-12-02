@@ -160,7 +160,7 @@ impl GatewayScheduler {
 
     fn rebuild_descriptors(&self, store: &AccountStore, rev: u64, gen: u64, now_ms: i64) {
         let snapshot = store.routing_snapshot();
-        let balance_facts = limiter::sources::facts();
+        let balance_facts = limiter::sources::snapshot_arcs();
         let usage_records_map = crate::server::core::usage_records::cached_snapshot();
 
         // Derive provider priority tiers in O(N) without cloning JSON Values, matching `account_order::manual_groups`:
@@ -282,7 +282,7 @@ fn extract_quota_params(
     provider: &str,
     id: &str,
     account: &Value,
-    facts: &limiter::sources::Facts,
+    facts: &limiter::sources::ArcFacts,
 ) -> (Option<f64>, Option<f64>, Option<QuotaHysteresisConfig>) {
     let ref_full = match provider {
         "loomy" => Some(200.0),
@@ -297,7 +297,11 @@ fn extract_quota_params(
         reference_full_credits: Some(reference_full_credits),
         ..QuotaHysteresisConfig::default()
     });
-    let Some(sf) = facts.get(id).filter(|f| limiter::sources::current_for(account, f)) else {
+    let Some(sf) = facts
+        .get(id)
+        .map(Arc::as_ref)
+        .filter(|f| limiter::sources::current_for(account, f))
+    else {
         return (None, None, cfg);
     };
     if sf.unlimited {
@@ -336,6 +340,60 @@ pub(super) fn try_select_fast(
     pinned: Option<&str>,
     conv_key: &str,
     request_routing: &RequestRouting,
+) -> Option<Result<(RouteTarget, Option<ConcurrencyLease>), GatewayError>> {
+    try_select_fast_inner(
+        service,
+        providers,
+        keys,
+        tried_ids,
+        pinned,
+        conv_key,
+        request_routing,
+        true,
+    )
+}
+
+/// Failover peek on the fast scheduler path without mutating sticky bindings, probe quotas, or proxy cursors.
+///
+/// Returns:
+/// - `Some(Some(account))` when another routable candidate exists;
+/// - `Some(None)` when the scheduler explicitly confirms no candidate can serve now;
+/// - `None` to delegate virtual routing-group / special cases to legacy `pick_next_account`.
+pub(super) fn try_peek_next_fast(
+    service: &UpstreamService,
+    providers: &[&str],
+    keys: &routing::CooldownKeys<'_>,
+    tried_ids: &[String],
+    pinned: Option<&str>,
+    request_routing: &RequestRouting,
+) -> Option<Option<Value>> {
+    match try_select_fast_inner(
+        service,
+        providers,
+        keys,
+        tried_ids,
+        pinned,
+        "",
+        request_routing,
+        false,
+    )? {
+        Ok((target, lease)) => {
+            drop(lease);
+            Some(target.account)
+        }
+        Err(_) => Some(None),
+    }
+}
+
+fn try_select_fast_inner(
+    service: &UpstreamService,
+    providers: &[&str],
+    keys: &routing::CooldownKeys<'_>,
+    tried_ids: &[String],
+    pinned: Option<&str>,
+    conv_key: &str,
+    request_routing: &RequestRouting,
+    commit_probe: bool,
 ) -> Option<Result<(RouteTarget, Option<ConcurrencyLease>), GatewayError>> {
     // Virtual routing groups or pinned admin tests keep exact legacy projection/diagnostic behavior.
     if request_routing.group.is_some()
@@ -400,8 +458,22 @@ pub(super) fn try_select_fast(
         &daily_capped,
         now,
     );
+    let raccoon_blocked = super::raccoon_guard_state::blocked_account_ids_for_providers(
+        &snapshot,
+        &active_providers,
+        now,
+    );
+    let rate_capped = super::account_health::rate_capped_account_ids_for_providers(
+        &snapshot,
+        &active_providers,
+        now,
+    );
     let merged_route_excluded: Option<std::collections::HashSet<String>> =
-        if daily_capped.is_empty() && sleeping.is_empty() {
+        if daily_capped.is_empty()
+            && sleeping.is_empty()
+            && raccoon_blocked.is_empty()
+            && rate_capped.is_empty()
+        {
             None
         } else {
             let mut merged = request_routing
@@ -411,6 +483,8 @@ pub(super) fn try_select_fast(
                 .unwrap_or_default();
             merged.extend(daily_capped.iter().cloned());
             merged.extend(sleeping.iter().cloned());
+            merged.extend(raccoon_blocked.iter().cloned());
+            merged.extend(rate_capped.iter().cloned());
             Some(merged)
         };
     let route_excluded = merged_route_excluded
@@ -485,7 +559,7 @@ pub(super) fn try_select_fast(
                     local_excluded.push(decision.node_id);
                     continue;
                 }
-                if is_single_account_limiter_blocked(pub_acc, &wire_model, now) {
+                if let Some(reset_at_ms) = single_account_limiter_cooldown_until(pub_acc, &wire_model, now) {
                     lease.release();
                     service.scheduler.inner.record_feedback(AttemptFeedback {
                         node_id: decision.node_id.clone(),
@@ -493,7 +567,7 @@ pub(super) fn try_select_fast(
                         sticky_key: String::new(),
                         sticky_ttl_ms: 0,
                         kind: AttemptFeedbackKind::RateLimited {
-                            reset_at_ms: Some(now + 30_000),
+                            reset_at_ms: Some(reset_at_ms),
                         },
                         now_ms: now,
                     });
@@ -516,10 +590,29 @@ pub(super) fn try_select_fast(
                 // 跳过。与速率天花板同一纪律——只本地排除重选、
                 // 不回写 feedback（我方整形不是上游状态）。非
                 // raccoon 账号在谓词内直接放行。
-                if !super::raccoon_guard_state::admission_for(pub_acc, now) {
+                let raccoon_ok = if commit_probe {
+                    super::raccoon_guard_state::admission_for(pub_acc, now)
+                } else {
+                    super::raccoon_guard_state::admission_peek_for(pub_acc, now)
+                };
+                if !raccoon_ok {
                     lease.release();
                     local_excluded.push(decision.node_id);
                     continue;
+                }
+
+                if !commit_probe {
+                    let target = RouteTarget {
+                        provider: decision.provider,
+                        account_id: Some(decision.node_id),
+                        account: Some(pub_acc.as_ref().clone()),
+                        proxy: None,
+                        priority: super::priority_of(pub_acc),
+                        proxy_notice: None,
+                        decision: None,
+                        attempt_deadline_ms: Some(decision.attempt_ttft_deadline_ms),
+                    };
+                    return Some(Ok((target, Some(lease))));
                 }
 
                 let Some(picked_session) = service.store.get_session_by_id(&decision.node_id) else {
@@ -606,6 +699,9 @@ pub(super) fn try_select_fast(
                 .with_code("quota_band_exhausted")));
             }
             Err(RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined | RejectReason::PinnedMismatch) => {
+                if !commit_probe {
+                    return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
+                }
                 if all_enabled_accounts_daily_capped(
                     &snapshot,
                     &active_providers,
@@ -657,10 +753,19 @@ fn all_enabled_accounts_daily_capped(
     enabled_count > 0
 }
 
-fn is_single_account_limiter_blocked(account: &Value, wire_model: &str, now_ms: i64) -> bool {
-    let facts = limiter::sources::facts();
-    let counts = limiter::counter::facts_for_account(routing::account_id(account).unwrap_or(""));
-    limiter::evaluate::blocked(account, wire_model, &facts, &counts, now_ms)
+fn single_account_limiter_cooldown_until(
+    account: &Value,
+    wire_model: &str,
+    now_ms: i64,
+) -> Option<i64> {
+    let info = limiter::evaluate::blocked_single_detail(account, wire_model, now_ms)?;
+    let default_ms = if info.is_local { 30_000 } else { 300_000 };
+    let until = info
+        .reset_at_ms
+        .filter(|&at| at > now_ms)
+        .map(|at| at.clamp(now_ms + 30_000, now_ms + 300_000))
+        .unwrap_or(now_ms + default_ms);
+    Some(until)
 }
 
 /// Classifies upstream failure into `llm-pool-scheduler` feedback and enforces `WaveGuard` anti-mass-quarantine.
@@ -668,6 +773,7 @@ pub(super) fn report_attempt_failure(
     service: &UpstreamService,
     account_id: Option<&str>,
     request_model: &str,
+    wire_model: &str,
     conv_key: &str,
     sticky_ttl_ms: i64,
     attempt_deadline_ms: Option<u64>,
@@ -717,9 +823,36 @@ pub(super) fn report_attempt_failure(
     } else if error.status_code == 401
         && (msg.contains("APIG.1009") || msg.contains("credentialScope"))
     {
+        let reset_at = now_ms + 1_800_000;
+        let persist_model = if !wire_model.is_empty() {
+            wire_model
+        } else {
+            request_model
+        };
+        if !persist_model.is_empty()
+            && rotate::account_limit_reset_at(service, node_id, persist_model) < now_ms + 60_000
+        {
+            let store = service.store.clone();
+            let id_owned = node_id.to_string();
+            let model_owned = persist_model.to_string();
+            let msg_owned = msg.to_string();
+            let upstream_code = error.upstream_code.or_else(|| {
+                (msg.contains("APIG.1009") || msg.contains("\"code\":1009")).then_some(1009)
+            });
+            crate::server::core::blocking::in_place(|| {
+                let _ = store.mark_rate_limited(
+                    &id_owned,
+                    &model_owned,
+                    401,
+                    upstream_code,
+                    Some(reset_at as f64),
+                    &msg_owned,
+                );
+            });
+        }
         service.scheduler.inner.update_quota(node_id, 0.0, None);
         AttemptFeedbackKind::QuotaExhausted {
-            reset_at_ms: Some(now_ms + 1_800_000),
+            reset_at_ms: Some(reset_at),
         }
     } else if error.status_code == 409
         || msg.contains("TM.00001041")
@@ -993,5 +1126,120 @@ mod tests {
             403,
             r#"CodeArts 上游返回 HTTP 403：{"text":"[DONE]","error_code":"TM.00001005","error_msg":"Account banned"}"#
         ));
+    }
+
+    #[test]
+    fn apig_1009_persists_model_cooldown_and_try_peek_next_fast_leaks_zero_leases() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::apig_1009_persists_model_cooldown_and_try_peek_next_fast_leaks_zero_leases"
+            ),
+            || {
+                use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+                use crate::server::core::account_store::AccountStore;
+                use crate::server::core::auth::AuthService;
+                use crate::server::core::routing;
+                use crate::server::core::upstream::route_context::RequestRouting;
+                use crate::server::core::upstream::{rotate, UpstreamService};
+                use crate::server::db::Db;
+                use crate::server::errors::GatewayError;
+                use serde_json::json;
+
+                let _vis = TestVisibleProvidersGuard::allow(&["officeace"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("sched-apig-peek.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+                let mut ids = Vec::new();
+                for hint in ["oa-1", "oa-2"] {
+                    let added = store
+                        .plugin_upsert_account(
+                            hint,
+                            "officeace",
+                            hint,
+                            &json!({ "uid": hint, "accessToken": format!("at-{hint}") }),
+                            &json!({}),
+                            false,
+                        )
+                        .unwrap();
+                    ids.push(added["id"].as_str().unwrap().to_string());
+                }
+                let oa1 = ids[0].clone();
+                let oa2 = ids[1].clone();
+                let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+
+                let mut routing_cfg =
+                    RequestRouting::capture_request("deepseek-v4.1-flash", &service.store, &json!({}), None, true)
+                        .unwrap();
+                routing_cfg.settings.strategy = crate::server::config::RouteStrategy::Order;
+                let keys = routing::CooldownKeys::new("deepseek-v4.1-flash");
+
+                // 1. try_peek_next_fast: 排除 oa1 后应返回 oa2，且零并发租约泄漏
+                let peek1 = super::try_peek_next_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    std::slice::from_ref(&oa1),
+                    None,
+                    &routing_cfg,
+                );
+                assert_eq!(
+                    peek1.as_ref().and_then(|opt| opt.as_ref()).and_then(|v| v["id"].as_str()),
+                    Some(oa2.as_str())
+                );
+                assert_eq!(
+                    service.scheduler.inner.probe_summary(crate::server::logging::now_ms()).total_inflight,
+                    0,
+                    "try_peek_next_fast must release its lease immediately"
+                );
+                let peek_empty = super::try_peek_next_fast(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[oa1.clone(), oa2.clone()],
+                    None,
+                    &routing_cfg,
+                );
+                assert!(matches!(peek_empty, Some(None)));
+
+                // 2. report_attempt_failure 对 401 APIG.1009 持久化 30 分钟模型级冷却
+                let apig_err = GatewayError::with_status(
+                    401,
+                    r#"上游返回 401：{"code":1009,"credentialScope":"model","message":"APIG.1009: AppKey or AppSecret is invalid"}"#,
+                );
+                let now_before = crate::server::logging::now_ms();
+                let _ = super::report_attempt_failure(
+                    &service,
+                    Some(&oa1),
+                    "deepseek-v4.1-flash",
+                    "deepseek-v4.1-flash",
+                    "",
+                    0,
+                    None,
+                    &apig_err,
+                );
+                let persisted_reset = rotate::account_limit_reset_at(&service, &oa1, "deepseek-v4.1-flash");
+                assert!(
+                    persisted_reset >= now_before + 1_700_000,
+                    "401 APIG.1009 must persist 30-min model cooldown, got {persisted_reset}"
+                );
+                assert_eq!(
+                    rotate::account_limit_reset_at(&service, &oa1, "glm-5.3"),
+                    0,
+                    "model-level APIG.1009 cooldown must not poison other models in store"
+                );
+                let picked = rotate::select_target_account_sync(
+                    &service,
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "",
+                    &routing_cfg,
+                )
+                .expect("legacy fallback should skip cooled oa1 and pick oa2");
+                assert_eq!(picked.account_id.as_deref(), Some(oa2.as_str()));
+            },
+        );
     }
 }

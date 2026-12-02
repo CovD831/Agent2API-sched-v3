@@ -37,8 +37,8 @@ use super::raccoon_guard::{
     balance_freshness, candidate_key, detect_restriction, refresh_health_alert,
     restricted_decide, restricted_record_probe, rhythm_advance, rhythm_decide,
     rhythm_record_attempt, AttemptSample, BalanceFreshness, Cohort, RaccoonGuardConfig,
-    RestrictedDecision, RestrictedState, RestrictionEvent, RhythmDecision, RhythmState,
-    ShareGate,
+    RestrictedDecision, RestrictedState, RestrictionEvent, RhythmDecision, RhythmPhase,
+    RhythmState, ShareGate,
 };
 use crate::server::core::routing;
 use crate::server::logging;
@@ -133,6 +133,38 @@ impl GuardState {
             entry.cohort = cohort;
         }
         entry
+    }
+
+    /// 只读零副作用准入判定（供预筛选 `route_excluded_ids` 与 `try_peek_next_fast` 使用）：
+    /// 与 `admission` 同口径，但不创建状态条目，也不消耗 `RestrictedDecision::Probe` 配额。
+    pub fn is_admissible_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> bool {
+        let Some(entry) = self.accounts.get(account_id) else {
+            return true;
+        };
+        match restricted_decide(&self.cfg, entry.restricted.as_ref(), now_ms) {
+            RestrictedDecision::Blocked { .. } | RestrictedDecision::ProbeExhausted { .. } => {
+                return false;
+            }
+            RestrictedDecision::Probe => {
+                return true;
+            }
+            RestrictedDecision::Clear => {}
+        }
+        if entry.rhythm.phase == RhythmPhase::Rest && now_ms < entry.rhythm.rest_until_ms {
+            return false;
+        }
+        if entry.rhythm.phase == RhythmPhase::Burst
+            && entry.rhythm.attempts_in_burst > 0
+            && entry.rhythm.burst_started_ms > 0
+            && now_ms - entry.rhythm.burst_started_ms >= self.cfg.burst_window_ms
+            && self.cfg.rest_window_ms > 0
+        {
+            return false;
+        }
+        matches!(
+            rhythm_decide(&self.cfg, cohort, &entry.rhythm, account_id, now_ms),
+            RhythmDecision::Allowed
+        )
     }
 
     /// 准入判定（选号层在候选定版前问）：restricted 优先（期内零
@@ -330,6 +362,47 @@ pub fn admission_for(account: &Value, now_ms: i64) -> bool {
     with_state(|state| state.admission(id, cohort, now_ms))
 }
 
+/// 只读零副作用准入判定（供 `try_peek_next_fast` 等试探链路使用）。
+pub fn admission_peek_for(account: &Value, now_ms: i64) -> bool {
+    if routing::provider_of(account) != "raccoon" {
+        return true;
+    }
+    let Some(id) = routing::account_id(account) else {
+        return true;
+    };
+    let cohort = cohort_of(account);
+    with_state(|state| state.is_admissible_peek(id, cohort, now_ms))
+}
+
+/// 批量筛出当前处于 `raccoon_guard` 拦截期的 raccoon 账号 id（一次加锁、零 probe 副作用）。
+pub fn blocked_account_ids_for_providers(
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    providers: &[&str],
+    now_ms: i64,
+) -> HashSet<String> {
+    if !providers.contains(&"raccoon") {
+        return HashSet::new();
+    }
+    let Some(list) = snapshot.by_provider.get("raccoon") else {
+        return HashSet::new();
+    };
+    with_state(|state| {
+        let mut blocked = HashSet::new();
+        for acc in list {
+            if matches!(acc.get("enabled"), Some(Value::Bool(false))) {
+                continue;
+            }
+            let Some(id) = routing::account_id(acc) else {
+                continue;
+            };
+            if !state.is_admissible_peek(id, cohort_of(acc), now_ms) {
+                blocked.insert(id.to_string());
+            }
+        }
+        blocked
+    })
+}
+
 /// 遥测喂入（attempt 定局点）：全 provider 记份额窗；raccoon 号
 /// 命中 R3 签名时返回受限事件供调用方落日志/明细。
 pub fn note_attempt(
@@ -469,5 +542,94 @@ mod tests {
         assert_eq!(state.candidate_key("acc-3", t0 + 3_000).1, 2);
         let next_day = t0 + 86_400_000;
         assert_eq!(state.candidate_key("acc-3", next_day).1, 0);
+    }
+
+    #[test]
+    fn peek_does_not_consume_probe_quota_and_respects_rest_burst_ceiling() {
+        let c = cfg();
+        let mut state = GuardState::new(c.clone());
+        let t0 = 1_000_000_000_000i64;
+
+        // 1. Restricted + Probe: 多次 peek 绝不消耗 probe_used
+        state.record_attempt("acc-probe", "raccoon", Cohort::Untagged, "m", true, t0);
+        assert!(!state.is_admissible_peek("acc-probe", Cohort::Untagged, t0 + 60_000));
+        let probe_at = t0 + c.restricted_default_ms + 1;
+        for _ in 0..10 {
+            assert!(state.is_admissible_peek("acc-probe", Cohort::Untagged, probe_at));
+        }
+        assert_eq!(state.accounts.get("acc-probe").unwrap().restricted.as_ref().unwrap().probe_used, 0);
+        for _ in 0..c.probe_quota {
+            assert!(state.admission("acc-probe", Cohort::Untagged, probe_at));
+        }
+        assert!(!state.is_admissible_peek("acc-probe", Cohort::Untagged, probe_at + 1));
+
+        // 2. Burst 窗到期后（尚在 Burst 相位但下一次会切入 Rest）peek 立即判为不可用
+        state.record_attempt("acc-burst", "raccoon", Cohort::Untagged, "m", false, t0);
+        assert!(!state.is_admissible_peek("acc-burst", Cohort::Untagged, t0 + c.burst_window_ms + 1));
+
+        // 3. blocked_account_ids_for_providers 批量预排除与非 raccoon 短路
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::peek_does_not_consume_probe_quota_and_respects_rest_burst_ceiling"
+            ),
+            || {
+                use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+                use crate::server::core::account_store::AccountStore;
+                use crate::server::db::Db;
+                use serde_json::json;
+
+                let _vis = TestVisibleProvidersGuard::allow(&["raccoon", "loomy"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("raccoon-peek.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+                let r_rest = store
+                    .plugin_upsert_account(
+                        "rc-rest",
+                        "raccoon",
+                        "rc-rest",
+                        &json!({ "uid": "rc-rest", "accessToken": "at-1" }),
+                        &json!({}),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let r_open = store
+                    .plugin_upsert_account(
+                        "rc-open",
+                        "raccoon",
+                        "rc-open",
+                        &json!({ "uid": "rc-open", "accessToken": "at-2" }),
+                        &json!({}),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let _lm = store
+                    .plugin_upsert_account(
+                        "lm-1",
+                        "loomy",
+                        "lm-1",
+                        &json!({ "uid": "lm-1", "accessToken": "at-3" }),
+                        &json!({}),
+                        false,
+                    )
+                    .unwrap();
+
+                let t_now = 1_700_000_000_000i64;
+                note_attempt(&r_rest, "raccoon", Cohort::Untagged, "m", Some("200109"), t_now);
+                let snapshot = store.routing_snapshot();
+
+                assert!(blocked_account_ids_for_providers(&snapshot, &["loomy"], t_now + 10_000).is_empty());
+                let excluded = blocked_account_ids_for_providers(&snapshot, &["loomy", "raccoon"], t_now + 10_000);
+                assert!(excluded.contains(&r_rest));
+                assert!(!excluded.contains(&r_open));
+                assert_eq!(excluded.len(), 1);
+            },
+        );
     }
 }

@@ -163,3 +163,120 @@ fn invalid_limits_and_out_of_scope_models_are_rejected() {
         json!({"id":"local","label":"local","models":["allowed"]});
     assert!(groups::normalize_groups(&value).is_err());
 }
+
+#[test]
+fn blocked_single_detail_and_disable_hit_single_handle_zero_groups_balance_and_local_counts() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::blocked_single_detail_and_disable_hit_single_handle_zero_groups_balance_and_local_counts"
+        ),
+        || {
+            let now = crate::server::logging::now_ms();
+            // 1. 无 Skip 规则快速返回 None
+            let no_rules = json!({ "id": "eval-no-rules", "limiterGroups": [] });
+            assert_eq!(blocked_single_detail(&no_rules, "m", now), None);
+            assert!(!disable_hit_single(&no_rules, now));
+
+            // 2. 余额不足 Skip 规则：is_local=false，透传 resetsAt；且 blocked_with_lazy_counts 不触发计数锁
+            let reset_at = now + 180_000;
+            let bal_id = "eval-single-bal-1";
+            sources::note(
+                bal_id,
+                &json!({
+                    "quotaSources": [{
+                        "id": "daily",
+                        "label": "daily",
+                        "remaining": 2.0,
+                        "total": 100.0,
+                        "used": 98.0,
+                        "resetsAt": reset_at
+                    }]
+                }),
+                "",
+            );
+            let bal_acc = json!({
+                "id": bal_id,
+                "limiterGroups": [{
+                    "enabled": true,
+                    "action": "skip",
+                    "target": "account",
+                    "conditions": [{
+                        "join": "or",
+                        "sourceId": "daily",
+                        "metric": "remaining",
+                        "comparison": "lte",
+                        "threshold": 10.0
+                    }]
+                }]
+            });
+            let info = blocked_single_detail(&bal_acc, "any-model", now)
+                .expect("balance limiter should block");
+            assert!(!info.is_local);
+            assert_eq!(info.reset_at_ms, Some(reset_at));
+
+            let empty_counts = counter::Facts::new();
+            let mut lazy_counts: Option<counter::Facts> = None;
+            assert!(blocked_with_lazy_counts(
+                &bal_acc,
+                "any-model",
+                &sources::snapshot_arcs(),
+                &empty_counts,
+                &mut lazy_counts,
+                now,
+            ));
+            assert!(
+                lazy_counts.is_none(),
+                "balance-only Skip rules must not touch global counter::facts()"
+            );
+
+            // 3. Disable 规则命中判定
+            let dis_acc = json!({
+                "id": bal_id,
+                "limiterGroups": [{
+                    "enabled": true,
+                    "action": "disable",
+                    "target": "account",
+                    "conditions": [{
+                        "join": "or",
+                        "sourceId": "daily",
+                        "metric": "remaining",
+                        "comparison": "lt",
+                        "threshold": 5.0
+                    }]
+                }]
+            });
+            assert!(disable_hit_single(&dis_acc, now));
+            assert!(!disable_hit_single(&json!({ "id": "missing", "limiterGroups": dis_acc["limiterGroups"].clone() }), now));
+
+            // 4. 本地计数器（Requests）Skip 规则：is_local=true
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::server::db::Db::open(&dir.path().join("limiter-local.db")).unwrap();
+            counter::install(Some(db));
+            let local_id = "eval-single-local-1";
+            let local_acc = json!({
+                "id": local_id,
+                "limiterGroups": [{
+                    "enabled": true,
+                    "action": "skip",
+                    "target": "account",
+                    "conditions": [{
+                        "join": "or",
+                        "sourceId": "local",
+                        "metric": "requests",
+                        "comparison": "gte",
+                        "threshold": 1.0,
+                        "window": { "reset": "fixed", "seconds": 300 }
+                    }]
+                }]
+            });
+            counter::refresh(&[local_acc.clone()]);
+            assert_eq!(blocked_single_detail(&local_acc, "m", now), None);
+            assert!(counter::note(local_id, "req-local-1", "m", "", 100, now));
+            let local_info = blocked_single_detail(&local_acc, "m", now)
+                .expect("local counter limiter should block after threshold hit");
+            assert!(local_info.is_local);
+            assert!(local_info.reset_at_ms.is_some_and(|at| at > now));
+        },
+    );
+}

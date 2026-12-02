@@ -884,6 +884,16 @@ pub(super) fn pick_next_account(
     if tried_ids.last().is_some_and(|last| !allows_route_skip(service, last)) {
         return None;
     }
+    if let Some(fast_next) = super::scheduler_bridge::try_peek_next_fast(
+        service,
+        providers,
+        keys,
+        tried_ids,
+        pinned,
+        request_routing,
+    ) {
+        return fast_next;
+    }
     let now_u2 = logging::now_ms();
     let (effective_providers, _) = if pinned.is_none() {
         super::officeace_share_regulator::filter_active_providers(
@@ -1011,13 +1021,14 @@ fn filter_limiter_blocked(
     if pinned.is_some() {
         return (accounts.to_vec(), Default::default());
     }
-    let facts = crate::server::core::limiter::sources::facts();
-    let counts = crate::server::core::limiter::counter::facts();
+    let facts = crate::server::core::limiter::sources::snapshot_arcs();
+    let empty_counts = crate::server::core::limiter::counter::Facts::new();
+    let mut lazy_counts: Option<crate::server::core::limiter::counter::Facts> = None;
     let now = logging::now_ms();
     let blocked_ids: std::collections::HashSet<String> = accounts
         .iter()
-        .filter(|account| crate::server::core::limiter::evaluate::blocked(
-            account, &keys.for_account(account), &facts, &counts, now,
+        .filter(|account| crate::server::core::limiter::evaluate::blocked_with_lazy_counts(
+            account, &keys.for_account(account), &facts, &empty_counts, &mut lazy_counts, now,
         ))
         .map(crate::server::core::routing_groups::attempt_key)
         .collect();

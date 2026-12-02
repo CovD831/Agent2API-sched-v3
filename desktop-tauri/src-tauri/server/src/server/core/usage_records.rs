@@ -33,7 +33,7 @@
 //! 日志一律在闭包之外打。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
@@ -61,9 +61,9 @@ pub struct BalanceFact {
     pub unlimited: bool,
 }
 
-fn facts_slot() -> &'static Mutex<HashMap<String, BalanceFact>> {
-    static FACTS: OnceLock<Mutex<HashMap<String, BalanceFact>>> = OnceLock::new();
-    FACTS.get_or_init(|| Mutex::new(HashMap::new()))
+fn facts_slot() -> &'static RwLock<HashMap<String, BalanceFact>> {
+    static FACTS: OnceLock<RwLock<HashMap<String, BalanceFact>>> = OnceLock::new();
+    FACTS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// 一条余额查询记录（读侧形状；行不存在时各字段取缺省值）。
@@ -183,9 +183,17 @@ pub(crate) fn cached_snapshot() -> Arc<HashMap<String, Arc<UsageRecord>>> {
 /// 选路用的余额事实快照（内存查表，调用方克隆一份小 Map）。
 pub fn balance_facts() -> HashMap<String, BalanceFact> {
     facts_slot()
-        .lock()
+        .read()
         .map(|facts| facts.clone())
         .unwrap_or_default()
+}
+
+/// 在单次读锁内只读访问全量余额事实，避免高频批判定逐号重复加解锁。
+pub fn with_balance_facts<R>(work: impl FnOnce(&HashMap<String, BalanceFact>) -> R) -> R {
+    let guard = facts_slot()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    work(&guard)
 }
 
 /// 账号最近一次已知余额读数是否为「无数值且非无限」（O(1) 内存查表，供 U1 v2 分层限额使用）。
@@ -194,7 +202,7 @@ pub fn is_balance_untracked(account_id: &str) -> bool {
         return false;
     }
     facts_slot()
-        .lock()
+        .read()
         .map(|facts| {
             facts
                 .get(account_id)
@@ -205,7 +213,7 @@ pub fn is_balance_untracked(account_id: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) fn set_balance_fact_for_test(account_id: &str, fact: Option<BalanceFact>) {
-    if let Ok(mut slot) = facts_slot().lock() {
+    if let Ok(mut slot) = facts_slot().write() {
         match fact {
             Some(value) => {
                 slot.insert(account_id.to_string(), value);
@@ -373,13 +381,13 @@ pub fn write_result(account_id: &str, outcome: &UsageOutcome, query_config: &str
     match written {
         // 成功 → 同步写入数值与 unlimited（remaining=None 时余额阈值跳过仍放行，同时保留无余额事实）
         Some((true, remaining, unlimited)) => {
-            if let Ok(mut facts) = facts_slot().lock() {
+            if let Ok(mut facts) = facts_slot().write() {
                 facts.insert(account_id.to_string(), BalanceFact { remaining, unlimited });
             }
         }
         // 失败（或库不可用）→ 保留上次成功数字；尚无记录则登记为 (remaining: None, unlimited: false)
         Some((false, _, _)) => {
-            if let Ok(mut facts) = facts_slot().lock() {
+            if let Ok(mut facts) = facts_slot().write() {
                 facts
                     .entry(account_id.to_string())
                     .or_insert(BalanceFact { remaining: None, unlimited: false });
@@ -685,7 +693,7 @@ pub(crate) fn reload_facts() {
             )
         })
         .collect();
-    if let Ok(mut slot) = facts_slot().lock() {
+    if let Ok(mut slot) = facts_slot().write() {
         *slot = facts;
     }
 }

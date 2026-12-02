@@ -111,7 +111,7 @@ fn commit(store: &AccountStore, job: &Arc<jobs::Job>, mut row: Value) {
         } else if outcome.usage.is_some() && record.enabled() {
             let public = store.public_account(&record);
             let hit = if public.get("limiterGroups").is_some() {
-                limiter::evaluate::disable_hit(&public, &limiter::sources::facts(), &limiter::counter::facts(), logging::now_ms())
+                limiter::evaluate::disable_hit_single(&public, logging::now_ms())
             } else {
                 usage_records::low_balance_disable_threshold(&public).zip(outcome.usage.as_ref()
                     .and_then(|usage| usage_records::extract_remaining(usage).0)).is_some_and(|(threshold, remaining)| remaining < threshold)

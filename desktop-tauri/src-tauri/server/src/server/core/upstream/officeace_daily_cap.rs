@@ -30,7 +30,7 @@ pub const DEFAULT_PROVIDER: &str = "officeace";
 const BEIJING_OFFSET_MS: i64 = 8 * 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const KV_REFRESH_INTERVAL_MS: i64 = 5_000;
-const LOG_THROTTLE_MS: i64 = 60_000;
+const LOG_THROTTLE_MS: i64 = 3_600_000;
 
 /// 毫秒时间戳对应的北京时间自然日序号（自 1970-01-01 +08:00 起算）。
 pub fn beijing_day(now_ms: i64) -> i64 {
@@ -672,18 +672,27 @@ fn collect_capped_from_items<'a, I>(
 where
     I: IntoIterator<Item = (&'a str, &'a str, String)>,
 {
-    // 先在 tracker 锁外判定无余额读数群体（避免嵌套锁），同时记录待检索条目。
-    let resolved: Vec<(&'a str, &'a str, String, bool)> = items
+    // 先在 tracker 锁外、单次读锁内批量判定无余额读数群体（避免嵌套锁与逐号加锁），同时记录待检索条目。
+    let candidates: Vec<(&'a str, &'a str, String)> = items
         .into_iter()
         .filter(|(provider, id, _)| cfg.has_provider_cap(provider) && !id.is_empty())
-        .map(|(provider, id, out_key)| {
-            let is_unsub = is_unsubscribed_account(cfg, provider, id);
-            (provider, id, out_key, is_unsub)
-        })
         .collect();
-    if resolved.is_empty() {
+    if candidates.is_empty() {
         return HashSet::new();
     }
+    let resolved: Vec<(&'a str, &'a str, String, bool)> =
+        crate::server::core::usage_records::with_balance_facts(|facts| {
+            candidates
+                .into_iter()
+                .map(|(provider, id, out_key)| {
+                    let is_unsub = cfg.uses_unsubscribed_cohort(provider)
+                        && facts
+                            .get(id)
+                            .is_some_and(|fact| fact.remaining.is_none() && !fact.unlimited);
+                    (provider, id, out_key, is_unsub)
+                })
+                .collect()
+        });
     let mut capped = HashSet::new();
     let mut logs: Vec<String> = Vec::new();
     {
