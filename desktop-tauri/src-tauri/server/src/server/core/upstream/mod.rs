@@ -63,6 +63,7 @@ pub mod native;
 mod native_payload;
 pub(crate) mod model_gate;
 pub(crate) mod account_health;
+pub(crate) mod account_rhythm;
 pub(crate) mod account_sleep_shift;
 pub(crate) mod officeace_daily_cap;
 pub(crate) mod officeace_share_regulator;

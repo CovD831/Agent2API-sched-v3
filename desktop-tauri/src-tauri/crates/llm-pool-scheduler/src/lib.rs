@@ -32,8 +32,8 @@ pub use policy::{
 pub use sticky::{build_isolated_sticky_key, ShardedStickyTable};
 pub use types::{
     AttemptFeedback, AttemptFeedbackKind, DecisionTelemetry, HostAction, NodeDescriptor,
-    NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView, RejectReason,
-    ScheduleDecision, ScheduleRequest, SlotId,
+    NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView,
+    ProxyGroupProbeSummary, RejectReason, ScheduleDecision, ScheduleRequest, SlotId,
 };
 
 #[derive(Debug)]
@@ -147,11 +147,126 @@ struct ArenaIndex {
     by_id: HashMap<String, SlotId>,
     /// Provider -> PriorityTier (ascending) -> dense list of SlotIds.
     by_provider_tiers: HashMap<String, BTreeMap<i32, Vec<SlotId>>>,
+    /// Provider -> ProxyGroup -> count of enabled+credentialed routable nodes.
+    provider_proxy_capacities: HashMap<String, HashMap<String, usize>>,
+    /// Provider -> total routable nodes carrying a non-empty `proxy_group`.
+    provider_grouped_total: HashMap<String, usize>,
+}
+
+/// Two-bucket 60-second sliding-window dispatch estimator (30s buckets).
+#[derive(Debug, Default)]
+struct ProxyWindow {
+    bucket_id: i64,
+    cur_count: u64,
+    prev_count: u64,
+}
+
+impl ProxyWindow {
+    fn advance(&mut self, now_ms: i64) -> i64 {
+        const BUCKET_MS: i64 = 30_000;
+        let cur_bucket = now_ms.div_euclid(BUCKET_MS);
+        let elapsed = now_ms.rem_euclid(BUCKET_MS);
+        if self.bucket_id == 0 && self.cur_count == 0 && self.prev_count == 0 {
+            self.bucket_id = cur_bucket;
+        } else if cur_bucket > self.bucket_id {
+            let diff = cur_bucket - self.bucket_id;
+            self.prev_count = if diff == 1 { self.cur_count } else { 0 };
+            self.cur_count = 0;
+            self.bucket_id = cur_bucket;
+        }
+        elapsed
+    }
+
+    fn record(&mut self, now_ms: i64) {
+        self.advance(now_ms);
+        self.cur_count = self.cur_count.saturating_add(1);
+    }
+
+    fn estimate(&mut self, now_ms: i64) -> f64 {
+        const BUCKET_MS: f64 = 30_000.0;
+        let elapsed = self.advance(now_ms);
+        let prev_weight = (1.0 - (elapsed as f64 / BUCKET_MS)).clamp(0.0, 1.0);
+        (self.cur_count as f64) + (self.prev_count as f64) * prev_weight
+    }
+}
+
+/// Shared live counter for a `(provider, proxy_group)` egress endpoint.
+struct ProxyGroupCounter {
+    inflight: AtomicU32,
+    dispatched: AtomicU64,
+    window: Mutex<ProxyWindow>,
+}
+
+impl ProxyGroupCounter {
+    fn new() -> Self {
+        Self {
+            inflight: AtomicU32::new(0),
+            dispatched: AtomicU64::new(0),
+            window: Mutex::new(ProxyWindow::default()),
+        }
+    }
+
+    fn acquire(&self, now_ms: i64) {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
+        self.window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(now_ms);
+    }
+
+    fn release(&self) {
+        let mut cur = self.inflight.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.inflight.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn inflight(&self) -> u32 {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    fn dispatched(&self) -> u64 {
+        self.dispatched.load(Ordering::Relaxed)
+    }
+
+    fn recent_60s(&self, now_ms: i64) -> f64 {
+        self.window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimate(now_ms)
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProxyGroupLive {
+    inflight: u32,
+    recent_60s: f64,
+    capacity_share: f64,
+    counter: Option<Arc<ProxyGroupCounter>>,
+}
+
+#[derive(Clone, Default)]
+struct ProviderProxySnapshot {
+    group_count: u32,
+    total_inflight: u32,
+    total_recent_60s: f64,
+    groups: HashMap<String, ProxyGroupLive>,
 }
 
 /// RAII concurrency lease guard guaranteeing every scheduled request decrements `inflight` on drop.
 pub struct ConcurrencyLease {
     slot: Option<Arc<NodeSlot>>,
+    proxy_counter: Option<Arc<ProxyGroupCounter>>,
 }
 
 impl std::fmt::Debug for ConcurrencyLease {
@@ -164,7 +279,10 @@ impl std::fmt::Debug for ConcurrencyLease {
 
 impl ConcurrencyLease {
     pub fn empty() -> Self {
-        Self { slot: None }
+        Self {
+            slot: None,
+            proxy_counter: None,
+        }
     }
 
     pub fn node_id(&self) -> Option<&str> {
@@ -176,6 +294,9 @@ impl ConcurrencyLease {
         if let Some(slot) = self.slot.take() {
             slot.release_slot();
         }
+        if let Some(pc) = self.proxy_counter.take() {
+            pc.release();
+        }
     }
 }
 
@@ -183,6 +304,9 @@ impl Drop for ConcurrencyLease {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
             slot.release_slot();
+        }
+        if let Some(pc) = self.proxy_counter.take() {
+            pc.release();
         }
     }
 }
@@ -202,6 +326,7 @@ pub struct Scheduler<P: SchedulingPolicy = HysteresisLoadBalancePolicy> {
     arena: RwLock<ArenaIndex>,
     sticky: ShardedStickyTable,
     wave_guard: WaveGuard,
+    proxy_counters: RwLock<HashMap<(String, String), Arc<ProxyGroupCounter>>>,
     provider_ttft: RwLock<HashMap<String, f64>>,
     policy: RwLock<P>,
     config: RwLock<SchedulerConfig>,
@@ -233,6 +358,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             arena: RwLock::new(ArenaIndex::default()),
             sticky,
             wave_guard: WaveGuard::new(),
+            proxy_counters: RwLock::new(HashMap::new()),
             provider_ttft: RwLock::new(HashMap::new()),
             policy: RwLock::new(policy),
             config: RwLock::new(config),
@@ -243,6 +369,33 @@ impl<P: SchedulingPolicy> Scheduler<P> {
     /// Incrementally synchronizes the node registry while preserving live in-flight counts,
     /// EWMA TTFT statistics, health states, and 4-band quota hysteresis states for existing nodes!
     pub fn sync_nodes(&self, descriptors: &[NodeDescriptor], _now_ms: i64) {
+        // Pre-populate per-(provider, proxy_group) counters BEFORE acquiring arena.write(),
+        // keeping proxy_counters and arena locks strictly non-nested during sync.
+        {
+            let mut missing: Vec<(String, String)> = Vec::new();
+            {
+                let existing = self.proxy_counters.read().unwrap_or_else(|e| e.into_inner());
+                for desc in descriptors {
+                    if !desc.proxy_group.is_empty() && !desc.provider.is_empty() {
+                        let has = existing
+                            .get(&(desc.provider.clone(), desc.proxy_group.clone()))
+                            .is_some();
+                        if !has {
+                            missing.push((desc.provider.clone(), desc.proxy_group.clone()));
+                        }
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let mut counters = self.proxy_counters.write().unwrap_or_else(|e| e.into_inner());
+                for (provider, proxy_group) in missing {
+                    counters
+                        .entry((provider, proxy_group))
+                        .or_insert_with(|| Arc::new(ProxyGroupCounter::new()));
+                }
+            }
+        }
+
         let default_quota = self
             .config
             .read()
@@ -251,6 +404,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             .clone();
         let mut arena = self.arena.write().unwrap_or_else(|e| e.into_inner());
         let mut by_provider_tiers: HashMap<String, BTreeMap<i32, Vec<SlotId>>> = HashMap::new();
+        let mut provider_proxy_capacities: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        let mut provider_grouped_total: HashMap<String, usize> = HashMap::new();
 
         for desc in descriptors {
             let slot_id = if let Some(&existing_id) = arena.by_id.get(&desc.id) {
@@ -301,9 +456,21 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     .entry(desc.priority_tier)
                     .or_default()
                     .push(slot_id);
+                if !desc.proxy_group.is_empty() {
+                    *provider_proxy_capacities
+                        .entry(desc.provider.clone())
+                        .or_default()
+                        .entry(desc.proxy_group.clone())
+                        .or_insert(0) += 1;
+                    *provider_grouped_total
+                        .entry(desc.provider.clone())
+                        .or_insert(0) += 1;
+                }
             }
         }
         arena.by_provider_tiers = by_provider_tiers;
+        arena.provider_proxy_capacities = provider_proxy_capacities;
+        arena.provider_grouped_total = provider_grouped_total;
     }
 
     /// Updates an account's real-time quota reading (e.g. from background usage query, checkin, or response header),
@@ -406,15 +573,21 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             {
                 return Err(RejectReason::PinnedMismatch);
             }
-            let (view, prov_view) = self.snapshot_slot_views(&arena, slot, &meta, req.now_ms, &cfg.health);
+            let (view, prov_view, proxy_counter) =
+                self.snapshot_slot_views(&arena, slot, &meta, req.now_ms, &cfg.health);
             let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
-            let Some(inflight_after) = slot.try_acquire_slot(meta.max_concurrent, false) else {
+            let Some((inflight_after, lease)) = try_acquire_with_proxy(
+                slot,
+                meta.max_concurrent,
+                false,
+                proxy_counter,
+                req.now_ms,
+            ) else {
                 return Err(RejectReason::AllBusy);
             };
-            let decision = build_decision(slot, &view, deadline, false, false, 0.0, 1, 1);
-            let mut dec = decision;
+            let mut dec = build_decision(slot, &view, deadline, false, false, 0.0, 1, 1);
             dec.telemetry.inflight_at_pick = inflight_after.saturating_sub(1);
-            return Ok((dec, ConcurrencyLease { slot: Some(slot.clone()) }));
+            return Ok((dec, lease));
         }
 
         // 1. O(1) Sticky fast path (preserves prompt cache even in `DrainOnly` band!)
@@ -440,13 +613,17 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 &cfg.health,
                             );
                             if !model_cooling && !slow_degraded {
-                                let (view, prov_view) =
+                                let (view, prov_view, proxy_counter) =
                                     self.snapshot_slot_views(&arena, slot, &meta, req.now_ms, &cfg.health);
                                 if let Some(score) = policy.evaluate_cost(&view, &prov_view, req, true) {
                                     let is_prob = matches!(view.health, HealthState::Probation);
-                                    if let Some(inflight_after) =
-                                        slot.try_acquire_slot(meta.max_concurrent, is_prob)
-                                    {
+                                    if let Some((inflight_after, lease)) = try_acquire_with_proxy(
+                                        slot,
+                                        meta.max_concurrent,
+                                        is_prob,
+                                        proxy_counter,
+                                        req.now_ms,
+                                    ) {
                                         let deadline = policy.attempt_ttft_deadline_ms(
                                             &view,
                                             &prov_view,
@@ -456,12 +633,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                             slot, &view, deadline, true, false, score, 1, 1,
                                         );
                                         dec.telemetry.inflight_at_pick = inflight_after.saturating_sub(1);
-                                        return Ok((
-                                            dec,
-                                            ConcurrencyLease {
-                                                slot: Some(slot.clone()),
-                                            },
-                                        ));
+                                        return Ok((dec, lease));
                                     }
                                 }
                             }
@@ -493,7 +665,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
         tiers.sort_unstable();
 
-        // Precompute lightweight provider views once for the allowed providers
+        // Precompute lightweight provider & per-proxy-group views once for the allowed providers
+        let mut prov_proxy_snaps: HashMap<&str, ProviderProxySnapshot> =
+            HashMap::with_capacity(req.allowed_providers.len());
         let mut prov_views: HashMap<&str, ProviderRuntimeView> =
             HashMap::with_capacity(req.allowed_providers.len());
         let mut slow_degraded_map: HashMap<&str, bool> =
@@ -503,6 +677,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 .wave_guard
                 .is_provider_slow_degraded(prov, req.now_ms, &cfg.health);
             slow_degraded_map.insert(prov, is_slow);
+            let p_snap = self.provider_proxy_snapshot(&arena, prov, req.now_ms);
             prov_views.insert(
                 prov,
                 ProviderRuntimeView {
@@ -512,15 +687,38 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         .is_provider_degraded(prov, req.now_ms, &cfg.health)
                         || is_slow,
                     provider_ewma_ttft_ms: self.get_provider_ttft(prov),
+                    proxy_group_count: p_snap.group_count,
+                    proxy_total_inflight: p_snap.total_inflight,
+                    proxy_total_recent_dispatches: p_snap.total_recent_60s,
                     ..Default::default()
                 },
             );
+            prov_proxy_snaps.insert(prov, p_snap);
         }
 
-        let mut drain_fallback: Option<(f64, Arc<NodeSlot>, u32, bool, DecisionTelemetry)> = None;
-        let mut slow_wave_fallback: Option<(f64, Arc<NodeSlot>, u32, bool, DecisionTelemetry)> =
-            None;
-        let mut soft_cooldown_fallback: Option<(i64, Arc<NodeSlot>, u32, DecisionTelemetry)> = None;
+        let mut drain_fallback: Option<(
+            f64,
+            Arc<NodeSlot>,
+            u32,
+            bool,
+            Option<Arc<ProxyGroupCounter>>,
+            DecisionTelemetry,
+        )> = None;
+        let mut slow_wave_fallback: Option<(
+            f64,
+            Arc<NodeSlot>,
+            u32,
+            bool,
+            Option<Arc<ProxyGroupCounter>>,
+            DecisionTelemetry,
+        )> = None;
+        let mut soft_cooldown_fallback: Option<(
+            i64,
+            Arc<NodeSlot>,
+            u32,
+            Option<Arc<ProxyGroupCounter>>,
+            DecisionTelemetry,
+        )> = None;
 
         for tier in tiers {
             // Gather slice references for this tier across allowed providers without cloning Accounts
@@ -543,8 +741,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             let stride = coprime_stride(total_in_tier);
             let start = (seed as usize) % total_in_tier;
 
-            let mut best_candidates: Vec<(f64, Arc<NodeSlot>, u32, bool, DecisionTelemetry)> =
-                Vec::with_capacity(sample_k);
+            let mut best_candidates: Vec<(
+                f64,
+                Arc<NodeSlot>,
+                u32,
+                bool,
+                Option<Arc<ProxyGroupCounter>>,
+                DecisionTelemetry,
+            )> = Vec::with_capacity(sample_k);
             let mut evaluated = 0usize;
 
             for step in 0..total_in_tier {
@@ -611,12 +815,17 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         if !matches!(band, QuotaBand::Exhausted)
                             && soft_cooldown_fallback
                                 .as_ref()
-                                .is_none_or(|(best_until, _, _, _)| soft_until < *best_until)
+                                .is_none_or(|(best_until, _, _, _, _)| soft_until < *best_until)
                         {
                             let prov_view = prov_views
                                 .get(meta.provider.as_str())
                                 .cloned()
                                 .unwrap_or_default();
+                            let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
+                                &prov_proxy_snaps,
+                                &meta.provider,
+                                &meta.proxy_group,
+                            );
                             let view = NodeRuntimeView {
                                 slot_id: slot.slot_id,
                                 id: &slot.id,
@@ -639,6 +848,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                     req.now_ms,
                                     &cfg.health,
                                 ),
+                                proxy_group_inflight: pg_inf,
+                                proxy_group_recent_dispatches: pg_rec,
+                                proxy_group_capacity_share: pg_share,
                             };
                             let deadline =
                                 policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
@@ -662,8 +874,13 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 sampled_k: 1,
                                 dual_shadow_price: shadow,
                             };
-                            soft_cooldown_fallback =
-                                Some((soft_until, slot.clone(), meta.max_concurrent, tel));
+                            soft_cooldown_fallback = Some((
+                                soft_until,
+                                slot.clone(),
+                                meta.max_concurrent,
+                                pg_counter,
+                                tel,
+                            ));
                         }
                     }
                     continue;
@@ -702,12 +919,17 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             };
                         if drain_fallback
                             .as_ref()
-                            .is_none_or(|(best_cost, _, _, _, _)| drain_cost < *best_cost)
+                            .is_none_or(|(best_cost, _, _, _, _, _)| drain_cost < *best_cost)
                         {
                             let prov_view = prov_views
                                 .get(meta.provider.as_str())
                                 .cloned()
                                 .unwrap_or_default();
+                            let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
+                                &prov_proxy_snaps,
+                                &meta.provider,
+                                &meta.proxy_group,
+                            );
                             let view = NodeRuntimeView {
                                 slot_id: slot.slot_id,
                                 id: &slot.id,
@@ -730,6 +952,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                     req.now_ms,
                                     &cfg.health,
                                 ),
+                                proxy_group_inflight: pg_inf,
+                                proxy_group_recent_dispatches: pg_rec,
+                                proxy_group_capacity_share: pg_share,
                             };
                             let deadline =
                                 policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
@@ -758,6 +983,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 slot.clone(),
                                 meta.max_concurrent,
                                 matches!(health_state, HealthState::Probation),
+                                pg_counter,
                                 tel,
                             ));
                         }
@@ -765,6 +991,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     continue;
                 }
 
+                let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
+                    &prov_proxy_snaps,
+                    &meta.provider,
+                    &meta.proxy_group,
+                );
                 let view = NodeRuntimeView {
                     slot_id: slot.slot_id,
                     id: &slot.id,
@@ -787,6 +1018,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         req.now_ms,
                         &cfg.health,
                     ),
+                    proxy_group_inflight: pg_inf,
+                    proxy_group_recent_dispatches: pg_rec,
+                    proxy_group_capacity_share: pg_share,
                 };
                 let prov_view = prov_views
                     .get(meta.provider.as_str())
@@ -801,7 +1035,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                         if slow_wave_fallback
                             .as_ref()
-                            .is_none_or(|(best_cost, _, _, _, _)| cost < *best_cost)
+                            .is_none_or(|(best_cost, _, _, _, _, _)| cost < *best_cost)
                         {
                             let deadline =
                                 policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
@@ -830,6 +1064,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 slot.clone(),
                                 meta.max_concurrent,
                                 matches!(health_state, HealthState::Probation),
+                                pg_counter,
                                 tel,
                             ));
                         }
@@ -866,6 +1101,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         slot.clone(),
                         meta.max_concurrent,
                         matches!(health_state, HealthState::Probation),
+                        pg_counter,
                         tel,
                     ));
                     if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64)) {
@@ -878,8 +1114,10 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 best_candidates
                     .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
                 let sampled_count = best_candidates.len();
-                for (_cost, slot, max_conc, is_prob, mut tel) in best_candidates {
-                    if let Some(inflight_after) = slot.try_acquire_slot(max_conc, is_prob) {
+                for (_cost, slot, max_conc, is_prob, pg_counter, mut tel) in best_candidates {
+                    if let Some((inflight_after, lease)) =
+                        try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
+                    {
                         tel.sampled_k = sampled_count;
                         tel.inflight_at_pick = inflight_after.saturating_sub(1);
                         let decision = ScheduleDecision {
@@ -890,12 +1128,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             sticky_hit: false,
                             telemetry: tel,
                         };
-                        return Ok((
-                            decision,
-                            ConcurrencyLease {
-                                slot: Some(slot),
-                            },
-                        ));
+                        return Ok((decision, lease));
                     } else {
                         saw_busy = true;
                     }
@@ -905,8 +1138,10 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
         // 2b. Two-stage safe fallbacks before returning an error when no Full/Throttle healthy slot exists:
         // (1) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
-        if let Some((_cost, slot, max_conc, is_prob, mut tel)) = drain_fallback {
-            if let Some(inflight_after) = slot.try_acquire_slot(max_conc, is_prob) {
+        if let Some((_cost, slot, max_conc, is_prob, pg_counter, mut tel)) = drain_fallback {
+            if let Some((inflight_after, lease)) =
+                try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
+            {
                 tel.inflight_at_pick = inflight_after.saturating_sub(1);
                 let decision = ScheduleDecision {
                     slot_id: slot.slot_id,
@@ -916,19 +1151,16 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     sticky_hit: false,
                     telemetry: tel,
                 };
-                return Ok((
-                    decision,
-                    ConcurrencyLease {
-                        slot: Some(slot),
-                    },
-                ));
+                return Ok((decision, lease));
             } else {
                 saw_busy = true;
             }
         }
         // (2) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
-        if let Some((_cost, slot, max_conc, is_prob, mut tel)) = slow_wave_fallback {
-            if let Some(inflight_after) = slot.try_acquire_slot(max_conc, is_prob) {
+        if let Some((_cost, slot, max_conc, is_prob, pg_counter, mut tel)) = slow_wave_fallback {
+            if let Some((inflight_after, lease)) =
+                try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
+            {
                 tel.inflight_at_pick = inflight_after.saturating_sub(1);
                 let decision = ScheduleDecision {
                     slot_id: slot.slot_id,
@@ -938,20 +1170,17 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     sticky_hit: false,
                     telemetry: tel,
                 };
-                return Ok((
-                    decision,
-                    ConcurrencyLease {
-                        slot: Some(slot),
-                    },
-                ));
+                return Ok((decision, lease));
             } else {
                 saw_busy = true;
             }
         }
         // (3) Earliest soft-cooldown single-flight probe fallback when pool isn't capacity-busy.
         if !saw_busy {
-            if let Some((_until, slot, max_conc, mut tel)) = soft_cooldown_fallback {
-                if let Some(inflight_after) = slot.try_acquire_slot(max_conc, true) {
+            if let Some((_until, slot, max_conc, pg_counter, mut tel)) = soft_cooldown_fallback {
+                if let Some((inflight_after, lease)) =
+                    try_acquire_with_proxy(&slot, max_conc, true, pg_counter, req.now_ms)
+                {
                     tel.inflight_at_pick = inflight_after.saturating_sub(1);
                     let decision = ScheduleDecision {
                         slot_id: slot.slot_id,
@@ -961,12 +1190,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         sticky_hit: false,
                         telemetry: tel,
                     };
-                    return Ok((
-                        decision,
-                        ConcurrencyLease {
-                            slot: Some(slot),
-                        },
-                    ));
+                    return Ok((decision, lease));
                 } else {
                     saw_busy = true;
                 }
@@ -1303,6 +1527,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             }
         }
 
+        let proxy_counters_guard = self.proxy_counters.read().unwrap_or_else(|e| e.into_inner());
         let mut providers: Vec<ProviderProbeSummary> = by_prov
             .into_values()
             .map(|(mut sum, disp_vec, ttft_sum, ttft_n)| {
@@ -1312,6 +1537,42 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 } else {
                     0.0
                 };
+                if let Some(cap_map) = arena.provider_proxy_capacities.get(&sum.provider) {
+                    let mut pg_list: Vec<ProxyGroupProbeSummary> = cap_map
+                        .iter()
+                        .map(|(pg, &routable_nodes)| {
+                            let counter = proxy_counters_guard
+                                .get(&(sum.provider.clone(), pg.clone()))
+                                .or_else(|| {
+                                    // HashMap<(String, String), _> lookup fallback is exact via clone above
+                                    None
+                                });
+                            let (inflight, recent_dispatches_60s, total_dispatched) = match counter {
+                                Some(c) => (
+                                    c.inflight(),
+                                    (c.recent_60s(now_ms) * 10.0).round() / 10.0,
+                                    c.dispatched(),
+                                ),
+                                None => (0, 0.0, 0),
+                            };
+                            ProxyGroupProbeSummary {
+                                proxy_group: pg.clone(),
+                                routable_nodes,
+                                inflight,
+                                recent_dispatches_60s,
+                                total_dispatched,
+                                wave_degraded: self.wave_guard.is_proxy_group_degraded(
+                                    &sum.provider,
+                                    pg,
+                                    now_ms,
+                                    &cfg.health,
+                                ),
+                            }
+                        })
+                        .collect();
+                    pg_list.sort_by(|a, b| a.proxy_group.cmp(&b.proxy_group));
+                    sum.proxy_groups = pg_list;
+                }
                 sum
             })
             .collect();
@@ -1370,14 +1631,61 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             .unwrap_or(0.0)
     }
 
+    fn provider_proxy_snapshot(
+        &self,
+        arena: &ArenaIndex,
+        provider: &str,
+        now_ms: i64,
+    ) -> ProviderProxySnapshot {
+        let Some(cap_map) = arena.provider_proxy_capacities.get(provider) else {
+            return ProviderProxySnapshot::default();
+        };
+        let total_grouped = arena.provider_grouped_total.get(provider).copied().unwrap_or(0);
+        if cap_map.is_empty() || total_grouped == 0 {
+            return ProviderProxySnapshot::default();
+        }
+        let counters = self.proxy_counters.read().unwrap_or_else(|e| e.into_inner());
+        let mut groups = HashMap::with_capacity(cap_map.len());
+        let mut total_inflight = 0u32;
+        let mut total_recent_60s = 0.0f64;
+        for (pg, &count) in cap_map {
+            let share = count as f64 / total_grouped as f64;
+            let counter = counters
+                .iter()
+                .find(|((p, g), _)| p == provider && g == pg)
+                .map(|(_, c)| c.clone());
+            let (inf, rec) = match &counter {
+                Some(c) => (c.inflight(), c.recent_60s(now_ms)),
+                None => (0, 0.0),
+            };
+            total_inflight = total_inflight.saturating_add(inf);
+            total_recent_60s += rec;
+            groups.insert(
+                pg.clone(),
+                ProxyGroupLive {
+                    inflight: inf,
+                    recent_60s: rec,
+                    capacity_share: share,
+                    counter,
+                },
+            );
+        }
+        ProviderProxySnapshot {
+            group_count: cap_map.len() as u32,
+            total_inflight,
+            total_recent_60s,
+            groups,
+        }
+    }
+
     fn snapshot_slot_views<'a>(
         &self,
-        _arena: &ArenaIndex,
+        arena: &ArenaIndex,
         slot: &'a NodeSlot,
         meta: &'a NodeDescriptor,
         now_ms: i64,
         health_cfg: &HealthConfig,
-    ) -> (NodeRuntimeView<'a>, ProviderRuntimeView) {
+    ) -> (NodeRuntimeView<'a>, ProviderRuntimeView, Option<Arc<ProxyGroupCounter>>) {
         let (health_state, ewma_ttft, slow_streak) = {
             let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
             let st = h.refresh_clock(now_ms);
@@ -1388,6 +1696,19 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             let w = q.config.new_flow_weight(q.band, q.ratio);
             (q.band, q.ratio, w, q.dual_shadow_price)
         };
+        let p_snap = self.provider_proxy_snapshot(arena, &meta.provider, now_ms);
+        let live_pg = p_snap.groups.get(&meta.proxy_group);
+        let fallback_counter = if live_pg.is_none() && !meta.proxy_group.is_empty() {
+            self.proxy_counters
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|((p, g), _)| p == &meta.provider && g == &meta.proxy_group)
+                .map(|(_, c)| c.clone())
+        } else {
+            None
+        };
+        let proxy_counter = live_pg.and_then(|g| g.counter.clone()).or(fallback_counter);
         let view = NodeRuntimeView {
             slot_id: slot.slot_id,
             id: &slot.id,
@@ -1410,6 +1731,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 now_ms,
                 health_cfg,
             ),
+            proxy_group_inflight: live_pg.map_or(0, |g| g.inflight),
+            proxy_group_recent_dispatches: live_pg.map_or(0.0, |g| g.recent_60s),
+            proxy_group_capacity_share: live_pg.map_or(0.0, |g| g.capacity_share),
         };
         let prov_view = ProviderRuntimeView {
             provider: meta.provider.clone(),
@@ -1420,10 +1744,55 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     .wave_guard
                     .is_provider_slow_degraded(&meta.provider, now_ms, health_cfg),
             provider_ewma_ttft_ms: self.get_provider_ttft(&meta.provider),
+            proxy_group_count: p_snap.group_count,
+            proxy_total_inflight: p_snap.total_inflight,
+            proxy_total_recent_dispatches: p_snap.total_recent_60s,
             ..Default::default()
         };
-        (view, prov_view)
+        (view, prov_view, proxy_counter)
     }
+}
+
+fn proxy_stats_for(
+    snaps: &HashMap<&str, ProviderProxySnapshot>,
+    provider: &str,
+    proxy_group: &str,
+) -> (u32, f64, f64, Option<Arc<ProxyGroupCounter>>) {
+    if proxy_group.is_empty() {
+        return (0, 0.0, 0.0, None);
+    }
+    let Some(snap) = snaps.get(provider) else {
+        return (0, 0.0, 0.0, None);
+    };
+    match snap.groups.get(proxy_group) {
+        Some(live) => (
+            live.inflight,
+            live.recent_60s,
+            live.capacity_share,
+            live.counter.clone(),
+        ),
+        None => (0, 0.0, 0.0, None),
+    }
+}
+
+fn try_acquire_with_proxy(
+    slot: &Arc<NodeSlot>,
+    max_concurrent: u32,
+    is_prob: bool,
+    proxy_counter: Option<Arc<ProxyGroupCounter>>,
+    now_ms: i64,
+) -> Option<(u32, ConcurrencyLease)> {
+    let inflight_after = slot.try_acquire_slot(max_concurrent, is_prob)?;
+    if let Some(pc) = &proxy_counter {
+        pc.acquire(now_ms);
+    }
+    Some((
+        inflight_after,
+        ConcurrencyLease {
+            slot: Some(slot.clone()),
+            proxy_counter,
+        },
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2363,5 +2732,234 @@ mod tests {
             RejectReason::AllQuotaExhausted,
             "account-level exhaustion must block every model on the account"
         );
+    }
+
+    #[test]
+    fn proxy_dispersion_spreads_traffic_proportionally_across_proxy_groups() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        for (pg_idx, pg) in ["px-a", "px-b", "px-c"].iter().enumerate() {
+            for i in 0..20 {
+                let mut d = NodeDescriptor::new(format!("oa-{pg_idx}-{i:02}"), "officeace");
+                d.proxy_group = (*pg).to_string();
+                d.max_concurrent = 4;
+                nodes.push(d);
+            }
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        let providers = ["officeace"];
+        let mut req = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 2_000,
+        };
+
+        // Hold 18 concurrent leases simultaneously -> must distribute evenly across all 3 proxies
+        let mut held = Vec::with_capacity(18);
+        for step in 0..18 {
+            req.now_ms = 2_000 + step * 10;
+            let (_dec, lease) = scheduler.schedule(&req).expect("concurrent pick");
+            held.push(lease);
+        }
+        let mid = scheduler.probe_summary(2_500);
+        let oa_mid = mid.providers.iter().find(|p| p.provider == "officeace").unwrap();
+        assert_eq!(oa_mid.proxy_groups.len(), 3);
+        for pg in &oa_mid.proxy_groups {
+            assert!(
+                pg.inflight >= 4 && pg.inflight <= 8,
+                "expected balanced inflight around 6 on {}, got {}",
+                pg.proxy_group,
+                pg.inflight
+            );
+        }
+        drop(held);
+
+        // Sequential traffic over 120 requests keeps 60s window balanced across all 3 equal proxies
+        for step in 0..102 {
+            req.now_ms = 3_000 + step * 100;
+            let (_dec, lease) = scheduler.schedule(&req).expect("sequential pick");
+            drop(lease);
+        }
+        let end = scheduler.probe_summary(15_000);
+        let oa_end = end.providers.iter().find(|p| p.provider == "officeace").unwrap();
+        assert_eq!(oa_end.inflight, 0);
+        for pg in &oa_end.proxy_groups {
+            assert_eq!(pg.inflight, 0);
+            assert!(
+                pg.total_dispatched >= 25 && pg.total_dispatched <= 55,
+                "expected proportional dispatches (~40) on {}, got {}",
+                pg.proxy_group,
+                pg.total_dispatched
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_dispersion_respects_asymmetric_proxy_capacity() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        for i in 0..10 {
+            let mut d = NodeDescriptor::new(format!("sm-{i:02}"), "officeace");
+            d.proxy_group = "px-small".into();
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        for i in 0..50 {
+            let mut d = NodeDescriptor::new(format!("lg-{i:02}"), "officeace");
+            d.proxy_group = "px-large".into();
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        let providers = ["officeace"];
+        let mut req = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 2_000,
+        };
+        for step in 0..120 {
+            req.now_ms = 2_000 + step * 100;
+            let (_dec, lease) = scheduler.schedule(&req).expect("asymmetric pick");
+            drop(lease);
+        }
+        let sum = scheduler.probe_summary(15_000);
+        let oa = sum.providers.iter().find(|p| p.provider == "officeace").unwrap();
+        let small = oa.proxy_groups.iter().find(|g| g.proxy_group == "px-small").unwrap();
+        let large = oa.proxy_groups.iter().find(|g| g.proxy_group == "px-large").unwrap();
+        assert_eq!(small.routable_nodes, 10);
+        assert_eq!(large.routable_nodes, 50);
+        // 10 vs 50 accounts (~16.7% share for small proxy, NOT forced to 50/50!)
+        assert!(
+            small.total_dispatched >= 8 && small.total_dispatched <= 36,
+            "expected px-small (~16.7% share -> ~20/120) to stay proportional, got small={} large={}",
+            small.total_dispatched,
+            large.total_dispatched
+        );
+        assert!(large.total_dispatched > small.total_dispatched * 2);
+    }
+
+    #[test]
+    fn proxy_dispersion_preserves_sticky_and_is_neutral_for_single_proxy() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        for i in 0..6 {
+            let mut d = NodeDescriptor::new(format!("hot-{i}"), "officeace");
+            d.proxy_group = "px-hot".into();
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        for i in 0..6 {
+            let mut d = NodeDescriptor::new(format!("cold-{i}"), "officeace");
+            d.proxy_group = "px-cold".into();
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        for i in 0..4 {
+            let mut d = NodeDescriptor::new(format!("lm-{i}"), "loomy");
+            d.proxy_group = "direct".into();
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "hot-0".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: "ctx:sticky-px".into(),
+            sticky_ttl_ms: 300_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(1_000),
+                total_ms: 2_000,
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+
+        // Heat up px-hot with non-sticky requests from other slots
+        let oa_providers = ["officeace"];
+        let mut leases = Vec::new();
+        for i in 1..6 {
+            let req_pinned = ScheduleRequest {
+                model: "deepseek-v4.1-flash",
+                allowed_providers: &oa_providers,
+                sticky_key: "",
+                sticky_ttl_ms: 0,
+                excluded_node_ids: &[],
+                route_excluded_ids: None,
+                route_allowed_ids: None,
+                pinned_node_id: Some(&format!("hot-{i}")),
+                attempt_index: 0,
+                now_ms: 3_000 + i * 10,
+            };
+            let (_d, l) = scheduler.schedule(&req_pinned).unwrap();
+            leases.push(l);
+        }
+
+        // Sticky session MUST still land on hot-0 even while px-hot has high inflight & recent load
+        let req_sticky = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &oa_providers,
+            sticky_key: "ctx:sticky-px",
+            sticky_ttl_ms: 300_000,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 3_500,
+        };
+        let (dec_sticky, lease_sticky) = scheduler.schedule(&req_sticky).unwrap();
+        assert!(dec_sticky.sticky_hit);
+        assert_eq!(dec_sticky.node_id, "hot-0");
+        drop(lease_sticky);
+        drop(leases);
+
+        // Single-proxy provider loomy still spreads normally and reports its proxy group accurately
+        let lm_providers = ["loomy"];
+        let req_lm = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &lm_providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 4_000,
+        };
+        for _ in 0..8 {
+            let (_d, l) = scheduler.schedule(&req_lm).unwrap();
+            drop(l);
+        }
+
+        let summary = scheduler.probe_summary(4_500);
+        assert_eq!(summary.total_inflight, 0);
+        let oa = summary.providers.iter().find(|p| p.provider == "officeace").unwrap();
+        assert!(oa.proxy_groups.iter().all(|g| g.inflight == 0));
+        let lm = summary.providers.iter().find(|p| p.provider == "loomy").unwrap();
+        assert_eq!(lm.proxy_groups.len(), 1);
+        assert_eq!(lm.proxy_groups[0].proxy_group, "direct");
+        assert_eq!(lm.proxy_groups[0].routable_nodes, 4);
+        assert_eq!(lm.proxy_groups[0].total_dispatched, 8);
     }
 }

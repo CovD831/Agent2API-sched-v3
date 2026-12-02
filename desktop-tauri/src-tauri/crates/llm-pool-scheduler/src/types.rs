@@ -84,6 +84,12 @@ pub struct NodeRuntimeView<'a> {
     pub total_dispatched: u64,
     /// Whether this slot's egress proxy group is currently experiencing a WaveGuard surge.
     pub proxy_wave_degraded: bool,
+    /// Current live in-flight lease count on `(provider, proxy_group)`.
+    pub proxy_group_inflight: u32,
+    /// Smooth 60-second sliding-window dispatch count on `(provider, proxy_group)`.
+    pub proxy_group_recent_dispatches: f64,
+    /// Share of grouped routable capacity held by `(provider, proxy_group)` in `(0.0, 1.0]`.
+    pub proxy_group_capacity_share: f64,
 }
 
 /// Provider/channel aggregate runtime view passed to [`crate::policy::SchedulingPolicy`].
@@ -95,6 +101,12 @@ pub struct ProviderRuntimeView {
     pub total_nodes: u32,
     pub wave_degraded: bool,
     pub provider_ewma_ttft_ms: f64,
+    /// Number of distinct non-empty `proxy_group`s routable in this provider.
+    pub proxy_group_count: u32,
+    /// Aggregate in-flight count across grouped accounts in this provider.
+    pub proxy_total_inflight: u32,
+    /// Aggregate 60-second sliding-window dispatches across grouped accounts in this provider.
+    pub proxy_total_recent_dispatches: f64,
 }
 
 /// Per-request scheduling query.
@@ -242,6 +254,17 @@ pub enum HostAction {
     },
 }
 
+/// Per-egress-proxy real-time telemetry summary within a provider.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProxyGroupProbeSummary {
+    pub proxy_group: String,
+    pub routable_nodes: usize,
+    pub inflight: u32,
+    pub recent_dispatches_60s: f64,
+    pub total_dispatched: u64,
+    pub wave_degraded: bool,
+}
+
 /// Per-provider real-time macro telemetry snapshot for live monitoring & Phase-2 thesis analysis.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderProbeSummary {
@@ -263,6 +286,8 @@ pub struct ProviderProbeSummary {
     pub health_temp_backoff: usize,
     pub health_probation: usize,
     pub health_quarantined: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_groups: Vec<ProxyGroupProbeSummary>,
 }
 
 /// Global scheduler pool snapshot returned by `GET /api/routing/scheduler`.

@@ -231,12 +231,12 @@ impl GatewayScheduler {
                 .get("upstreamCooldownUntil")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let proxy_group = acc
-                .pointer("/proxy/label")
-                .or_else(|| acc.pointer("/proxy/host"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let proxy_acc = snapshot
+                .public_by_id
+                .get(id)
+                .map(Arc::as_ref)
+                .unwrap_or(acc);
+            let proxy_group = extract_proxy_group(proxy_acc);
             let priority_tier = provider_rank.get(provider).copied().unwrap_or(0);
 
             let (rem_quota, total_quota, quota_cfg) = extract_quota_params(provider, id, acc, &balance_facts);
@@ -276,6 +276,51 @@ impl GatewayScheduler {
         self.synced_catalog_gen.store(gen, Ordering::Release);
         self.last_sync_ms.store(now_ms, Ordering::Release);
     }
+}
+
+fn extract_proxy_group(acc: &Value) -> String {
+    let source = acc
+        .pointer("/proxy/source")
+        .or_else(|| acc.pointer("/proxy/config/source"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if source == "direct" {
+        return "direct".to_string();
+    }
+    let has_error = acc
+        .pointer("/proxy/error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty());
+    if !has_error {
+        if let Some(label) = acc
+            .pointer("/proxy/label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "直连" && *s != "解析失败")
+        {
+            return label.to_string();
+        }
+    }
+    if let Some(proxy_id) = acc
+        .pointer("/proxy/config/proxyId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return proxy_id.to_string();
+    }
+    if !has_error {
+        if let Some(host) = acc
+            .pointer("/proxy/host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return host.to_string();
+        }
+    }
+    "direct".to_string()
 }
 
 fn extract_quota_params(
@@ -458,6 +503,18 @@ fn try_select_fast_inner(
         &daily_capped,
         now,
     );
+    let rhythm_blocked = if super::account_rhythm::current_config(now).is_active() {
+        let mut rhythm_base = daily_capped.clone();
+        rhythm_base.extend(sleeping.iter().cloned());
+        super::account_rhythm::blocked_account_ids_for_providers(
+            &snapshot,
+            &active_providers,
+            &rhythm_base,
+            now,
+        )
+    } else {
+        std::collections::HashSet::new()
+    };
     let raccoon_blocked = super::raccoon_guard_state::blocked_account_ids_for_providers(
         &snapshot,
         &active_providers,
@@ -471,6 +528,7 @@ fn try_select_fast_inner(
     let merged_route_excluded: Option<std::collections::HashSet<String>> =
         if daily_capped.is_empty()
             && sleeping.is_empty()
+            && rhythm_blocked.is_empty()
             && raccoon_blocked.is_empty()
             && rate_capped.is_empty()
         {
@@ -483,6 +541,7 @@ fn try_select_fast_inner(
                 .unwrap_or_default();
             merged.extend(daily_capped.iter().cloned());
             merged.extend(sleeping.iter().cloned());
+            merged.extend(rhythm_blocked.iter().cloned());
             merged.extend(raccoon_blocked.iter().cloned());
             merged.extend(rate_capped.iter().cloned());
             Some(merged)
@@ -620,6 +679,8 @@ fn try_select_fast_inner(
                     local_excluded.push(decision.node_id);
                     continue;
                 };
+
+                super::account_rhythm::note_dispatch(&decision.provider, &decision.node_id, now);
 
                 // Keep legacy StickySessions UI panel mirrored on hit/bind without O(M) scan overhead
                 let mut dec_json = json!({
@@ -1239,6 +1300,120 @@ mod tests {
                 )
                 .expect("legacy fallback should skip cooled oa1 and pick oa2");
                 assert_eq!(picked.account_id.as_deref(), Some(oa2.as_str()));
+            },
+        );
+    }
+
+    #[test]
+    fn extract_proxy_group_reads_public_snapshot_even_when_route_snapshot_strips_label() {
+        use super::extract_proxy_group;
+        use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+        use crate::server::core::account_store::AccountStore;
+        use crate::server::core::auth::AuthService;
+        use crate::server::core::upstream::UpstreamService;
+        use crate::server::db::Db;
+        use serde_json::json;
+
+        assert_eq!(
+            extract_proxy_group(&json!({
+                "proxy": {
+                    "source": "pool",
+                    "label": "codearts-jp",
+                    "host": "10.0.0.2",
+                    "error": null,
+                    "config": { "source": "pool", "proxyId": "px_123" }
+                }
+            })),
+            "codearts-jp"
+        );
+        assert_eq!(
+            extract_proxy_group(&json!({
+                "proxy": {
+                    "source": "pool",
+                    "label": "解析失败",
+                    "error": "missing",
+                    "config": { "source": "pool", "proxyId": "px_fallback" }
+                }
+            })),
+            "px_fallback"
+        );
+        assert_eq!(
+            extract_proxy_group(&json!({ "proxy": { "source": "direct", "label": "直连" } })),
+            "direct"
+        );
+        assert_eq!(extract_proxy_group(&json!({})), "direct");
+
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::extract_proxy_group_reads_public_snapshot_even_when_route_snapshot_strips_label"
+            ),
+            || {
+                let _vis = TestVisibleProvidersGuard::allow(&["officeace"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("sched-proxy-extract.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+
+                let a1 = store
+                    .plugin_upsert_account(
+                        "oa-px1",
+                        "officeace",
+                        "oa-px1",
+                        &json!({ "uid": "oa-px1", "accessToken": "at-1" }),
+                        &json!({}),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let a2 = store
+                    .plugin_upsert_account(
+                        "oa-px2",
+                        "officeace",
+                        "oa-px2",
+                        &json!({ "uid": "oa-px2", "accessToken": "at-2" }),
+                        &json!({}),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+
+                store
+                    .update_account(
+                        &a1,
+                        &json!({
+                            "proxy": {
+                                "source": "custom",
+                                "protocol": "http",
+                                "host": "127.0.0.1",
+                                "port": 18080,
+                                "label": "px-edge-a"
+                            }
+                        }),
+                    )
+                    .unwrap();
+                store
+                    .update_account(&a2, &json!({ "proxy": { "source": "direct" } }))
+                    .unwrap();
+
+                let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+                let probe = service.scheduler_probe(crate::server::logging::now_ms());
+                let oa = probe["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["provider"].as_str() == Some("officeace"))
+                    .unwrap();
+                let groups: Vec<&str> = oa["proxy_groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|g| g["proxy_group"].as_str())
+                    .collect();
+                assert_eq!(groups, vec!["direct", "px-edge-a"]);
             },
         );
     }

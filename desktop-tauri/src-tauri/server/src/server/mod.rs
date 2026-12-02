@@ -409,6 +409,8 @@ impl ServerState {
         core::upstream::officeace_share_regulator::install(db.clone());
         // 确定性队列作息轮班（默认关闭，由 kv.accountSleepShift 5s TTL 热读门控）。
         core::upstream::account_sleep_shift::install(db.clone());
+        // 全渠道单号拟人化使用节律（默认关闭，由 kv.accountUsageRhythm 5s TTL 热读门控）。
+        core::upstream::account_rhythm::install(db.clone());
         // 出网代理池（「网络代理」页维护的命名代理；账号按 id 引用它们）：
         // 与任务状态同为「kv 固定键 + 整份读写」的形态，把同一个 `Db` 传进去。
         // 它不参与启动预热，位置只要求早于任何一次 `/api/proxies/pool*` 请求。

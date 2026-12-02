@@ -53,6 +53,8 @@ pub struct HysteresisPolicyConfig {
     pub probation_penalty: f64,
     /// Penalty added when provider WaveGuard is degraded (default `1.5`).
     pub wave_degraded_penalty: f64,
+    /// Weight on capacity-proportional egress proxy dispersion across in-flight & 60s dispatch rate (default `0.45`).
+    pub proxy_dispersion_weight: f64,
     /// Default per-attempt TTFT rescue deadline in ms when provider has no custom override (default `22_000`).
     pub default_ttft_deadline_ms: u64,
     /// Per-provider base TTFT rescue deadlines in ms (e.g. fast channels `12_000`, deep-thinking channels `28_000`).
@@ -77,6 +79,7 @@ impl Default for HysteresisPolicyConfig {
             sticky_affinity_bonus: 2.5,
             probation_penalty: 0.35,
             wave_degraded_penalty: 1.5,
+            proxy_dispersion_weight: 0.45,
             default_ttft_deadline_ms: 30_000,
             provider_ttft_deadlines_ms: map,
         }
@@ -159,6 +162,22 @@ impl SchedulingPolicy for HysteresisLoadBalancePolicy {
         }
         if is_sticky_hit {
             cost -= self.config.sticky_affinity_bonus;
+        } else if self.config.proxy_dispersion_weight > 0.0
+            && provider.proxy_group_count >= 2
+            && !node.proxy_group.is_empty()
+            && node.proxy_group_capacity_share > 0.0
+        {
+            let expected_inflight =
+                (provider.proxy_total_inflight as f64 * node.proxy_group_capacity_share).max(1.0);
+            let expected_recent = (provider.proxy_total_recent_dispatches
+                * node.proxy_group_capacity_share)
+                .max(1.0);
+            let inflight_excess =
+                (node.proxy_group_inflight as f64 / expected_inflight - 1.0).clamp(-0.5, 2.5);
+            let recent_excess =
+                (node.proxy_group_recent_dispatches / expected_recent - 1.0).clamp(-0.5, 2.5);
+            cost +=
+                self.config.proxy_dispersion_weight * (0.5 * inflight_excess + 0.5 * recent_excess);
         }
         Some(cost)
     }

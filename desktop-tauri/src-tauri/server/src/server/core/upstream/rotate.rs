@@ -326,6 +326,27 @@ pub(super) fn select_target_account_sync(
             })
             .collect()
     };
+    // 全渠道拟人化使用节律：避开达到滚动小时天花板 / 休息窗 / 最小间距抖动的账号，安全底线已在模块内保障。
+    let rhythm_blocked_ids = if pinned.is_none()
+        && super::account_rhythm::current_config(now).is_active()
+    {
+        let mut rhythm_base = daily_capped_ids.clone();
+        rhythm_base.extend(sleeping_ids.iter().cloned());
+        super::account_rhythm::blocked_attempt_keys(&candidates, &rhythm_base, now)
+    } else {
+        std::collections::HashSet::new()
+    };
+    let candidates: Vec<Value> = if rhythm_blocked_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                !rhythm_blocked_ids
+                    .contains(&crate::server::core::routing_groups::attempt_key(account))
+            })
+            .collect()
+    };
     // ── 策略与运行期状态快照（route_state.rs 的那份内存，读不改写）────
     // 粘性查找在这里顺手续了最近使用时刻 —— 「auto 档 5 分钟没往来就放手」
     // 的计时由它维持。
@@ -381,20 +402,21 @@ pub(super) fn select_target_account_sync(
     // 同一时机、按同一候选全集算出，下面两次 plan_route 共用一份。
     let rate_capped = super::account_health::rate_capped_ids(&accounts, now);
     let urgency = super::account_health::urgency_map(&accounts, now);
-    let active_accounts: std::borrow::Cow<'_, [Value]> = if sleeping_ids.is_empty() {
-        std::borrow::Cow::Borrowed(&accounts)
-    } else {
-        std::borrow::Cow::Owned(
-            accounts
-                .iter()
-                .filter(|account| {
-                    !sleeping_ids
-                        .contains(&crate::server::core::routing_groups::attempt_key(account))
-                })
-                .cloned()
-                .collect(),
-        )
-    };
+    let active_accounts: std::borrow::Cow<'_, [Value]> =
+        if sleeping_ids.is_empty() && rhythm_blocked_ids.is_empty() {
+            std::borrow::Cow::Borrowed(&accounts)
+        } else {
+            std::borrow::Cow::Owned(
+                accounts
+                    .iter()
+                    .filter(|account| {
+                        let key = crate::server::core::routing_groups::attempt_key(account);
+                        !sleeping_ids.contains(&key) && !rhythm_blocked_ids.contains(&key)
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
     let mut plan = routing::plan_route(
         &active_accounts, keys, &counts, tried_ids, now,
         &routing::PlanMeta {
@@ -449,6 +471,13 @@ pub(super) fn select_target_account_sync(
     let mut excluded: Vec<String> = tried_ids.to_vec();
     for entry in &plan.ordered {
         if let Some(picked_session) = service.store.get_session_by_id(&entry.id) {
+            if pinned.is_none() {
+                super::account_rhythm::note_dispatch(
+                    routing::provider_of(&entry.account),
+                    &entry.id,
+                    now,
+                );
+            }
             return Ok(with_proxy_notice(
                 entry.account.clone(),
                 picked_session.proxy,
@@ -480,6 +509,11 @@ pub(super) fn select_target_account_sync(
         if !sleeping_ids.is_empty() && enabled_total > 0 {
             return Err(super::account_sleep_shift::sleep_shift_error(
                 sleeping_ids.len(),
+            ));
+        }
+        if !rhythm_blocked_ids.is_empty() && enabled_total > 0 {
+            return Err(super::account_rhythm::rhythm_paced_error(
+                rhythm_blocked_ids.len(),
             ));
         }
         if !balance_blocked_ids.is_empty() && enabled_total > 0 {
@@ -536,6 +570,13 @@ pub(super) fn select_target_account_sync(
     if let Some(account) = best_effort {
         if let Some(id) = routing::account_id(&account).map(str::to_string) {
             if let Some(entry) = service.store.get_session_by_id(&id) {
+                if pinned.is_none() {
+                    super::account_rhythm::note_dispatch(
+                        routing::provider_of(&account),
+                        &id,
+                        now,
+                    );
+                }
                 return Ok(with_proxy_notice(
                     account,
                     entry.proxy,
@@ -576,6 +617,11 @@ pub(super) fn select_target_account_sync(
     if !sleeping_ids.is_empty() {
         return Err(super::account_sleep_shift::sleep_shift_error(
             sleeping_ids.len(),
+        ));
+    }
+    if !rhythm_blocked_ids.is_empty() {
+        return Err(super::account_rhythm::rhythm_paced_error(
+            rhythm_blocked_ids.len(),
         ));
     }
     decision["picked"] = Value::String(String::new());
@@ -932,19 +978,30 @@ pub(super) fn pick_next_account(
     } else {
         std::collections::HashSet::new()
     };
-    let plan_candidates: std::borrow::Cow<'_, [Value]> = if sleeping.is_empty() {
-        std::borrow::Cow::Borrowed(&candidates)
+    let rhythm_blocked = if pinned.is_none()
+        && super::account_rhythm::current_config(now).is_active()
+    {
+        let mut rhythm_base = daily_capped.clone();
+        rhythm_base.extend(sleeping.iter().cloned());
+        super::account_rhythm::blocked_attempt_keys(&candidates, &rhythm_base, now)
     } else {
-        std::borrow::Cow::Owned(
-            candidates
-                .iter()
-                .filter(|account| {
-                    !sleeping.contains(&crate::server::core::routing_groups::attempt_key(account))
-                })
-                .cloned()
-                .collect(),
-        )
+        std::collections::HashSet::new()
     };
+    let plan_candidates: std::borrow::Cow<'_, [Value]> =
+        if sleeping.is_empty() && rhythm_blocked.is_empty() {
+            std::borrow::Cow::Borrowed(&candidates)
+        } else {
+            std::borrow::Cow::Owned(
+                candidates
+                    .iter()
+                    .filter(|account| {
+                        let key = crate::server::core::routing_groups::attempt_key(account);
+                        !sleeping.contains(&key) && !rhythm_blocked.contains(&key)
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
     let urgency = super::account_health::urgency_map(&candidates, now);
     let meta = routing::PlanMeta {
         strategy: settings.strategy,
