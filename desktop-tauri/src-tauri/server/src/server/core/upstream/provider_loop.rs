@@ -646,52 +646,6 @@ pub(super) async fn forward_with_providers(
     // 错误，所以返回 Result）。
     let candidates = filter_by_key_scope(candidates, ctx.key_scope, &model)?;
     let candidates = super::native_payload::filter_candidates(&ctx, candidates)?;
-    let now_ms = logging::now_ms();
-    let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, &ctx.body);
-    let sticky_ttl_ms = ctx.routing.settings.sticky.ttl_ms().unwrap_or(0);
-    let sticky_provider = if !conv_key.is_empty() && sticky_ttl_ms > 0 {
-        service
-            .scheduler
-            .inner
-            .sticky_provider_for(&conv_key, &model, now_ms)
-    } else {
-        None
-    };
-    // ── 小浣熊份额闸门（调度加固 R3 + Wave 2 止新不断老）──────
-    // 仅新会话/无 sticky 或非 raccoon sticky 命中时从候选链摘除 raccoon；
-    // 已有 raccoon Sticky 会话继续放行并在选路内层对该会话仅开放已绑定节点。
-    let candidates = if candidates.len() > 1
-        && candidates.iter().any(|provider| provider == "raccoon")
-        && !super::raccoon_guard_state::share_allows_group(now_ms)
-    {
-        if sticky_provider.as_deref() == Some("raccoon") {
-            logging::verbose(
-                "[RaccoonGuard]",
-                &format!(
-                    "模型 {model} 本轮 raccoon 份额已达上限，为已有 Sticky 会话放行收敛（止新不断老）"
-                ),
-            );
-            candidates
-        } else {
-            logging::verbose(
-                "[RaccoonGuard]",
-                &format!("模型 {model} 本轮 raccoon 份额已达上限，候选链摘除 raccoon（份额闸门）"),
-            );
-            candidates
-                .into_iter()
-                .filter(|provider| provider != "raccoon")
-                .collect::<Vec<_>>()
-        }
-    } else {
-        candidates
-    };
-    // ── 果办（officeace）滚动窗口占比调节器（U2 + Sticky 止新不断老）──
-    let candidates = super::officeace_share_regulator::filter_providers_with_sticky(
-        &model,
-        candidates,
-        sticky_provider.as_deref(),
-        now_ms,
-    )?;
     // 候选链已是 id 空间（`route_for_forward` 的返回值，见 router 的模块头）：
     // 内置家与自定义家的 id 同列，自定义 id 直接透传给选路与分派。
     let provider_ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
