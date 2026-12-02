@@ -256,6 +256,14 @@ pub enum HostAction {
         proxy_group: String,
         recent_failures: usize,
     },
+    /// Per-(provider, model) channel circuit breaker or soft-demote state changed.
+    ChannelStateChanged {
+        provider: String,
+        model: String,
+        from_state: String,
+        to_state: String,
+        reason: String,
+    },
 }
 
 /// Per-egress-proxy real-time telemetry summary within a provider.
@@ -294,6 +302,26 @@ pub struct ProviderProbeSummary {
     pub proxy_groups: Vec<ProxyGroupProbeSummary>,
 }
 
+/// Per-(provider, model) real-time channel circuit breaker & health snapshot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChannelHealthProbeSummary {
+    pub provider: String,
+    pub model: String,
+    pub state: String,
+    pub reason: String,
+    pub open_until_ms: i64,
+    pub demote_until_ms: i64,
+    pub trip_streak: u32,
+    pub outage_samples_60s: usize,
+    pub outage_fail_pct_60s: f64,
+    pub ttft_samples_3m: usize,
+    pub p90_ttft_ms: u64,
+    pub ewma_ttft_ms: f64,
+    pub slow_15s_pct: f64,
+    pub sticky_cache_samples_10m: usize,
+    pub sticky_cache_pct_10m: f64,
+}
+
 /// Global scheduler pool snapshot returned by `GET /api/routing/scheduler`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PoolProbeSummary {
@@ -304,4 +332,6 @@ pub struct PoolProbeSummary {
     pub total_dispatched: u64,
     pub active_sticky_sessions: usize,
     pub providers: Vec<ProviderProbeSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelHealthProbeSummary>,
 }

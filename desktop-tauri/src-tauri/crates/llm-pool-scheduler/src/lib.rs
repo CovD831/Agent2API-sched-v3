@@ -12,6 +12,7 @@
 //! - **5-State Health FSM + Per-Attempt TTFT Rescue + Channel WaveGuard**: Isolates slow or dead accounts
 //!   without mass-disabling pools during upstream or proxy outages.
 
+pub mod channel_health;
 pub mod health;
 pub mod hysteresis;
 pub mod policy;
@@ -23,6 +24,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+pub use channel_health::{
+    ChannelDisposition, ChannelHealthConfig, ChannelHealthController, ChannelTransition,
+    DemoteReason,
+};
 pub use health::{HealthConfig, HealthState, WaveGuard};
 pub use hysteresis::{QuotaBand, QuotaHysteresisConfig};
 pub use policy::{
@@ -31,8 +36,8 @@ pub use policy::{
 };
 pub use sticky::{build_isolated_sticky_key, ShardedStickyTable};
 pub use types::{
-    AttemptFeedback, AttemptFeedbackKind, DecisionTelemetry, HostAction, NodeDescriptor,
-    NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView,
+    AttemptFeedback, AttemptFeedbackKind, ChannelHealthProbeSummary, DecisionTelemetry, HostAction,
+    NodeDescriptor, NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView,
     ProxyGroupProbeSummary, RejectReason, ScheduleDecision, ScheduleRequest, SlotId,
 };
 
@@ -316,6 +321,7 @@ impl Drop for ConcurrencyLease {
 pub struct SchedulerConfig {
     pub quota: QuotaHysteresisConfig,
     pub health: HealthConfig,
+    pub channel_health: ChannelHealthConfig,
     pub sticky_capacity: usize,
     /// Step size $\eta \ge 0$ for online dual shadow price pacing (`0.01` default).
     pub dual_step_size: f64,
@@ -326,6 +332,7 @@ pub struct Scheduler<P: SchedulingPolicy = HysteresisLoadBalancePolicy> {
     arena: RwLock<ArenaIndex>,
     sticky: ShardedStickyTable,
     wave_guard: WaveGuard,
+    channel_health: ChannelHealthController,
     proxy_counters: RwLock<HashMap<(String, String), Arc<ProxyGroupCounter>>>,
     provider_ttft: RwLock<HashMap<String, f64>>,
     policy: RwLock<P>,
@@ -340,6 +347,7 @@ impl Default for Scheduler<HysteresisLoadBalancePolicy> {
             SchedulerConfig {
                 quota: QuotaHysteresisConfig::default(),
                 health: HealthConfig::default(),
+                channel_health: ChannelHealthConfig::default(),
                 sticky_capacity: 131_072,
                 dual_step_size: 0.01,
             },
@@ -354,16 +362,22 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
         config.quota = config.quota.sanitized();
         let sticky = ShardedStickyTable::with_capacity(config.sticky_capacity);
+        let channel_health = ChannelHealthController::new(config.channel_health.clone());
         Self {
             arena: RwLock::new(ArenaIndex::default()),
             sticky,
             wave_guard: WaveGuard::new(),
+            channel_health,
             proxy_counters: RwLock::new(HashMap::new()),
             provider_ttft: RwLock::new(HashMap::new()),
             policy: RwLock::new(policy),
             config: RwLock::new(config),
             rr_cursor: AtomicU64::new(0),
         }
+    }
+
+    pub fn channel_health(&self) -> &ChannelHealthController {
+        &self.channel_health
     }
 
     /// Incrementally synchronizes the node registry while preserving live in-flight counts,
@@ -576,6 +590,12 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         if !meta.is_routable_static(now_ms) {
             return None;
         }
+        if self
+            .channel_health
+            .is_open_or_half_open(&meta.provider, model, now_ms)
+        {
+            return None;
+        }
         Some(meta.provider.clone())
     }
 
@@ -601,7 +621,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 return Err(RejectReason::PinnedMismatch);
             }
             let (view, prov_view, proxy_counter) =
-                self.snapshot_slot_views(&arena, slot, &meta, req.now_ms, &cfg.health);
+                self.snapshot_slot_views(&arena, slot, &meta, req.model, req.now_ms, &cfg.health);
             let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
             let Some((inflight_after, lease)) = try_acquire_with_proxy(
                 slot,
@@ -617,7 +637,47 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             return Ok((dec, lease));
         }
 
-        // 1. O(1) Sticky fast path (preserves prompt cache even in `DrainOnly` band!)
+        // Precompute per-(provider, model) channel circuit & soft-demote dispositions.
+        let all_prov_refs: Vec<&str>;
+        let effective_providers: &[&str] = if req.allowed_providers.is_empty() {
+            all_prov_refs = arena
+                .by_provider_tiers
+                .keys()
+                .map(|s| s.as_str())
+                .collect();
+            &all_prov_refs
+        } else {
+            req.allowed_providers
+        };
+        let channel_evals =
+            self.channel_health
+                .evaluate_providers(effective_providers, req.model, req.now_ms);
+        let has_non_open_backup = effective_providers.iter().any(|p| {
+            arena
+                .by_provider_tiers
+                .get(*p)
+                .is_some_and(|m| !m.is_empty())
+                && !matches!(
+                    channel_evals.get(*p),
+                    Some(ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate)
+                )
+        });
+        let has_non_severe_backup = effective_providers.iter().any(|p| {
+            arena
+                .by_provider_tiers
+                .get(*p)
+                .is_some_and(|m| !m.is_empty())
+                && !matches!(
+                    channel_evals.get(*p),
+                    Some(
+                        ChannelDisposition::Open
+                            | ChannelDisposition::HalfOpenProbeCandidate
+                            | ChannelDisposition::SevereSlow
+                    )
+                )
+        });
+
+        // 1. O(1) Sticky fast path (preserves prompt cache on Healthy / DrainOnly / SoftDemoted!)
         let mut sticky_migrated = false;
         if !req.sticky_key.is_empty() && req.sticky_ttl_ms > 0 && req.excluded_node_ids.is_empty() {
             if let Some((sticky_slot_id, _)) =
@@ -639,10 +699,30 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 req.now_ms,
                                 &cfg.health,
                             );
-                            if !model_cooling && !slow_degraded {
-                                let (view, prov_view, proxy_counter) =
-                                    self.snapshot_slot_views(&arena, slot, &meta, req.now_ms, &cfg.health);
-                                if let Some(score) = policy.evaluate_cost(&view, &prov_view, req, true) {
+                            let ch_disp = channel_evals
+                                .get(meta.provider.as_str())
+                                .copied()
+                                .unwrap_or(ChannelDisposition::Healthy);
+                            let channel_blocks_sticky = match ch_disp {
+                                ChannelDisposition::Open => has_non_open_backup,
+                                ChannelDisposition::HalfOpenProbeCandidate => has_non_open_backup,
+                                ChannelDisposition::SevereSlow => has_non_severe_backup,
+                                ChannelDisposition::SoftDemoted(_) | ChannelDisposition::Healthy => {
+                                    false
+                                }
+                            };
+                            if !model_cooling && !slow_degraded && !channel_blocks_sticky {
+                                let (view, prov_view, proxy_counter) = self.snapshot_slot_views(
+                                    &arena,
+                                    slot,
+                                    &meta,
+                                    req.model,
+                                    req.now_ms,
+                                    &cfg.health,
+                                );
+                                if let Some(score) =
+                                    policy.evaluate_cost(&view, &prov_view, req, true)
+                                {
                                     let is_prob = matches!(view.health, HealthState::Probation);
                                     if let Some((inflight_after, lease)) = try_acquire_with_proxy(
                                         slot,
@@ -659,14 +739,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                         let mut dec = build_decision(
                                             slot, &view, deadline, true, false, score, 1, 1,
                                         );
-                                        dec.telemetry.inflight_at_pick = inflight_after.saturating_sub(1);
+                                        dec.telemetry.inflight_at_pick =
+                                            inflight_after.saturating_sub(1);
                                         return Ok((dec, lease));
                                     }
                                 }
                             }
                         }
                     }
-                    // Bound sticky account is busy, cooling, quarantined, or quota-exhausted -> migrate cleanly
+                    // Bound sticky account is busy, cooling, quarantined, Open, or quota-exhausted -> migrate cleanly
                     sticky_migrated = true;
                 }
             }
@@ -681,7 +762,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
         // Collect distinct priority tiers across allowed providers in ascending order
         let mut tiers: Vec<i32> = Vec::with_capacity(4);
-        for &prov in req.allowed_providers {
+        for &prov in effective_providers {
             if let Some(tier_map) = arena.by_provider_tiers.get(prov) {
                 for &tier in tier_map.keys() {
                     if !tiers.contains(&tier) {
@@ -694,12 +775,12 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
         // Precompute lightweight provider & per-proxy-group views once for the allowed providers
         let mut prov_proxy_snaps: HashMap<&str, ProviderProxySnapshot> =
-            HashMap::with_capacity(req.allowed_providers.len());
+            HashMap::with_capacity(effective_providers.len());
         let mut prov_views: HashMap<&str, ProviderRuntimeView> =
-            HashMap::with_capacity(req.allowed_providers.len());
+            HashMap::with_capacity(effective_providers.len());
         let mut slow_degraded_map: HashMap<&str, bool> =
-            HashMap::with_capacity(req.allowed_providers.len());
-        for &prov in req.allowed_providers {
+            HashMap::with_capacity(effective_providers.len());
+        for &prov in effective_providers {
             let is_slow = self
                 .wave_guard
                 .is_provider_slow_degraded(prov, req.now_ms, &cfg.health);
@@ -713,7 +794,10 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         .wave_guard
                         .is_provider_degraded(prov, req.now_ms, &cfg.health)
                         || is_slow,
-                    provider_ewma_ttft_ms: self.get_provider_ttft(prov),
+                    provider_ewma_ttft_ms: self
+                        .channel_health
+                        .model_ewma_ttft(prov, req.model)
+                        .unwrap_or_else(|| self.get_provider_ttft(prov)),
                     proxy_group_count: p_snap.group_count,
                     proxy_total_inflight: p_snap.total_inflight,
                     proxy_total_recent_dispatches: p_snap.total_recent_60s,
@@ -723,43 +807,47 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             prov_proxy_snaps.insert(prov, p_snap);
         }
 
-        let mut drain_fallback: Option<(
-            f64,
-            Arc<NodeSlot>,
-            u32,
-            bool,
-            Option<Arc<ProxyGroupCounter>>,
-            DecisionTelemetry,
-        )> = None;
-        let mut slow_wave_fallback: Option<(
-            f64,
-            Arc<NodeSlot>,
-            u32,
-            bool,
-            Option<Arc<ProxyGroupCounter>>,
-            DecisionTelemetry,
-        )> = None;
-        let mut soft_cooldown_fallback: Option<(
-            i64,
-            Arc<NodeSlot>,
-            u32,
-            Option<Arc<ProxyGroupCounter>>,
-            DecisionTelemetry,
-        )> = None;
+        let mut soft_demoted_fallback: Option<(f64, PickCandidate)> = None;
+        let mut drain_fallback: Option<(f64, PickCandidate)> = None;
+        let mut slow_wave_fallback: Option<(f64, PickCandidate)> = None;
+        let mut soft_cooldown_fallback: Option<(i64, PickCandidate)> = None;
+        let mut open_channel_fallback: Option<(f64, PickCandidate)> = None;
 
         for tier in tiers {
             // Gather slice references for this tier across allowed providers without cloning Accounts
-            let mut tier_slices: Vec<&[SlotId]> = Vec::with_capacity(req.allowed_providers.len());
+            let mut tier_slices: Vec<&[SlotId]> = Vec::with_capacity(effective_providers.len());
+            let mut tier_all_open = true;
+            let mut tier_all_soft_or_open = true;
             let mut total_in_tier = 0usize;
-            for &prov in req.allowed_providers {
+            for &prov in effective_providers {
                 if let Some(list) = arena.by_provider_tiers.get(prov).and_then(|m| m.get(&tier)) {
                     if !list.is_empty() {
                         total_in_tier += list.len();
                         tier_slices.push(list.as_slice());
+                        let disp = channel_evals
+                            .get(prov)
+                            .copied()
+                            .unwrap_or(ChannelDisposition::Healthy);
+                        if disp != ChannelDisposition::Open {
+                            tier_all_open = false;
+                        }
+                        if !matches!(
+                            disp,
+                            ChannelDisposition::Open
+                                | ChannelDisposition::SoftDemoted(_)
+                                | ChannelDisposition::SevereSlow
+                        ) {
+                            tier_all_soft_or_open = false;
+                        }
                     }
                 }
             }
             if total_in_tier == 0 {
+                continue;
+            }
+            if tier_all_open && req.attempt_index > 0 {
+                saw_any_in_scope = true;
+                update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
                 continue;
             }
 
@@ -768,15 +856,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             let stride = coprime_stride(total_in_tier);
             let start = (seed as usize) % total_in_tier;
 
-            let mut best_candidates: Vec<(
-                f64,
-                Arc<NodeSlot>,
-                u32,
-                bool,
-                Option<Arc<ProxyGroupCounter>>,
-                DecisionTelemetry,
-            )> = Vec::with_capacity(sample_k);
+            let mut best_candidates: Vec<PickCandidate> = Vec::with_capacity(sample_k);
+            let mut half_open_candidates: HashMap<String, (usize, PickCandidate)> = HashMap::new();
             let mut evaluated = 0usize;
+            let mut open_sampled = 0usize;
+            let mut soft_demoted_sampled = 0usize;
 
             for step in 0..total_in_tier {
                 let flat_idx = (start + step.wrapping_mul(stride)) % total_in_tier;
@@ -798,6 +882,34 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     continue;
                 }
 
+                let ch_disp = channel_evals
+                    .get(meta.provider.as_str())
+                    .copied()
+                    .unwrap_or(ChannelDisposition::Healthy);
+                if ch_disp == ChannelDisposition::Open {
+                    if req.attempt_index > 0 {
+                        update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
+                        continue;
+                    }
+                    if open_sampled >= sample_k {
+                        if tier_all_open && evaluated == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                } else if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
+                    if req.attempt_index > 0 {
+                        update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
+                        continue;
+                    }
+                    if half_open_candidates
+                        .get(meta.provider.as_str())
+                        .is_some_and(|(cnt, _)| *cnt >= sample_k)
+                    {
+                        continue;
+                    }
+                }
+
                 // Check health & per-model cooldown
                 let (health_state, state_until, ewma_ttft, slow_streak, model_until) = {
                     let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
@@ -815,9 +927,18 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
                 let inflight_now = slot.inflight.load(Ordering::Acquire);
                 let is_soft_cooling = model_until.is_some()
-                    || matches!(health_state, HealthState::SlowCooldown | HealthState::TempBackoff);
+                    || matches!(
+                        health_state,
+                        HealthState::SlowCooldown | HealthState::TempBackoff
+                    );
                 if is_soft_cooling {
-                    let soft_until = match (model_until, matches!(health_state, HealthState::SlowCooldown | HealthState::TempBackoff)) {
+                    let soft_until = match (
+                        model_until,
+                        matches!(
+                            health_state,
+                            HealthState::SlowCooldown | HealthState::TempBackoff
+                        ),
+                    ) {
                         (Some(m), true) if state_until > req.now_ms => m.max(state_until),
                         (Some(m), _) => m,
                         (None, _) => state_until,
@@ -825,8 +946,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     if soft_until > req.now_ms {
                         update_min(&mut earliest_cooldown, soft_until);
                     }
-                    let allow_soft_probe = !(is_slow_degraded
-                        && (req.attempt_index > 0 || matches!(health_state, HealthState::SlowCooldown)));
+                    let channel_blocks_soft_probe = matches!(
+                        ch_disp,
+                        ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
+                    ) && (req.attempt_index > 0 || has_non_open_backup);
+                    let allow_soft_probe = !channel_blocks_soft_probe
+                        && !(is_slow_degraded
+                            && (req.attempt_index > 0
+                                || matches!(health_state, HealthState::SlowCooldown)));
                     if allow_soft_probe
                         && inflight_now == 0
                         && (meta.max_concurrent == 0 || inflight_now < meta.max_concurrent)
@@ -845,7 +972,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         if !matches!(band, QuotaBand::Exhausted)
                             && soft_cooldown_fallback
                                 .as_ref()
-                                .is_none_or(|(best_until, _, _, _, _)| soft_until < *best_until)
+                                .is_none_or(|(best_until, _)| soft_until < *best_until)
                         {
                             let prov_view = prov_views
                                 .get(meta.provider.as_str())
@@ -882,8 +1009,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 proxy_group_recent_dispatches: pg_rec,
                                 proxy_group_capacity_share: pg_share,
                             };
-                            let deadline =
-                                policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            let deadline = policy.attempt_ttft_deadline_ms(
+                                &view,
+                                &prov_view,
+                                req.attempt_index,
+                            );
                             let tel = DecisionTelemetry {
                                 picked_slot: slot.slot_id.0,
                                 picked_provider: meta.provider.clone(),
@@ -906,10 +1036,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             };
                             soft_cooldown_fallback = Some((
                                 soft_until,
-                                slot.clone(),
-                                meta.max_concurrent,
-                                pg_counter,
-                                tel,
+                                PickCandidate {
+                                    cost: tel.cost_score,
+                                    slot: slot.clone(),
+                                    max_conc: meta.max_concurrent,
+                                    is_prob: true,
+                                    pg_counter,
+                                    tel,
+                                },
                             ));
                         }
                     }
@@ -933,13 +1067,25 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 };
                 if !band.allows_new_flow() {
                     saw_quota_exhausted = true;
-                    if matches!(band, QuotaBand::DrainOnly)
-                        && !(is_slow_degraded && req.attempt_index > 0)
-                    {
+                    let allow_drain = matches!(band, QuotaBand::DrainOnly)
+                        && !matches!(
+                            ch_disp,
+                            ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
+                        )
+                        && !(is_slow_degraded && req.attempt_index > 0);
+                    if allow_drain {
                         let cap = meta.max_concurrent.max(4) as f64;
                         let util = (inflight_now as f64 + 1.0) / cap;
                         let drain_cost = (meta.priority_tier as f64) * 10.0
                             + if is_slow_degraded { 10_000.0 } else { 0.0 }
+                            + if matches!(
+                                ch_disp,
+                                ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
+                            ) {
+                                5_000.0
+                            } else {
+                                0.0
+                            }
                             + (1.0 - ratio)
                             + util
                             + if matches!(health_state, HealthState::Probation) {
@@ -949,7 +1095,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             };
                         if drain_fallback
                             .as_ref()
-                            .is_none_or(|(best_cost, _, _, _, _, _)| drain_cost < *best_cost)
+                            .is_none_or(|(best_cost, _)| drain_cost < *best_cost)
                         {
                             let prov_view = prov_views
                                 .get(meta.provider.as_str())
@@ -986,8 +1132,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 proxy_group_recent_dispatches: pg_rec,
                                 proxy_group_capacity_share: pg_share,
                             };
-                            let deadline =
-                                policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            let deadline = policy.attempt_ttft_deadline_ms(
+                                &view,
+                                &prov_view,
+                                req.attempt_index,
+                            );
                             let tel = DecisionTelemetry {
                                 picked_slot: slot.slot_id.0,
                                 picked_provider: meta.provider.clone(),
@@ -1010,11 +1159,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             };
                             drain_fallback = Some((
                                 drain_cost,
-                                slot.clone(),
-                                meta.max_concurrent,
-                                matches!(health_state, HealthState::Probation),
-                                pg_counter,
-                                tel,
+                                PickCandidate {
+                                    cost: drain_cost,
+                                    slot: slot.clone(),
+                                    max_conc: meta.max_concurrent,
+                                    is_prob: matches!(health_state, HealthState::Probation),
+                                    pg_counter,
+                                    tel,
+                                },
                             ));
                         }
                     }
@@ -1057,46 +1209,117 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     .cloned()
                     .unwrap_or_default();
 
+                if ch_disp == ChannelDisposition::Open {
+                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                        let deadline =
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                        let cand = build_pick_candidate(
+                            slot,
+                            &meta,
+                            &view,
+                            deadline,
+                            cost,
+                            sticky_migrated,
+                            !req.sticky_key.is_empty(),
+                            total_in_tier,
+                            1,
+                            pg_counter,
+                        );
+                        update_ranked_fallback(&mut open_channel_fallback, cost, cand);
+                        open_sampled += 1;
+                        if tier_all_open && evaluated == 0 && open_sampled >= sample_k {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
+                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                        let deadline =
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                        let cand = build_pick_candidate(
+                            slot,
+                            &meta,
+                            &view,
+                            deadline,
+                            cost,
+                            sticky_migrated,
+                            !req.sticky_key.is_empty(),
+                            total_in_tier,
+                            1,
+                            pg_counter,
+                        );
+                        half_open_candidates
+                            .entry(meta.provider.clone())
+                            .and_modify(|(cnt, best)| {
+                                *cnt += 1;
+                                if cost < best.cost {
+                                    *best = cand.clone();
+                                }
+                            })
+                            .or_insert((1, cand));
+                    }
+                    continue;
+                }
+
                 if is_slow_degraded {
                     if req.attempt_index > 0 {
                         update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
                         continue;
                     }
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                        if slow_wave_fallback
-                            .as_ref()
-                            .is_none_or(|(best_cost, _, _, _, _, _)| cost < *best_cost)
-                        {
-                            let deadline =
-                                policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
-                            let tel = DecisionTelemetry {
-                                picked_slot: slot.slot_id.0,
-                                picked_provider: meta.provider.clone(),
-                                priority_tier: meta.priority_tier,
-                                sticky_requested: !req.sticky_key.is_empty(),
-                                sticky_hit: false,
-                                sticky_migrated,
-                                quota_band: band,
-                                quota_ratio: ratio,
-                                quota_weight: weight,
-                                health_state,
-                                inflight_at_pick: inflight_now,
-                                max_concurrent: meta.max_concurrent,
-                                ewma_ttft_ms: ewma_ttft,
-                                attempt_deadline_ms: deadline,
-                                cost_score: cost,
-                                pool_candidates: total_in_tier,
-                                sampled_k: 1,
-                                dual_shadow_price: shadow,
+                        let deadline =
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                        let cand = build_pick_candidate(
+                            slot,
+                            &meta,
+                            &view,
+                            deadline,
+                            cost,
+                            sticky_migrated,
+                            !req.sticky_key.is_empty(),
+                            total_in_tier,
+                            1,
+                            pg_counter,
+                        );
+                        update_ranked_fallback(&mut slow_wave_fallback, cost, cand);
+                    }
+                    continue;
+                }
+
+                if matches!(
+                    ch_disp,
+                    ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
+                ) {
+                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                        let deadline =
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                        let cand = build_pick_candidate(
+                            slot,
+                            &meta,
+                            &view,
+                            deadline,
+                            cost,
+                            sticky_migrated,
+                            !req.sticky_key.is_empty(),
+                            total_in_tier,
+                            1,
+                            pg_counter,
+                        );
+                        let rank_cost = cost
+                            + if ch_disp == ChannelDisposition::SevereSlow {
+                                500.0
+                            } else {
+                                0.0
                             };
-                            slow_wave_fallback = Some((
-                                cost,
-                                slot.clone(),
-                                meta.max_concurrent,
-                                matches!(health_state, HealthState::Probation),
-                                pg_counter,
-                                tel,
-                            ));
+                        update_ranked_fallback(&mut soft_demoted_fallback, rank_cost, cand);
+                        soft_demoted_sampled += 1;
+                        if tier_all_soft_or_open
+                            && evaluated == 0
+                            && soft_demoted_sampled >= sample_k * 2
+                        {
+                            break;
                         }
                     }
                     continue;
@@ -1106,58 +1329,64 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     evaluated += 1;
                     let deadline =
                         policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
-                    let tel = DecisionTelemetry {
-                        picked_slot: slot.slot_id.0,
-                        picked_provider: meta.provider.clone(),
-                        priority_tier: meta.priority_tier,
-                        sticky_requested: !req.sticky_key.is_empty(),
-                        sticky_hit: false,
-                        sticky_migrated,
-                        quota_band: band,
-                        quota_ratio: ratio,
-                        quota_weight: weight,
-                        health_state,
-                        inflight_at_pick: inflight_now,
-                        max_concurrent: meta.max_concurrent,
-                        ewma_ttft_ms: ewma_ttft,
-                        attempt_deadline_ms: deadline,
-                        cost_score: cost,
-                        pool_candidates: total_in_tier,
-                        sampled_k: evaluated,
-                        dual_shadow_price: shadow,
-                    };
-                    best_candidates.push((
+                    best_candidates.push(build_pick_candidate(
+                        slot,
+                        &meta,
+                        &view,
+                        deadline,
                         cost,
-                        slot.clone(),
-                        meta.max_concurrent,
-                        matches!(health_state, HealthState::Probation),
+                        sticky_migrated,
+                        !req.sticky_key.is_empty(),
+                        total_in_tier,
+                        evaluated,
                         pg_counter,
-                        tel,
                     ));
-                    if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64)) {
+                    if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64))
+                    {
                         break;
                     }
                 }
             }
 
-            if !best_candidates.is_empty() {
-                best_candidates
-                    .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                let sampled_count = best_candidates.len();
-                for (_cost, slot, max_conc, is_prob, pg_counter, mut tel) in best_candidates {
-                    if let Some((inflight_after, lease)) =
-                        try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
+            if !half_open_candidates.is_empty() && req.attempt_index == 0 {
+                let mut probe_list: Vec<(String, PickCandidate)> = half_open_candidates
+                    .into_iter()
+                    .map(|(prov, (_, cand))| (prov, cand))
+                    .collect();
+                probe_list.sort_by(|a, b| {
+                    a.1.cost
+                        .partial_cmp(&b.1.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for (prov, cand) in probe_list {
+                    if self
+                        .channel_health
+                        .try_claim_half_open_probe(&prov, req.model, req.now_ms)
                     {
-                        tel.sampled_k = sampled_count;
-                        tel.inflight_at_pick = inflight_after.saturating_sub(1);
-                        let decision = ScheduleDecision {
-                            slot_id: slot.slot_id,
-                            node_id: slot.id.clone(),
-                            provider: tel.picked_provider.clone(),
-                            attempt_ttft_deadline_ms: tel.attempt_deadline_ms,
-                            sticky_hit: false,
-                            telemetry: tel,
-                        };
+                        if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
+                            return Ok((decision, lease));
+                        } else {
+                            self.channel_health
+                                .release_half_open_probe(&prov, req.model);
+                            saw_busy = true;
+                        }
+                    } else {
+                        let fallback_cost = cand.cost;
+                        update_ranked_fallback(&mut open_channel_fallback, fallback_cost, cand);
+                    }
+                }
+            }
+
+            if !best_candidates.is_empty() {
+                best_candidates.sort_by(|a, b| {
+                    a.cost
+                        .partial_cmp(&b.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let sampled_count = best_candidates.len();
+                for mut cand in best_candidates {
+                    cand.tel.sampled_k = sampled_count;
+                    if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
                         return Ok((decision, lease));
                     } else {
                         saw_busy = true;
@@ -1166,61 +1395,45 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             }
         }
 
-        // 2b. Two-stage safe fallbacks before returning an error when no Full/Throttle healthy slot exists:
-        // (1) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
-        if let Some((_cost, slot, max_conc, is_prob, pg_counter, mut tel)) = drain_fallback {
-            if let Some((inflight_after, lease)) =
-                try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
-            {
-                tel.inflight_at_pick = inflight_after.saturating_sub(1);
-                let decision = ScheduleDecision {
-                    slot_id: slot.slot_id,
-                    node_id: slot.id.clone(),
-                    provider: tel.picked_provider.clone(),
-                    attempt_ttft_deadline_ms: tel.attempt_deadline_ms,
-                    sticky_hit: false,
-                    telemetry: tel,
-                };
-                return Ok((decision, lease));
+        // 2b. Ordered safe fallbacks before returning an error when no primary healthy slot exists:
+        // (1) Soft-demoted channel (SlowTail / LowCache / SevereSlow) when all healthy backups are unavailable
+        if let Some((_, cand)) = soft_demoted_fallback {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
             } else {
                 saw_busy = true;
             }
         }
-        // (2) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
-        if let Some((_cost, slot, max_conc, is_prob, pg_counter, mut tel)) = slow_wave_fallback {
-            if let Some((inflight_after, lease)) =
-                try_acquire_with_proxy(&slot, max_conc, is_prob, pg_counter, req.now_ms)
-            {
-                tel.inflight_at_pick = inflight_after.saturating_sub(1);
-                let decision = ScheduleDecision {
-                    slot_id: slot.slot_id,
-                    node_id: slot.id.clone(),
-                    provider: tel.picked_provider.clone(),
-                    attempt_ttft_deadline_ms: tel.attempt_deadline_ms,
-                    sticky_hit: false,
-                    telemetry: tel,
-                };
-                return Ok((decision, lease));
+        // (2) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
+        if let Some((_, cand)) = drain_fallback {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
             } else {
                 saw_busy = true;
             }
         }
-        // (3) Earliest soft-cooldown single-flight probe fallback when pool isn't capacity-busy.
+        // (3) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
+        if let Some((_, cand)) = slow_wave_fallback {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                saw_busy = true;
+            }
+        }
+        // (4) Last-resort Open-breaker floor on Active slots ("永不自杀"): tried before failed cooling slots.
+        if let Some((_, cand)) = open_channel_fallback {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                saw_busy = true;
+            }
+        }
+        // (5) Earliest soft-cooldown single-flight probe fallback when pool isn't capacity-busy.
         if !saw_busy {
-            if let Some((_until, slot, max_conc, pg_counter, mut tel)) = soft_cooldown_fallback {
-                if let Some((inflight_after, lease)) =
-                    try_acquire_with_proxy(&slot, max_conc, true, pg_counter, req.now_ms)
-                {
-                    tel.inflight_at_pick = inflight_after.saturating_sub(1);
-                    let decision = ScheduleDecision {
-                        slot_id: slot.slot_id,
-                        node_id: slot.id.clone(),
-                        provider: tel.picked_provider.clone(),
-                        attempt_ttft_deadline_ms: tel.attempt_deadline_ms,
-                        sticky_hit: false,
-                        telemetry: tel,
-                    };
-                    return Ok((decision, lease));
+            if let Some((_, mut cand)) = soft_cooldown_fallback {
+                cand.is_prob = true;
+                if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                    return Ok(ok);
                 } else {
                     saw_busy = true;
                 }
@@ -1268,12 +1481,29 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         match feedback.kind {
             AttemptFeedbackKind::Success {
                 ttft_ms,
+                prompt_tokens,
+                cached_tokens,
                 credit_used,
                 ..
             } => {
                 if let Some(ms) = ttft_ms.filter(|&ms| ms > 0) {
                     self.update_provider_ttft(&provider, ms as f64, cfg.health.ttft_ewma_alpha);
                 }
+                let was_sticky_hit = !feedback.sticky_key.is_empty()
+                    && self
+                        .sticky
+                        .peek_slot(&feedback.sticky_key, &feedback.model, feedback.now_ms)
+                        .is_some_and(|(_, nid)| nid == feedback.node_id);
+                let ch_transition = self.channel_health.record_success(
+                    &provider,
+                    &feedback.model,
+                    &slot.id,
+                    ttft_ms,
+                    prompt_tokens,
+                    cached_tokens,
+                    was_sticky_hit,
+                    feedback.now_ms,
+                );
                 {
                     let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ms) = ttft_ms.filter(|&ms| ms >= cfg.health.slow_ttft_threshold_ms) {
@@ -1318,6 +1548,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         feedback.sticky_ttl_ms,
                     );
                 }
+                if let Some(t) = ch_transition {
+                    return HostAction::ChannelStateChanged {
+                        provider: t.provider,
+                        model: t.model,
+                        from_state: t.from_state,
+                        to_state: t.to_state,
+                        reason: t.reason,
+                    };
+                }
                 HostAction::None
             }
 
@@ -1329,6 +1568,12 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         cfg.health.ttft_ewma_alpha,
                     );
                 }
+                let ch_transition = self.channel_health.record_outage_failure(
+                    &provider,
+                    &feedback.model,
+                    &slot.id,
+                    feedback.now_ms,
+                );
                 let wave = self.wave_guard.observe_slow_timeout(
                     &provider,
                     &slot.id,
@@ -1345,6 +1590,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         provider,
                         proxy_group,
                         recent_failures,
+                    };
+                }
+                if let Some(t) = ch_transition {
+                    return HostAction::ChannelStateChanged {
+                        provider: t.provider,
+                        model: t.model,
+                        from_state: t.from_state,
+                        to_state: t.to_state,
+                        reason: t.reason,
                     };
                 }
                 HostAction::None
@@ -1375,6 +1629,16 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             }
 
             AttemptFeedbackKind::TransientFailure { is_network_or_proxy } => {
+                let ch_transition = if is_network_or_proxy {
+                    self.channel_health.record_outage_failure(
+                        &provider,
+                        &feedback.model,
+                        &slot.id,
+                        feedback.now_ms,
+                    )
+                } else {
+                    None
+                };
                 let wave = if is_network_or_proxy {
                     self.wave_guard.observe_failure(
                         &provider,
@@ -1393,6 +1657,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         provider,
                         proxy_group,
                         recent_failures,
+                    };
+                }
+                if let Some(t) = ch_transition {
+                    return HostAction::ChannelStateChanged {
+                        provider: t.provider,
+                        model: t.model,
+                        from_state: t.from_state,
+                        to_state: t.to_state,
+                        reason: t.reason,
                     };
                 }
                 HostAction::None
@@ -1620,6 +1893,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             total_dispatched,
             active_sticky_sessions: self.sticky.active_count(now_ms),
             providers,
+            channels: self.channel_health.probe_summaries(now_ms),
         }
     }
 
@@ -1708,11 +1982,13 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn snapshot_slot_views<'a>(
         &self,
         arena: &ArenaIndex,
         slot: &'a NodeSlot,
         meta: &'a NodeDescriptor,
+        model: &str,
         now_ms: i64,
         health_cfg: &HealthConfig,
     ) -> (NodeRuntimeView<'a>, ProviderRuntimeView, Option<Arc<ProxyGroupCounter>>) {
@@ -1773,7 +2049,10 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 || self
                     .wave_guard
                     .is_provider_slow_degraded(&meta.provider, now_ms, health_cfg),
-            provider_ewma_ttft_ms: self.get_provider_ttft(&meta.provider),
+            provider_ewma_ttft_ms: self
+                .channel_health
+                .model_ewma_ttft(&meta.provider, model)
+                .unwrap_or_else(|| self.get_provider_ttft(&meta.provider)),
             proxy_group_count: p_snap.group_count,
             proxy_total_inflight: p_snap.total_inflight,
             proxy_total_recent_dispatches: p_snap.total_recent_60s,
@@ -1781,6 +2060,95 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         };
         (view, prov_view, proxy_counter)
     }
+}
+
+#[derive(Clone)]
+struct PickCandidate {
+    cost: f64,
+    slot: Arc<NodeSlot>,
+    max_conc: u32,
+    is_prob: bool,
+    pg_counter: Option<Arc<ProxyGroupCounter>>,
+    tel: DecisionTelemetry,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pick_candidate(
+    slot: &Arc<NodeSlot>,
+    meta: &NodeDescriptor,
+    view: &NodeRuntimeView<'_>,
+    deadline_ms: u64,
+    cost: f64,
+    sticky_migrated: bool,
+    sticky_requested: bool,
+    pool_candidates: usize,
+    sampled_k: usize,
+    pg_counter: Option<Arc<ProxyGroupCounter>>,
+) -> PickCandidate {
+    let tel = DecisionTelemetry {
+        picked_slot: slot.slot_id.0,
+        picked_provider: meta.provider.clone(),
+        priority_tier: meta.priority_tier,
+        sticky_requested,
+        sticky_hit: false,
+        sticky_migrated,
+        quota_band: view.quota_band,
+        quota_ratio: view.quota_ratio,
+        quota_weight: view.quota_new_flow_weight,
+        health_state: view.health,
+        inflight_at_pick: view.inflight,
+        max_concurrent: meta.max_concurrent,
+        ewma_ttft_ms: view.ewma_ttft_ms,
+        attempt_deadline_ms: deadline_ms,
+        cost_score: cost,
+        pool_candidates,
+        sampled_k,
+        dual_shadow_price: view.dual_shadow_price,
+    };
+    PickCandidate {
+        cost,
+        slot: slot.clone(),
+        max_conc: meta.max_concurrent,
+        is_prob: matches!(view.health, HealthState::Probation),
+        pg_counter,
+        tel,
+    }
+}
+
+fn update_ranked_fallback(
+    target: &mut Option<(f64, PickCandidate)>,
+    rank_cost: f64,
+    cand: PickCandidate,
+) {
+    if target
+        .as_ref()
+        .is_none_or(|(best_cost, _)| rank_cost < *best_cost)
+    {
+        *target = Some((rank_cost, cand));
+    }
+}
+
+fn try_commit_candidate(
+    mut cand: PickCandidate,
+    now_ms: i64,
+) -> Option<(ScheduleDecision, ConcurrencyLease)> {
+    let (inflight_after, lease) = try_acquire_with_proxy(
+        &cand.slot,
+        cand.max_conc,
+        cand.is_prob,
+        cand.pg_counter,
+        now_ms,
+    )?;
+    cand.tel.inflight_at_pick = inflight_after.saturating_sub(1);
+    let decision = ScheduleDecision {
+        slot_id: cand.slot.slot_id,
+        node_id: cand.slot.id.clone(),
+        provider: cand.tel.picked_provider.clone(),
+        attempt_ttft_deadline_ms: cand.tel.attempt_deadline_ms,
+        sticky_hit: false,
+        telemetry: cand.tel,
+    };
+    Some((decision, lease))
 }
 
 fn proxy_stats_for(
@@ -3125,5 +3493,526 @@ mod tests {
             scheduler.schedule(&req_brand_new).unwrap_err(),
             RejectReason::AllDisabledOrQuarantined
         );
+    }
+
+    #[test]
+    fn channel_breaker_opens_on_503_outage_spills_across_tiers_and_recovers_via_single_half_open_probe() {
+        let scheduler = Scheduler::default();
+        let nodes = (0..5)
+            .map(|i| {
+                let mut d = NodeDescriptor::new(format!("lm-{i}"), "loomy");
+                d.priority_tier = 0;
+                d
+            })
+            .chain((0..2).map(|i| {
+                let mut d = NodeDescriptor::new(format!("oa-{i}"), "officeace");
+                d.priority_tier = 1;
+                d
+            }))
+            .collect::<Vec<_>>();
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        // Bind a sticky session to lm-0 on deepseek-v4.1-flash before outage
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "lm-0".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: "sess-lm".into(),
+            sticky_ttl_ms: 600_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(1_200),
+                total_ms: 2_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 100,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+
+        // 3 distinct loomy accounts fail with transient outage within 30s on deepseek-v4.1-flash
+        for i in 0..2 {
+            let act = scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("lm-{i}"),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::TransientFailure {
+                    is_network_or_proxy: true,
+                },
+                now_ms: 10_000 + i * 500,
+            });
+            assert_eq!(act, HostAction::None);
+        }
+        let trip = scheduler.record_feedback(AttemptFeedback {
+            node_id: "lm-2".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::TransientFailure {
+                is_network_or_proxy: true,
+            },
+            now_ms: 11_000,
+        });
+        assert!(matches!(
+            trip,
+            HostAction::ChannelStateChanged {
+                ref provider,
+                ref model,
+                ref to_state,
+                ..
+            } if provider == "loomy" && model == "deepseek-v4.1-flash" && to_state == "open"
+        ));
+
+        let providers = ["loomy", "officeace"];
+        // Both new flows AND previously sticky deepseek-v4.1-flash traffic spill across tiers to officeace!
+        for sk in ["", "sess-lm"] {
+            let req = ScheduleRequest {
+                model: "deepseek-v4.1-flash",
+                allowed_providers: &providers,
+                sticky_key: sk,
+                sticky_ttl_ms: 300_000,
+                excluded_node_ids: &[],
+                route_excluded_ids: None,
+                route_allowed_ids: None,
+                soft_drain_ids: None,
+                pinned_node_id: None,
+                attempt_index: 0,
+                now_ms: 12_000,
+            };
+            let (dec, lease) = scheduler.schedule(&req).expect("spills to officeace");
+            assert_eq!(dec.provider, "officeace");
+            drop(lease);
+        }
+
+        // Unrelated model kimi-k3 on loomy MUST stay healthy on tier 0!
+        let req_other = ScheduleRequest {
+            model: "kimi-k3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 12_500,
+        };
+        let (dec_other, lease_other) = scheduler.schedule(&req_other).unwrap();
+        assert_eq!(dec_other.provider, "loomy");
+        drop(lease_other);
+
+        // Wait past 60s open backoff -> only 1 single HalfOpen probe hits loomy; concurrent 2nd spills to officeace
+        let req_half_open = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 71_000,
+        };
+        let (probe1, lease_p1) = scheduler.schedule(&req_half_open).expect("first gets HalfOpen probe");
+        assert_eq!(probe1.provider, "loomy");
+        let (concurrent2, lease_c2) = scheduler.schedule(&req_half_open).expect("concurrent spills to backup");
+        assert_eq!(concurrent2.provider, "officeace");
+        drop((lease_p1, lease_c2));
+
+        // If HalfOpen probe fails -> exponential backoff doubles to 120s!
+        let reopen = scheduler.record_feedback(AttemptFeedback {
+            node_id: probe1.node_id.clone(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::TransientFailure {
+                is_network_or_proxy: true,
+            },
+            now_ms: 72_000,
+        });
+        assert!(matches!(
+            reopen,
+            HostAction::ChannelStateChanged {
+                ref to_state,
+                ref reason,
+                ..
+            } if to_state == "open" && reason.contains("120s")
+        ));
+
+        // Still Open at +90s (72_000 + 90_000 = 162_000 < 192_000) -> spills cleanly
+        let req_still_open = ScheduleRequest {
+            now_ms: 162_000,
+            ..req_half_open
+        };
+        let (dec_open2, l_open2) = scheduler.schedule(&req_still_open).unwrap();
+        assert_eq!(dec_open2.provider, "officeace");
+        drop(l_open2);
+
+        // After 120s (at 192_000), probe #1 and #2 succeed fast -> closes circuit breaker
+        let req_rec = ScheduleRequest {
+            now_ms: 192_000,
+            ..req_half_open
+        };
+        let (p_ok1, l_ok1) = scheduler.schedule(&req_rec).unwrap();
+        assert_eq!(p_ok1.provider, "loomy");
+        drop(l_ok1);
+        let a_p1 = scheduler.record_feedback(AttemptFeedback {
+            node_id: p_ok1.node_id.clone(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(1_000),
+                total_ms: 2_000,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 193_000,
+        });
+        assert_eq!(a_p1, HostAction::None);
+
+        let req_rec2 = ScheduleRequest {
+            now_ms: 193_100,
+            ..req_half_open
+        };
+        let (p_ok2, l_ok2) = scheduler.schedule(&req_rec2).unwrap();
+        assert_eq!(p_ok2.provider, "loomy");
+        drop(l_ok2);
+        let a_close = scheduler.record_feedback(AttemptFeedback {
+            node_id: p_ok2.node_id.clone(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(1_100),
+                total_ms: 2_100,
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 194_000,
+        });
+        assert!(matches!(
+            a_close,
+            HostAction::ChannelStateChanged {
+                ref to_state,
+                ..
+            } if to_state == "closed"
+        ));
+    }
+
+    #[test]
+    fn channel_soft_demote_on_slow_tail_preserves_sticky_while_diverting_new_flows_with_dwell_hysteresis() {
+        let scheduler = Scheduler::default();
+        let nodes = (0..3)
+            .map(|i| {
+                let mut d = NodeDescriptor::new(format!("slow-{i}"), "raccoon");
+                d.priority_tier = 0;
+                d
+            })
+            .chain((0..2).map(|i| {
+                let mut d = NodeDescriptor::new(format!("fast-{i}"), "officeace");
+                d.priority_tier = 1;
+                d
+            }))
+            .collect::<Vec<_>>();
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        // Establish a sticky session on slow-0
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "slow-0".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: "sess-sticky-slow".into(),
+            sticky_ttl_ms: 900_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(2_000),
+                total_ms: 3_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 50,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+
+        // 8 samples push p90 >= 20_000ms (24_000ms) across slow-0..2 -> SlowTail soft demote
+        for i in 0..8 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("slow-{}", i % 3),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(if i < 2 { 24_000 } else { 21_000 }),
+                    total_ms: 26_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + (i as i64) * 1_000,
+            });
+        }
+
+        let providers = ["raccoon", "officeace"];
+        // New flows divert across tier 0 -> tier 1 officeace!
+        let req_new = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 20_000,
+        };
+        let (dec_new, l_new) = scheduler.schedule(&req_new).unwrap();
+        assert_eq!(dec_new.provider, "officeace");
+        drop(l_new);
+
+        // Existing sticky session MUST stay on slow-0 ("止新不断老")!
+        let req_sticky = ScheduleRequest {
+            sticky_key: "sess-sticky-slow",
+            sticky_ttl_ms: 900_000,
+            ..req_new
+        };
+        let (dec_stk, l_stk) = scheduler.schedule(&req_sticky).unwrap();
+        assert!(dec_stk.sticky_hit);
+        assert_eq!(dec_stk.node_id, "slow-0");
+        drop(l_stk);
+
+        // Even after several fast hits within 5m dwell (at t = 120_000), hysteresis holds SlowTail!
+        for k in 0..4 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: "slow-0".into(),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(2_000),
+                    total_ms: 3_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 120_000 + k * 500,
+            });
+        }
+        let req_mid = ScheduleRequest {
+            now_ms: 125_000,
+            ..req_new
+        };
+        let (dec_mid, l_mid) = scheduler.schedule(&req_mid).unwrap();
+        assert_eq!(dec_mid.provider, "officeace");
+        drop(l_mid);
+
+        // After 5m dwell expires (t = 330_000) and window aged out (<4 samples), recovers cleanly!
+        let req_after_dwell = ScheduleRequest {
+            now_ms: 330_000,
+            ..req_new
+        };
+        let (dec_rec, l_rec) = scheduler.schedule(&req_after_dwell).unwrap();
+        assert_eq!(dec_rec.provider, "raccoon");
+        drop(l_rec);
+
+        // Escalate to SevereSlow (p90 >= 35_000ms && slow_15s >= 35%) -> even sticky migrates!
+        for i in 0..8 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("slow-{}", i % 3),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(if i < 4 { 38_000 } else { 18_000 }),
+                    total_ms: 40_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 340_000 + (i as i64) * 1_000,
+            });
+        }
+        let req_severe_stk = ScheduleRequest {
+            now_ms: 350_000,
+            ..req_sticky
+        };
+        let (dec_sev, l_sev) = scheduler.schedule(&req_severe_stk).unwrap();
+        assert_eq!(dec_sev.provider, "officeace");
+        drop(l_sev);
+    }
+
+    #[test]
+    fn channel_low_sticky_cache_diverts_new_flows_without_breaking_existing_sticky() {
+        let scheduler = Scheduler::default();
+        let mut p_bad = NodeDescriptor::new("bad-cache-0", "raccoon");
+        p_bad.priority_tier = 0;
+        let mut p_good = NodeDescriptor::new("good-cache-0", "officeace");
+        p_good.priority_tier = 1;
+        scheduler.sync_nodes(&[p_bad, p_good], 1_000);
+
+        // Bind a sticky session on bad-cache-0
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "bad-cache-0".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: "sess-bad".into(),
+            sticky_ttl_ms: 900_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(1_500),
+                total_ms: 2_500,
+                prompt_tokens: 2_000,
+                completion_tokens: 100,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+        // Non-sticky (cold) low cache attempts MUST NOT trigger LowCache!
+        for i in 0..20 {
+            let act = scheduler.record_feedback(AttemptFeedback {
+                node_id: "bad-cache-0".into(),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_500),
+                    total_ms: 2_500,
+                    prompt_tokens: 10_000,
+                    completion_tokens: 100,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 3_000 + i * 100,
+            });
+            assert_eq!(act, HostAction::None);
+        }
+
+        // Now send 15 sticky-hit samples with prompt=10_000, cached=4_000 (40% < 70%) on bad-cache-0
+        let mut saw_cache_demote = false;
+        for i in 0..15 {
+            let act = scheduler.record_feedback(AttemptFeedback {
+                node_id: "bad-cache-0".into(),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: "sess-bad".into(),
+                sticky_ttl_ms: 900_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_500),
+                    total_ms: 2_500,
+                    prompt_tokens: 10_000,
+                    completion_tokens: 100,
+                    cached_tokens: 4_000,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + i * 200,
+            });
+            if matches!(
+                act,
+                HostAction::ChannelStateChanged {
+                    ref to_state,
+                    ..
+                } if to_state == "soft_demoted_cache"
+            ) {
+                saw_cache_demote = true;
+            }
+        }
+        assert!(saw_cache_demote, "sticky cache 40% should soft-demote channel");
+
+        let providers = ["raccoon", "officeace"];
+        // Existing sticky sess-bad STILL stays on bad-cache-0!
+        let req_stk = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "sess-bad",
+            sticky_ttl_ms: 900_000,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 15_000,
+        };
+        let (dec_stk, l_stk) = scheduler.schedule(&req_stk).unwrap();
+        assert!(dec_stk.sticky_hit);
+        assert_eq!(dec_stk.provider, "raccoon");
+        drop(l_stk);
+
+        // Brand-new session diverts across tiers from raccoon -> officeace!
+        let req_new = ScheduleRequest {
+            sticky_key: "sess-fresh",
+            ..req_stk
+        };
+        let (dec_new, l_new) = scheduler.schedule(&req_new).unwrap();
+        assert_eq!(dec_new.provider, "officeace");
+        drop(l_new);
+
+        let summary = scheduler.probe_summary(15_500);
+        assert!(summary
+            .channels
+            .iter()
+            .any(|c| c.provider == "raccoon" && c.state == "soft_demoted_cache"));
+    }
+
+    #[test]
+    fn channel_breaker_never_all_dead_falls_back_when_every_provider_is_open() {
+        let scheduler = Scheduler::default();
+        let nodes = (0..3)
+            .map(|i| NodeDescriptor::new(format!("sole-{i}"), "loomy"))
+            .collect::<Vec<_>>();
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        for i in 0..3 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("sole-{i}"),
+                model: "glm-5.3".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::TransientFailure {
+                    is_network_or_proxy: true,
+                },
+                now_ms: 5_000 + i * 200,
+            });
+        }
+
+        let providers = ["loomy"];
+        let req0 = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            now_ms: 6_000,
+        };
+        let (dec, lease) = scheduler
+            .schedule(&req0)
+            .expect("attempt 0 never all-dead when all channels Open");
+        assert_eq!(dec.provider, "loomy");
+        drop(lease);
+
+        let excluded = [dec.node_id];
+        let req1 = ScheduleRequest {
+            excluded_node_ids: &excluded,
+            attempt_index: 1,
+            ..req0
+        };
+        assert!(matches!(
+            scheduler.schedule(&req1).unwrap_err(),
+            RejectReason::AllCoolingDown { .. }
+        ));
     }
 }

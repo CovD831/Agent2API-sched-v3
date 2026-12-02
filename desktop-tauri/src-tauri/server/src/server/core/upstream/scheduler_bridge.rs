@@ -1023,11 +1023,7 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::RateLimited { reset_at_ms: reset }
     } else if error.status_code >= 500 || error.status_code == 408 {
         AttemptFeedbackKind::TransientFailure {
-            is_network_or_proxy: msg.contains("代理")
-                || msg.contains("连接")
-                || msg.contains("connection")
-                || msg.contains("timeout")
-                || msg.contains("超时"),
+            is_network_or_proxy: is_upstream_outage_transient(error.status_code, msg),
         }
     } else {
         AttemptFeedbackKind::NeutralAbort
@@ -1077,9 +1073,58 @@ pub(super) fn report_attempt_failure(
                 "warn",
             );
         }
+        HostAction::ChannelStateChanged { .. } => {
+            log_channel_state_change(&action);
+        }
         HostAction::None => {}
     }
     action
+}
+
+pub(crate) fn is_upstream_outage_transient(status_code: i32, msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if msg.contains("Wasm 插件超过资源限制")
+        || msg.contains("超过插件单次调用上限")
+        || lower.contains("wasm plugin")
+    {
+        return false;
+    }
+    matches!(status_code, 502 | 503 | 504 | 520..=530)
+        || msg.contains("代理")
+        || msg.contains("连接")
+        || msg.contains("超时")
+        || msg.contains("暂时不可用")
+        || msg.contains("服务不可用")
+        || lower.contains("connection")
+        || lower.contains("timeout")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("upstream connect")
+        || lower.contains("reset by peer")
+}
+
+fn log_channel_state_change(action: &HostAction) {
+    if let HostAction::ChannelStateChanged {
+        provider,
+        model,
+        from_state,
+        to_state,
+        reason,
+    } = action
+    {
+        let level = if matches!(to_state.as_str(), "closed" | "healthy") {
+            "info"
+        } else {
+            "warn"
+        };
+        logging::log_with_level(
+            "[ChannelHealth]",
+            &format!("渠道 {provider}/{model} 状态迁移：{from_state} -> {to_state} ({reason})"),
+            level,
+        );
+    }
 }
 
 /// Scope of a quota/credit exhaustion signature parsed from an upstream error.
@@ -1199,7 +1244,7 @@ impl SchedulerSettleContext {
         // 整请求收尾回调；账号耗尽的判定以那里的文案分级为准（账号级才清零，模型级只记模型退避）。
         // 仅凭状态码、无文案的清零会绕过该分级，让模型级 402 在收尾时毒化整个账号。
         if (200..300).contains(&status) {
-            self.scheduler.inner.record_feedback(AttemptFeedback {
+            let action = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
                 sticky_key: self.sticky_key.clone(),
@@ -1214,6 +1259,7 @@ impl SchedulerSettleContext {
                 },
                 now_ms,
             });
+            log_channel_state_change(&action);
         } else if status == 408 && ttft_ms.is_none() && duration_ms >= 15_000 {
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
@@ -1506,5 +1552,19 @@ mod tests {
                 assert_eq!(groups, vec!["direct", "px-edge-a"]);
             },
         );
+    }
+
+    #[test]
+    fn upstream_outage_transient_classifies_503_530_and_excludes_wasm_502() {
+        use super::is_upstream_outage_transient;
+
+        assert!(is_upstream_outage_transient(503, "该模型服务暂时不可用"));
+        assert!(is_upstream_outage_transient(530, "upstream error"));
+        assert!(is_upstream_outage_transient(504, ""));
+        assert!(is_upstream_outage_transient(502, "bad gateway"));
+        assert!(is_upstream_outage_transient(500, "Service Unavailable"));
+        assert!(!is_upstream_outage_transient(502, "Wasm 插件超过资源限制"));
+        assert!(!is_upstream_outage_transient(502, "超过插件单次调用上限"));
+        assert!(!is_upstream_outage_transient(500, "internal prompt error"));
     }
 }
