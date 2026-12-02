@@ -504,8 +504,17 @@ fn try_select_fast_inner(
         ungated
     };
 
+    let has_non_open_non_raccoon = active_providers.iter().any(|p| {
+        *p != "raccoon"
+            && !service
+                .scheduler
+                .inner
+                .channel_health()
+                .is_open_or_half_open(p, keys.request_model(), now)
+    });
     let mut raccoon_sticky_only = false;
     let active_providers: Vec<&str> = if active_providers.len() > 1
+        && has_non_open_non_raccoon
         && active_providers.contains(&"raccoon")
         && !super::raccoon_guard_state::share_allows_group(now)
     {
@@ -1021,9 +1030,22 @@ pub(super) fn report_attempt_failure(
                 (parsed > now_ms).then_some(parsed)
             });
         AttemptFeedbackKind::RateLimited { reset_at_ms: reset }
+    } else if matches!(
+        error.code.as_deref(),
+        Some("account_model_permissions_unknown" | "account_model_unavailable")
+    ) || msg.contains("当前账号的模型权限尚未取得")
+        || msg.contains("当前账号没有该模型的使用权限")
+    {
+        AttemptFeedbackKind::RateLimited {
+            reset_at_ms: Some(now_ms + 60_000),
+        }
     } else if error.status_code >= 500 || error.status_code == 408 {
         AttemptFeedbackKind::TransientFailure {
-            is_network_or_proxy: is_upstream_outage_transient(error.status_code, msg),
+            is_network_or_proxy: is_upstream_outage_transient(
+                error.status_code,
+                error.code.as_deref(),
+                msg,
+            ),
         }
     } else {
         AttemptFeedbackKind::NeutralAbort
@@ -1081,11 +1103,42 @@ pub(super) fn report_attempt_failure(
     action
 }
 
-pub(crate) fn is_upstream_outage_transient(status_code: i32, msg: &str) -> bool {
+pub(crate) fn is_upstream_outage_transient(
+    status_code: i32,
+    code: Option<&str>,
+    msg: &str,
+) -> bool {
+    if matches!(
+        code,
+        Some(
+            "account_model_permissions_unknown"
+                | "account_model_unavailable"
+                | "account_busy"
+                | "routing_cooldown"
+                | "quota_band_exhausted"
+                | "route_empty"
+                | "officeace_share_capped"
+        )
+    ) {
+        return false;
+    }
     let lower = msg.to_ascii_lowercase();
-    if msg.contains("Wasm 插件超过资源限制")
+    if msg.contains("Wasm 插件")
         || msg.contains("超过插件单次调用上限")
         || lower.contains("wasm plugin")
+        || msg.contains("当前账号的模型权限尚未取得")
+        || msg.contains("当前账号没有该模型的使用权限")
+        || msg.contains("提供商插件当前不可用")
+        || msg.contains("提供商插件不可用")
+        || msg.contains("插件正在安装")
+        || msg.contains("执行体")
+        || msg.contains("账号存储尚未就绪")
+        || msg.contains("账号库尚未就绪")
+        || msg.contains("当前模型路由没有参与转发")
+        || msg.contains("当前路由")
+        || msg.contains("此路由组没有参与成员")
+        || msg.contains("路由组自动续写")
+        || msg.contains("无法保存上游会话标识")
     {
         return false;
     }
@@ -1095,6 +1148,7 @@ pub(crate) fn is_upstream_outage_transient(status_code: i32, msg: &str) -> bool 
         || msg.contains("超时")
         || msg.contains("暂时不可用")
         || msg.contains("服务不可用")
+        || msg.contains("上游流式传输中断")
         || lower.contains("connection")
         || lower.contains("timeout")
         || lower.contains("temporarily unavailable")
@@ -1558,13 +1612,32 @@ mod tests {
     fn upstream_outage_transient_classifies_503_530_and_excludes_wasm_502() {
         use super::is_upstream_outage_transient;
 
-        assert!(is_upstream_outage_transient(503, "该模型服务暂时不可用"));
-        assert!(is_upstream_outage_transient(530, "upstream error"));
-        assert!(is_upstream_outage_transient(504, ""));
-        assert!(is_upstream_outage_transient(502, "bad gateway"));
-        assert!(is_upstream_outage_transient(500, "Service Unavailable"));
-        assert!(!is_upstream_outage_transient(502, "Wasm 插件超过资源限制"));
-        assert!(!is_upstream_outage_transient(502, "超过插件单次调用上限"));
-        assert!(!is_upstream_outage_transient(500, "internal prompt error"));
+        assert!(is_upstream_outage_transient(
+            503,
+            None,
+            "上游返回 503: 该模型服务暂时不可用"
+        ));
+        assert!(is_upstream_outage_transient(
+            530,
+            None,
+            "上游返回 530: 模型服务暂时不可用，请稍后重试"
+        ));
+        assert!(is_upstream_outage_transient(504, None, ""));
+        assert!(is_upstream_outage_transient(502, None, "bad gateway"));
+        assert!(is_upstream_outage_transient(500, None, "Service Unavailable"));
+        assert!(!is_upstream_outage_transient(502, None, "Wasm 插件超过资源限制"));
+        assert!(!is_upstream_outage_transient(502, None, "超过插件单次调用上限"));
+        assert!(!is_upstream_outage_transient(
+            503,
+            Some("account_model_permissions_unknown"),
+            "当前账号的模型权限尚未取得，未使用其他账号的目录代替"
+        ));
+        assert!(!is_upstream_outage_transient(503, None, "Wasm 插件已关闭"));
+        assert!(!is_upstream_outage_transient(
+            503,
+            None,
+            "提供商插件当前不可用，请检查插件状态"
+        ));
+        assert!(!is_upstream_outage_transient(500, None, "internal prompt error"));
     }
 }

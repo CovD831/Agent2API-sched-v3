@@ -75,15 +75,15 @@ impl Default for ChannelHealthConfig {
         Self {
             outage_window_ms: 60_000,
             rapid_outage_window_ms: 30_000,
-            outage_min_samples: 5,
-            outage_fail_pct: 50.0,
-            outage_min_distinct_accounts: 2,
-            rapid_outage_distinct_accounts: 3,
+            outage_min_samples: 6,
+            outage_fail_pct: 60.0,
+            outage_min_distinct_accounts: 3,
+            rapid_outage_distinct_accounts: 4,
             open_base_ms: 60_000,
             open_max_ms: 600_000,
             half_open_probe_lease_ms: 45_000,
             half_open_close_successes: 2,
-            half_open_fast_ttft_ms: 15_000,
+            half_open_fast_ttft_ms: 25_000,
 
             ttft_window_ms: 180_000,
             ttft_min_samples: 8,
@@ -289,30 +289,52 @@ impl ChannelEntry {
         self.last_activity_ms = self.last_activity_ms.max(ts_ms);
     }
 
-    fn outage_stats(&self, now_ms: i64, cfg: &ChannelHealthConfig) -> (usize, f64, usize, usize) {
-        let mut total = 0usize;
-        let mut failed = 0usize;
+    fn outage_stats(
+        &self,
+        now_ms: i64,
+        cfg: &ChannelHealthConfig,
+    ) -> (usize, f64, usize, usize, f64, usize) {
+        let mut total_60s = 0usize;
+        let mut failed_60s = 0usize;
+        let mut total_30s = 0usize;
+        let mut failed_30s = 0usize;
         let mut distinct_60s: HashSet<&str> = HashSet::new();
         let mut distinct_30s: HashSet<&str> = HashSet::new();
         for s in &self.outcomes {
             let age = now_ms.saturating_sub(s.ts_ms);
             if age <= cfg.outage_window_ms {
-                total += 1;
+                total_60s += 1;
                 if !s.ok {
-                    failed += 1;
+                    failed_60s += 1;
                     distinct_60s.insert(s.node_id.as_str());
-                    if age <= cfg.rapid_outage_window_ms {
+                }
+                if age <= cfg.rapid_outage_window_ms {
+                    total_30s += 1;
+                    if !s.ok {
+                        failed_30s += 1;
                         distinct_30s.insert(s.node_id.as_str());
                     }
                 }
             }
         }
-        let fail_pct = if total > 0 {
-            (failed as f64) * 100.0 / (total as f64)
+        let fail_pct_60s = if total_60s > 0 {
+            (failed_60s as f64) * 100.0 / (total_60s as f64)
         } else {
             0.0
         };
-        (total, fail_pct, distinct_60s.len(), distinct_30s.len())
+        let fail_pct_30s = if total_30s > 0 {
+            (failed_30s as f64) * 100.0 / (total_30s as f64)
+        } else {
+            0.0
+        };
+        (
+            total_60s,
+            fail_pct_60s,
+            distinct_60s.len(),
+            total_30s,
+            fail_pct_30s,
+            distinct_30s.len(),
+        )
     }
 
     fn ttft_stats(&self, cfg: &ChannelHealthConfig) -> (usize, u64, f64) {
@@ -709,6 +731,21 @@ impl ChannelHealthController {
             .filter(|&ms| ms > 0.0 && ms.is_finite())
     }
 
+    /// Returns `(trip_streak, fail_pct_60s)` for `(provider, model)` so last-resort fallback prefers
+    /// lightly-tripped channels over persistently dead Tier-0 channels.
+    pub fn outage_severity(&self, provider: &str, model: &str, now_ms: i64) -> (u32, f64) {
+        let Some(key) = normalize_key(provider, model) else {
+            return (0, 0.0);
+        };
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get(&key) else {
+            return (0, 0.0);
+        };
+        let (_, fail_pct_60s, _, _, _, _) = entry.outage_stats(now_ms, &cfg);
+        (entry.trip_streak, fail_pct_60s)
+    }
+
     /// Records an upstream outage failure (TTFT timeout, 502/503/504/52x-530, or network/proxy failure)
     /// for `(provider, model)` and trips/re-opens the circuit breaker if thresholds are met.
     pub fn record_outage_failure(
@@ -759,12 +796,14 @@ impl ChannelHealthController {
                 })
             }
             CircuitState::Closed => {
-                let (total, fail_pct, distinct_60s, distinct_30s) =
+                let (total_60s, fail_pct_60s, distinct_60s, total_30s, fail_pct_30s, distinct_30s) =
                     entry.outage_stats(now_ms, &cfg);
-                let hit_pct = total >= cfg.outage_min_samples
-                    && fail_pct >= cfg.outage_fail_pct
+                let hit_pct = total_60s >= cfg.outage_min_samples
+                    && fail_pct_60s >= cfg.outage_fail_pct
                     && distinct_60s >= cfg.outage_min_distinct_accounts;
-                let hit_rapid = distinct_30s >= cfg.rapid_outage_distinct_accounts;
+                let hit_rapid = distinct_30s >= cfg.rapid_outage_distinct_accounts
+                    && total_30s >= cfg.rapid_outage_distinct_accounts
+                    && fail_pct_30s >= 50.0;
                 if hit_pct || hit_rapid {
                     entry.trip_streak = entry.trip_streak.saturating_add(1).min(10);
                     let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg);
@@ -773,12 +812,12 @@ impl ChannelHealthController {
                     };
                     let reason = if hit_rapid && !hit_pct {
                         format!(
-                            "rapid_outage_{distinct_30s}accts_30s_backoff_{}s",
+                            "rapid_outage_{fail_pct_30s:.0}%_n{total_30s}_{distinct_30s}accts_30s_backoff_{}s",
                             backoff / 1_000
                         )
                     } else {
                         format!(
-                            "outage_{fail_pct:.0}%_n{total}_{distinct_60s}accts_backoff_{}s",
+                            "outage_{fail_pct_60s:.0}%_n{total_60s}_{distinct_60s}accts_backoff_{}s",
                             backoff / 1_000
                         )
                     };
@@ -1014,7 +1053,7 @@ impl ChannelHealthController {
             entry.prune(now_ms, &cfg);
             entry.refresh_idle_slow_and_cache(now_ms);
             let (state, open_until_ms, demote_until_ms) = entry.current_state_label(now_ms);
-            let (outage_n, outage_fail_pct, _, _) = entry.outage_stats(now_ms, &cfg);
+            let (outage_n, outage_fail_pct, _, _, _, _) = entry.outage_stats(now_ms, &cfg);
             let (ttft_n, p90_ms, slow_15s_pct) = entry.ttft_stats(&cfg);
             let (cache_n, _, cache_pct) = entry.cache_stats();
             if state == "healthy" && outage_n == 0 && ttft_n == 0 && cache_n == 0 {

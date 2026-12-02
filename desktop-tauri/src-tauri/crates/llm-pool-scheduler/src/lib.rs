@@ -1225,7 +1225,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             1,
                             pg_counter,
                         );
-                        update_ranked_fallback(&mut open_channel_fallback, cost, cand);
+                        let (streak, fail_pct_60s) = self.channel_health.outage_severity(
+                            &meta.provider,
+                            req.model,
+                            req.now_ms,
+                        );
+                        let rank_cost =
+                            (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cost;
+                        update_ranked_fallback(&mut open_channel_fallback, rank_cost, cand);
                         open_sampled += 1;
                         if tier_all_open && evaluated == 0 && open_sampled >= sample_k {
                             break;
@@ -1371,7 +1378,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             saw_busy = true;
                         }
                     } else {
-                        let fallback_cost = cand.cost;
+                        let (streak, fail_pct_60s) =
+                            self.channel_health
+                                .outage_severity(&prov, req.model, req.now_ms);
+                        let fallback_cost =
+                            (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cand.cost;
                         update_ranked_fallback(&mut open_channel_fallback, fallback_cost, cand);
                     }
                 }
@@ -3498,7 +3509,7 @@ mod tests {
     #[test]
     fn channel_breaker_opens_on_503_outage_spills_across_tiers_and_recovers_via_single_half_open_probe() {
         let scheduler = Scheduler::default();
-        let nodes = (0..5)
+        let nodes = (0..6)
             .map(|i| {
                 let mut d = NodeDescriptor::new(format!("lm-{i}"), "loomy");
                 d.priority_tier = 0;
@@ -3529,8 +3540,8 @@ mod tests {
             now_ms: 2_000,
         });
 
-        // 3 distinct loomy accounts fail with transient outage within 30s on deepseek-v4.1-flash
-        for i in 0..2 {
+        // 4 distinct loomy accounts fail with transient outage within 30s (>= 50% fail rate) on deepseek-v4.1-flash
+        for i in 0..3 {
             let act = scheduler.record_feedback(AttemptFeedback {
                 node_id: format!("lm-{i}"),
                 model: "deepseek-v4.1-flash".into(),
@@ -3544,14 +3555,14 @@ mod tests {
             assert_eq!(act, HostAction::None);
         }
         let trip = scheduler.record_feedback(AttemptFeedback {
-            node_id: "lm-2".into(),
+            node_id: "lm-3".into(),
             model: "deepseek-v4.1-flash".into(),
             sticky_key: String::new(),
             sticky_ttl_ms: 0,
             kind: AttemptFeedbackKind::TransientFailure {
                 is_network_or_proxy: true,
             },
-            now_ms: 11_000,
+            now_ms: 11_500,
         });
         assert!(matches!(
             trip,
@@ -3602,7 +3613,7 @@ mod tests {
         assert_eq!(dec_other.provider, "loomy");
         drop(lease_other);
 
-        // Wait past 60s open backoff -> only 1 single HalfOpen probe hits loomy; concurrent 2nd spills to officeace
+        // Wait past 60s open backoff (11_500 + 60_000 = 71_500) -> only 1 single HalfOpen probe hits loomy; concurrent 2nd spills to officeace
         let req_half_open = ScheduleRequest {
             model: "deepseek-v4.1-flash",
             allowed_providers: &providers,
@@ -3614,7 +3625,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
-            now_ms: 71_000,
+            now_ms: 71_500,
         };
         let (probe1, lease_p1) = scheduler.schedule(&req_half_open).expect("first gets HalfOpen probe");
         assert_eq!(probe1.provider, "loomy");
@@ -3651,9 +3662,9 @@ mod tests {
         assert_eq!(dec_open2.provider, "officeace");
         drop(l_open2);
 
-        // After 120s (at 192_000), probe #1 and #2 succeed fast -> closes circuit breaker
+        // After 120s (at 192_500), probe #1 and #2 succeed fast -> closes circuit breaker
         let req_rec = ScheduleRequest {
-            now_ms: 192_000,
+            now_ms: 192_500,
             ..req_half_open
         };
         let (p_ok1, l_ok1) = scheduler.schedule(&req_rec).unwrap();
@@ -3966,12 +3977,12 @@ mod tests {
     #[test]
     fn channel_breaker_never_all_dead_falls_back_when_every_provider_is_open() {
         let scheduler = Scheduler::default();
-        let nodes = (0..3)
+        let nodes = (0..4)
             .map(|i| NodeDescriptor::new(format!("sole-{i}"), "loomy"))
             .collect::<Vec<_>>();
         scheduler.sync_nodes(&nodes, 1_000);
 
-        for i in 0..3 {
+        for i in 0..4 {
             scheduler.record_feedback(AttemptFeedback {
                 node_id: format!("sole-{i}"),
                 model: "glm-5.3".into(),
@@ -4014,5 +4025,55 @@ mod tests {
             scheduler.schedule(&req1).unwrap_err(),
             RejectReason::AllCoolingDown { .. }
         ));
+    }
+
+    #[test]
+    fn channel_breaker_ignores_low_rate_errors_on_high_qps_healthy_channel() {
+        let scheduler = Scheduler::default();
+        let nodes = (0..10)
+            .map(|i| NodeDescriptor::new(format!("ca-{i}"), "codearts"))
+            .collect::<Vec<_>>();
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        // 20 fast successes + 4 distinct-account failures in 30s -> 4/24 = 16.7% < 50% -> MUST NOT trip!
+        for i in 0..20 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("ca-{}", i % 10),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(2_000),
+                    total_ms: 4_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + i * 200,
+            });
+        }
+        for i in 0..4 {
+            let act = scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("ca-{i}"),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::TransientFailure {
+                    is_network_or_proxy: true,
+                },
+                now_ms: 15_000 + i * 200,
+            });
+            assert_eq!(act, HostAction::None);
+        }
+        let evals = scheduler.channel_health().evaluate_providers(
+            &["codearts"],
+            "deepseek-v4.1-flash",
+            16_000,
+        );
+        assert_eq!(
+            evals.get("codearts").copied(),
+            Some(ChannelDisposition::Healthy)
+        );
     }
 }
