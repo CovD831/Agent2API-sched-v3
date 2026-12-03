@@ -439,6 +439,8 @@ async fn sweep_due(store: &AccountStore) {
         enforce_token_disable(store, &all_accounts, now);
     }
     let records = usage_records::cached_snapshot();
+    let sleeping_background =
+        crate::server::core::governance::global().sleeping_account_ids_for_background(&all_accounts, now);
     let mut due: Vec<(i64, Value)> = match resolve_batch_targets_from_values(&all_accounts, None, None) {
         Ok((targets, _skipped)) => targets,
         Err(_) => return, // 目标集合解析失败（库不可用等）：这一轮什么都不做
@@ -452,6 +454,7 @@ async fn sweep_due(store: &AccountStore) {
     .filter_map(|account| {
         let interval = usage_records::query_interval_of(&account)?;
         let id = account.get("id").and_then(Value::as_str)?;
+        if sleeping_background.contains(id) { return None; }
         if recovery::waiting_for_change(store, id) { return None; }
         let rec = records.get(id).map(std::sync::Arc::as_ref);
         let last_attempt_at = rec.map(|r| r.last_attempt_at).unwrap_or(0);

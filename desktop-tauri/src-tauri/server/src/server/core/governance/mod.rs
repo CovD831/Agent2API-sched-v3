@@ -57,7 +57,7 @@ impl GovernanceEngine {
             daily_cap: DailyCapController::new(db.clone(), now_ms),
             share_regulator: ShareRegulatorController::new(db.clone()),
             sleep_shift: SleepShiftController::new(db.clone()),
-            usage_rhythm: UsageRhythmController::new(db),
+            usage_rhythm: UsageRhythmController::new_at(db, now_ms),
             account_health: AccountHealthController::new(),
             model_gate: ModelGateController::new(),
             restriction_guard: RestrictionGuardController::new(),
@@ -229,6 +229,107 @@ impl GovernanceEngine {
     ) -> HashSet<String> {
         self.sleep_shift
             .sleeping_account_ids_for_accounts(accounts, now_ms)
+    }
+
+    pub fn sleeping_account_ids_for_background(
+        &self,
+        accounts: &[Value],
+        now_ms: i64,
+    ) -> HashSet<String> {
+        self.sleep_shift
+            .sleeping_account_ids_for_background(accounts, now_ms)
+    }
+
+    pub fn checkin_window_override(
+        &self,
+        provider: &str,
+        account_id: &str,
+        start_ms: i64,
+        end_ms: i64,
+        now_ms: i64,
+    ) -> sleep_shift::CheckinWindowAdjustment {
+        self.sleep_shift
+            .checkin_window_override(provider, account_id, start_ms, end_ms, now_ms)
+    }
+
+    /// Real-time read-only governance breakdown across providers (embedded in `GET /api/routing/scheduler`).
+    pub fn probe_summary(&self, snapshot: &RoutingSnapshot, now_ms: i64) -> Value {
+        let mut provider_names: Vec<&str> = snapshot
+            .by_provider
+            .keys()
+            .map(String::as_str)
+            .collect();
+        provider_names.sort_unstable();
+
+        let mut providers_out = serde_json::Map::new();
+        for provider in provider_names {
+            let Some(list) = snapshot.by_provider.get(provider) else {
+                continue;
+            };
+            let eligible_total = list
+                .iter()
+                .filter(|acc| {
+                    !matches!(acc.get("enabled"), Some(Value::Bool(false)))
+                        && !matches!(acc.get("hasCredentials"), Some(Value::Bool(false)))
+                        && !matches!(acc.get("needsRelogin"), Some(Value::Bool(true)))
+                })
+                .count();
+            let (daily_hard, daily_soft) =
+                self.partition_daily_cap_for_providers(snapshot, &[provider], now_ms);
+            let mut daily_all = daily_hard.clone();
+            daily_all.extend(daily_soft.iter().cloned());
+
+            let (sleep_hard, sleep_soft, sleep_sum) = self
+                .sleep_shift
+                .probe_provider(snapshot, provider, &daily_all, now_ms)
+                .unwrap_or_default();
+
+            let mut rhythm_base = daily_all.clone();
+            rhythm_base.extend(sleep_hard.iter().cloned());
+            rhythm_base.extend(sleep_soft.iter().cloned());
+
+            let (rhythm_hard, rhythm_soft, rhythm_sum) = self
+                .usage_rhythm
+                .probe_provider(snapshot, provider, &rhythm_base, now_ms)
+                .unwrap_or_default();
+
+            let mut all_paused = rhythm_base;
+            all_paused.extend(rhythm_hard.iter().cloned());
+            all_paused.extend(rhythm_soft.iter().cloned());
+            let awake_active = eligible_total.saturating_sub(all_paused.len());
+
+            providers_out.insert(
+                provider.to_string(),
+                serde_json::json!({
+                    "eligible": eligible_total,
+                    "awakeActive": awake_active,
+                    "dailyCapHard": daily_hard.len(),
+                    "dailyCapSoft": daily_soft.len(),
+                    "sleepHard": sleep_hard.len(),
+                    "sleepSoft": sleep_soft.len(),
+                    "sleepBreakdown": {
+                        "offDay": sleep_sum.off_day,
+                        "nightSleep": sleep_sum.night_sleep,
+                        "intradayBreak": sleep_sum.intraday_break,
+                    },
+                    "rhythmHard": rhythm_hard.len(),
+                    "rhythmSoft": rhythm_soft.len(),
+                    "rhythmBreakdown": {
+                        "hardCeiling": rhythm_sum.hard_ceiling,
+                        "fatigueResting": rhythm_sum.fatigue_resting,
+                        "ceiling": rhythm_sum.ceiling,
+                        "resting": rhythm_sum.resting,
+                        "tooSoon": rhythm_sum.too_soon,
+                    },
+                }),
+            );
+        }
+
+        serde_json::json!({
+            "sleepShift": self.sleep_shift.config_probe_json(now_ms),
+            "usageRhythm": self.usage_rhythm.config_probe_json(now_ms),
+            "providers": providers_out,
+        })
     }
 
     // ── Usage rhythm ─────────────────────────────────────────────────────────────────────────

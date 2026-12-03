@@ -99,6 +99,8 @@ pub fn prepare(
         })
         .map(|(provider, _)| provider.clone())
         .collect();
+    let gov = crate::server::core::governance::global();
+    let now_ms = now.timestamp_millis();
     for account in targets {
         let Some(id) = account.get("id").and_then(Value::as_str) else {
             continue;
@@ -106,8 +108,21 @@ pub fn prepare(
         let Some(provider) = account.get("provider").and_then(Value::as_str) else {
             continue;
         };
-        let Some(&(start, end)) = windows.get(provider) else {
+        let Some(&(base_start, base_end)) = windows.get(provider) else {
             continue;
+        };
+        let (start, end) = match gov.checkin_window_override(provider, id, base_start, base_end, now_ms) {
+            crate::server::core::governance::sleep_shift::CheckinWindowAdjustment::Keep => {
+                (base_start, base_end)
+            }
+            crate::server::core::governance::sleep_shift::CheckinWindowAdjustment::DeferWindow(
+                new_start,
+                new_end,
+            ) => (new_start, new_end),
+            crate::server::core::governance::sleep_shift::CheckinWindowAdjustment::SkipOffDay => {
+                plan.accounts.remove(id);
+                continue;
+            }
         };
         if let Some(until) = account.get("dailyCheckin")
             .and_then(crate::server::core::account_store::checkin_state::rolling_until)

@@ -361,7 +361,16 @@ impl UpstreamService {
 
     pub fn scheduler_probe(&self, now_ms: i64) -> Value {
         self.scheduler.ensure_synced(&self.store, now_ms);
-        serde_json::to_value(self.scheduler.inner.probe_summary(now_ms)).unwrap_or_else(|_| json!({}))
+        let mut out =
+            serde_json::to_value(self.scheduler.inner.probe_summary(now_ms)).unwrap_or_else(|_| json!({}));
+        let snapshot = self.store.routing_snapshot();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "governance".to_string(),
+                self.governance.probe_summary(&snapshot, now_ms),
+            );
+        }
+        out
     }
 
     /// 路由运行期状态的**只读快照**（`api::routing` 的队列端点用）。

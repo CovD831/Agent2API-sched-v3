@@ -100,10 +100,20 @@ impl AutoCheckin {
             return None;
         }
         let (mut selected, round) = if retry_round.is_some() {
-            (
-                Some(retry::unsigned_accounts(&self.store)),
-                retry::Round::Other,
-            )
+            let now_ms = logging::now_ms();
+            let snapshot = self.store.routing_snapshot();
+            let all_accounts: Vec<Value> = snapshot
+                .public_accounts
+                .iter()
+                .map(|acc| (**acc).clone())
+                .collect();
+            let sleeping = crate::server::core::governance::global()
+                .sleeping_account_ids_for_background(&all_accounts, now_ms);
+            let mut unsigned = retry::unsigned_accounts(&self.store);
+            if !sleeping.is_empty() {
+                unsigned.retain(|id| !sleeping.contains(id));
+            }
+            (Some(unsigned), retry::Round::Other)
         } else if window_retry {
             (
                 retry::due_accounts_scoped(

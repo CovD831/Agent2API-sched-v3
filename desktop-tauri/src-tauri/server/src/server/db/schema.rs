@@ -221,6 +221,9 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 全渠道单号使用节律门控（core::governance::usage_rhythm）：按短 TTL 热读取，
     // 配置全量写回不得清掉。
     "accountUsageRhythm",
+    // 使用节律控制器运行态快照（core::governance::usage_rhythm）：重启恢复疲劳/休息窗状态，
+    // 属于内部运行态，配置全量写回不得清掉。
+    "accountUsageRhythmState",
     // 限流事件台账保留天数（core::limiter::counter 读取，默认 14 天）。
     "limiterEventRetentionDays",
     // 冷详情表独立保留小时数（request_stats 读取，默认 0 关闭）。

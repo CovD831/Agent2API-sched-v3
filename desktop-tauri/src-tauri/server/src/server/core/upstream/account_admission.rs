@@ -51,6 +51,8 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                         "daily_cap_reached"
                             | "officeace_share_capped"
                             | "provider_share_capped"
+                            | "sleep_shift_active"
+                            | "account_rhythm_paced"
                     )
                 ) =>
             {

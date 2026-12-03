@@ -678,12 +678,26 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         });
 
         // 1. O(1) Sticky fast path (preserves prompt cache on Healthy / DrainOnly / SoftDemoted!)
+        // When the bound node is currently in `soft_drain_ids`, allow the session to wind down
+        // during the bounded grace period WITHOUT extending its sliding TTL.
         let mut sticky_migrated = false;
         if !req.sticky_key.is_empty() && req.sticky_ttl_ms > 0 && req.excluded_node_ids.is_empty() {
-            if let Some((sticky_slot_id, _)) =
-                self.sticky
-                    .lookup_and_touch(req.sticky_key, req.model, req.now_ms, req.sticky_ttl_ms)
-            {
+            let sticky_entry = self
+                .sticky
+                .peek_slot(req.sticky_key, req.model, req.now_ms)
+                .and_then(|(slot_id, node_id)| {
+                    if req.soft_drain_ids.is_some_and(|set| set.contains(&node_id)) {
+                        Some((slot_id, node_id))
+                    } else {
+                        self.sticky.lookup_and_touch(
+                            req.sticky_key,
+                            req.model,
+                            req.now_ms,
+                            req.sticky_ttl_ms,
+                        )
+                    }
+                });
+            if let Some((sticky_slot_id, _)) = sticky_entry {
                 if let Some(slot) = arena.slots.get(sticky_slot_id.0 as usize) {
                     if self.slot_in_scope(slot, req) {
                         let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());

@@ -1154,9 +1154,10 @@ fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
                 .rem_euclid(beijing::DAY_MS)
                 / 3_600_000) as u32;
             let active_win_start = (cur_bj_hour + 23) % 24;
+            // 1. Within softDrainGraceMinutes (180m > ~60m elapsed): soft-drain preserves sticky, blocks new sessions.
             db.with(|conn| {
                 let val = format!(
-                    r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1}}}}}}"#
+                    r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1,"softDrainGraceMinutes":180}}}}}}"#
                 );
                 conn.execute(
                     "INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)",
@@ -1196,7 +1197,7 @@ fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
                     &routing_cfg,
                 )
                 .unwrap()
-                .expect("sticky keeps sleeping account");
+                .expect("sticky keeps sleeping account during soft-drain grace");
             assert_eq!(fast_sticky.account_id.as_deref(), Some(sleeping_id.as_str()));
 
             let legacy_sticky = service
@@ -1208,7 +1209,7 @@ fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
                     "sess-slp",
                     &routing_cfg,
                 )
-                .expect("legacy sticky keeps sleeping account");
+                .expect("legacy sticky keeps sleeping account during soft-drain grace");
             assert_eq!(
                 legacy_sticky.account_id.as_deref(),
                 Some(sleeping_id.as_str())
@@ -1227,6 +1228,43 @@ fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
                 .expect("new session picks awake");
             assert_eq!(fast_new.account_id.as_deref(), Some(awake_id.as_str()));
 
+            // 2. Default bounded grace (15m, omitted in KV): ~60m into sleep automatically escalates to hard cut.
+            db.with(|conn| {
+                let val = format!(
+                    r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1}}}}}}"#
+                );
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![KEY_ACCOUNT_SLEEP_SHIFT, val],
+                )
+                .unwrap();
+            });
+            gov.sleep_shift.invalidate_kv_for_test();
+
+            let (hard_default, soft_default) = gov.partition_sleep_for_providers(
+                &snapshot,
+                &["officeace"],
+                &HashSet::new(),
+                now_real,
+            );
+            assert!(hard_default.contains(&sleeping_id));
+            assert!(soft_default.is_empty());
+
+            let fast_grace_expired = service
+                .try_select_fast_for_test(
+                    &["officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-slp",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("expired soft-drain grace migrates sticky");
+            assert_eq!(fast_grace_expired.account_id.as_deref(), Some(awake_id.as_str()));
+
+            // 3. Explicit hardCut=true immediately evicts sticky regardless of grace.
+            service.bind_sticky_for_test("sess-slp-hard", "glm-5.3", &sleeping_id, now_real, 3_600_000);
             db.with(|conn| {
                 let val = format!(
                     r#"{{"enabled":true,"providers":{{"officeace":{{"enabled":true,"hardCut":true,"sleepHours":8,"windowStartBjHour":{active_win_start},"windowSpanHours":8,"minActiveAccounts":1}}}}}}"#
@@ -1254,12 +1292,19 @@ fn sleep_shift_defaults_to_soft_drain_for_sticky_and_respects_hard_cut() {
                     &keys,
                     &[],
                     None,
-                    "sess-slp",
+                    "sess-slp-hard",
                     &routing_cfg,
                 )
                 .unwrap()
                 .expect("hardCut migrates sticky");
             assert_eq!(fast_hard.account_id.as_deref(), Some(awake_id.as_str()));
+
+            // 4. Governance probe exposes real-time per-provider sleep/rhythm/awake buckets.
+            let probe = service.scheduler_probe(now_real);
+            let oa_gov = &probe["governance"]["providers"]["officeace"];
+            assert_eq!(oa_gov["eligible"].as_u64(), Some(2));
+            assert_eq!(oa_gov["sleepHard"].as_u64(), Some(1));
+            assert_eq!(oa_gov["awakeActive"].as_u64(), Some(1));
         },
     );
 }

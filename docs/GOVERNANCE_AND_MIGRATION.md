@@ -97,17 +97,27 @@
   "providers": {
     "officeace": {
       "enabled": true,
-      "sleepHours": 6,
+      "sleepHours": 8,
+      "sleepDurationJitterMinutes": 90,
       "windowStartBjHour": 0,
-      "windowSpanHours": 12,
-      "minActiveAccounts": 2,
-      "dutyCycleMinutes": 90,
-      "restMinutes": 15,
-      "hardCut": false
+      "windowSpanHours": 11,
+      "minActiveAccounts": 120,
+      "dutyCycleMinutes": 240,
+      "restMinutes": 75,
+      "offDaysPerWeek": 1,
+      "weekendOffBias": true,
+      "hardCut": false,
+      "softDrainGraceMinutes": 15,
+      "alignBackgroundTasks": true,
+      "skipOffDayCheckin": false
     }
   }
 }
 ```
+
+- **防固定失眠群**：触发 `minActiveAccounts` 保底唤醒时，按「整日休假 > 夜间睡眠 > 日内小憩」分级，并在同级内按 `hash(account_id, shift_day)` 逐日轮换夜班保底池（不再固定唤醒最早入睡的那一批账号）。
+- **有界软排水**：`hardCut: false` 时，账号进入休眠后的前 `softDrainGraceMinutes`（默认 `15` 分钟，设为 `0` 表示兼容旧版无限软排水）允许已有 Sticky 会话收尾（且不顺延滑动 TTL），超时自动升格为硬切迁移。
+- **后台静默对齐**：`alignBackgroundTasks` 默认 `true`，休眠期间自动跳过周期余额查询，并将落在夜间睡眠窗口内的自动签到推迟至账号各自醒来后的自然时段；开启 `skipOffDayCheckin: true` 后，整日休假号当天也跳过自动签到。
 
 ### 3.4 拟人化使用节律：`accountUsageRhythm`
 
@@ -118,18 +128,26 @@
     "officeace": {
       "enabled": true,
       "maxPerHour": 40,
-      "unsubscribedMaxPerHour": 20,
-      "hardMaxPerHour": 80,
+      "unsubscribedMaxPerHour": 35,
+      "hardMaxPerHour": 70,
+      "unsubscribedHardMaxPerHour": 60,
       "burstMinutes": 25,
-      "restMinutes": 5,
-      "minIntervalMs": 800,
-      "jitterMaxMs": 400,
-      "minActiveAccounts": 2,
-      "hardCut": false
+      "restMinutes": 15,
+      "maxActiveSpanMinutes": 180,
+      "fatigueRestMinutes": 120,
+      "minIntervalMs": 1500,
+      "jitterMaxMs": 3000,
+      "minActiveAccounts": 40,
+      "hardCut": false,
+      "softDrainGraceMinutes": 5
     }
   }
 }
 ```
+
+- **疲劳长休眠**：配置 `maxActiveSpanMinutes` 与 `fatigueRestMinutes` 后，单号连续活跃跨度达标即进入长休眠（±20% 抖动），并在 `kv.accountUsageRhythmState`（保留键）中每 60 秒节流持久化，发版重启不丢失休息/疲劳态。
+- **有界休息窗**：`hardCut: false` 时，`Resting` / `FatigueResting` 在 `softDrainGraceMinutes`（默认 `5` 分钟，上限不超过本轮休息时长的一半；设为 `0` 回退旧版）之后自动升格为硬切，防止长 Sticky 击穿休息窗。
+- **实时可观测性**：`GET /api/routing/scheduler` 返回体新增 `governance` 字段，展示各提供商当前 `eligible / awakeActive / dailyCap* / sleepHard / sleepSoft / sleepBreakdown / rhythmHard / rhythmSoft / rhythmBreakdown` 实时人数。
 
 ## 4. 生产库零停机迁移步骤
 
