@@ -7,7 +7,7 @@ use crate::server::logging;
 
 #[path = "error_policy_evidence.rs"]
 mod evidence;
-pub(super) use evidence::{detail, gateway_class};
+pub(super) use evidence::{detail, gateway_class, is_gateway_payload_too_large};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ErrorDecision {
@@ -56,7 +56,7 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     let settings = &snapshot.settings;
     let code = evidence::machine_code(body);
     let kind = evidence::kind(provider, class, status, &code, body);
-    let rule = settings.resolve(kind, status, &code, provider, model).clone();
+    let mut rule = settings.resolve(kind, status, &code, provider, model).clone();
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
         (_, CooldownScope::Provider) => CooldownScope::Provider,
@@ -66,7 +66,8 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     };
     let account_model = matches!(code.as_str(), "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account");
     let concurrent_limit = evidence::is_codearts_concurrent_limit(provider, status, body);
-    let hard_stop = explicit_stop || (!concurrent_limit && evidence::hard_stop(status, &code))
+    let payload_too_large = evidence::is_provider_payload_too_large(provider, status, &code, body);
+    let hard_stop = explicit_stop || (!concurrent_limit && !payload_too_large && evidence::hard_stop(status, &code))
         || matches!(kind, ErrorKind::BadRequest | ErrorKind::Content)
         || local && status == 501 && !account_model && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
@@ -76,6 +77,10 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     } else if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
+    } else if payload_too_large && !hard_stop {
+        scope = CooldownScope::Provider;
+        action = ErrorAction::SwitchProvider;
+        rule.cooldown = CooldownMode::None;
     } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto { scope = CooldownScope::Provider; }
     if matches!(kind, ErrorKind::Auth | ErrorKind::Balance) && rule.scope == CooldownScope::Auto && scope != CooldownScope::Provider {
         scope = CooldownScope::Account;
@@ -129,6 +134,9 @@ pub(super) fn plugin_stops(provider: &str, policy: &crate::server::core::provide
     if evidence::is_codearts_concurrent_limit(provider, status, body) && !policy.suspend_account {
         return false;
     }
+    if evidence::is_provider_payload_too_large(provider, status, &code, body) && !policy.suspend_account {
+        return false;
+    }
     let unsupported = kind == ErrorKind::Unsupported;
     policy.suspend_account || policy.stop_switching
         || evidence::hard_stop(status, &code) || !unsupported
@@ -177,7 +185,7 @@ mod tests {
     use serde_json::json;
 
     use super::{decide_with, plugin_stops};
-    use crate::server::config::error_policy::{CooldownScope, ErrorAction, ErrorKind, ErrorPolicySnapshot};
+    use crate::server::config::error_policy::{CooldownMode, CooldownScope, ErrorAction, ErrorKind, ErrorPolicySnapshot};
     use crate::server::core::providers::adapter::UpstreamErrorClass;
     use crate::server::core::providers::policy::ErrorPolicy;
     use crate::server::logging;
@@ -274,5 +282,133 @@ mod tests {
         assert!(wb_same_msg.hard_stop);
         assert!(!wb_same_msg.switches());
         assert_eq!(wb_same_msg.action, ErrorAction::ReturnError);
+    }
+
+    #[test]
+    fn codearts_10mib_400_triggers_provider_switch_without_cooldown() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "CodeArts 请求约 10.2 MiB，超过上游 10 MiB 上限；请压缩上下文或新建会话后重试";
+        let class = UpstreamErrorClass::Fatal {
+            status: 400,
+            message: msg.to_string(),
+            upstream_code: None,
+        };
+        let body = json!({
+            "error": {
+                "code": "invalid_request_error",
+                "message": msg,
+                "type": "invalid_request_error"
+            }
+        });
+        let decision = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &class,
+            400,
+            &body,
+            false,
+            false,
+        );
+
+        assert_eq!(decision.kind, ErrorKind::Unsupported);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchProvider);
+        assert_eq!(decision.scope, CooldownScope::Provider);
+        assert_eq!(decision.rule.cooldown, CooldownMode::None);
+        assert!(!decision.cooldown());
+        assert!(decision.switches());
+        assert!(decision.skips_provider());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("codearts", &policy, &class, 400, &body));
+    }
+
+    #[test]
+    fn http_413_triggers_provider_switch_without_cooldown() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let class_413 = UpstreamErrorClass::Fatal {
+            status: 413,
+            message: "request entity too large".to_string(),
+            upstream_code: None,
+        };
+        let body_413 = json!({ "message": "request entity too large" });
+        let d_413 = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &class_413,
+            413,
+            &body_413,
+            false,
+            false,
+        );
+        assert_eq!(d_413.kind, ErrorKind::Unsupported);
+        assert!(!d_413.hard_stop);
+        assert_eq!(d_413.action, ErrorAction::SwitchProvider);
+        assert_eq!(d_413.scope, CooldownScope::Provider);
+        assert!(!d_413.cooldown());
+
+        let class_plugin = UpstreamErrorClass::Fatal {
+            status: 413,
+            message: "请求超过大小上限".to_string(),
+            upstream_code: None,
+        };
+        let body_plugin = json!({ "code": "plugin_request_too_large", "message": "请求超过大小上限" });
+        let d_plugin = decide_with(
+            &snapshot,
+            "officeace",
+            "deepseek-v4.1-flash",
+            &class_plugin,
+            413,
+            &body_plugin,
+            false,
+            false,
+        );
+        assert_eq!(d_plugin.kind, ErrorKind::Unsupported);
+        assert!(!d_plugin.hard_stop);
+        assert_eq!(d_plugin.action, ErrorAction::SwitchProvider);
+        assert_eq!(d_plugin.scope, CooldownScope::Provider);
+        assert!(!d_plugin.cooldown());
+    }
+
+    #[test]
+    fn generic_400_and_context_length_exceeded_remain_hard_stop() {
+        let snapshot = ErrorPolicySnapshot::default();
+        for (code, message) in [
+            ("invalid_request_error", "the content of image_url.url field is unsafe"),
+            ("context_length_exceeded", "This model's maximum context length exceeded"),
+            ("", "malformed json parameter"),
+        ] {
+            let class = UpstreamErrorClass::Fatal {
+                status: 400,
+                message: message.to_string(),
+                upstream_code: None,
+            };
+            let body = if code.is_empty() {
+                json!({ "message": message })
+            } else {
+                json!({ "code": code, "message": message })
+            };
+            let decision = decide_with(
+                &snapshot,
+                "codearts",
+                "deepseek-v4.1-flash",
+                &class,
+                400,
+                &body,
+                false,
+                false,
+            );
+            assert_eq!(decision.kind, ErrorKind::BadRequest, "code={code}");
+            assert!(decision.hard_stop, "code={code}");
+            assert!(!decision.switches(), "code={code}");
+            assert_eq!(decision.action, ErrorAction::ReturnError, "code={code}");
+        }
     }
 }

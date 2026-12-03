@@ -562,6 +562,10 @@ async fn attempt_queue<'a>(
         last_error: None,
     };
 
+    let mut effective_providers: Vec<&str> = provider_ids.to_vec();
+    let mut effective_routing = ctx.routing.clone();
+    let mut last_provider: Option<String> = None;
+
     'accounts: for _ in 0..=MAX_ROUTE_ATTEMPTS {
         if ctx.telemetry.replay_guard().blocked() {
             return Err(state
@@ -571,14 +575,40 @@ async fn attempt_queue<'a>(
         if ctx.telemetry.is_cancelled() {
             return Err(cancellation::cancelled_error());
         }
+        if !state.tried_ids.is_empty()
+            && (ctx.telemetry.payload_size_fallback()
+                || state.last_error.as_ref().is_some_and(|err| {
+                    super::error_policy::is_gateway_payload_too_large(
+                        last_provider.as_deref().unwrap_or(""),
+                        err,
+                    )
+                }))
+        {
+            effective_routing.payload_size_fallback = true;
+            if let Some(failed_prov) = last_provider.as_deref().filter(|_| {
+                state.last_error.as_ref().is_some_and(|err| {
+                    super::error_policy::is_gateway_payload_too_large(
+                        last_provider.as_deref().unwrap_or(""),
+                        err,
+                    )
+                })
+            }) {
+                effective_providers.retain(|p| !p.eq_ignore_ascii_case(failed_prov));
+            }
+            if effective_providers.is_empty() {
+                if let Some(prev) = state.last_error.take() {
+                    return Err(prev);
+                }
+            }
+        }
         let mut target = match super::account_admission::select(
             service,
-            provider_ids,
+            &effective_providers,
             &cooldown_keys,
             &state.tried_ids,
             ctx.pinned_account,
             &state.conv_key,
-            &ctx.routing,
+            &effective_routing,
             connections,
             ctx.telemetry,
         )
@@ -589,6 +619,11 @@ async fn attempt_queue<'a>(
                 if let Some(prev) = state.last_error.take() {
                     if prev.code.as_deref() == Some("ttft_deadline_exceeded")
                         || is_plugin_unavailable_error(&prev)
+                        || prev.status_code == 413
+                        || matches!(
+                            prev.code.as_deref(),
+                            Some("payload_too_large" | "request_too_large" | "plugin_request_too_large")
+                        )
                     {
                         return Err(prev);
                     }
@@ -596,6 +631,7 @@ async fn attempt_queue<'a>(
                 return Err(err);
             }
         };
+        last_provider = Some(target.provider.clone());
         ctx.telemetry.set_attempt_deadline_ms(target.attempt_deadline_ms);
         if let Some(override_proxy) = ctx.proxy_override {
             target.proxy = override_proxy.clone();
@@ -655,7 +691,7 @@ async fn attempt_queue<'a>(
                 service,
                 ctx,
                 &mut state,
-                provider_ids,
+                &effective_providers,
                 &cooldown_keys,
                 target,
                 &attempt_key,
@@ -712,7 +748,7 @@ async fn attempt_queue<'a>(
                 service,
                 ctx,
                 &mut state,
-                provider_ids,
+                &effective_providers,
                 &cooldown_keys,
                 adapter_handle,
                 provider_id,
@@ -732,7 +768,7 @@ async fn attempt_queue<'a>(
             service,
             ctx,
             &mut state,
-            provider_ids,
+            &effective_providers,
             &cooldown_keys,
             adapter_handle,
             provider_id,
@@ -750,7 +786,7 @@ async fn attempt_queue<'a>(
                     ctx,
                     &mut state,
                     &cooldown_keys,
-                    provider_ids,
+                    &effective_providers,
                     ready,
                     slot,
                     connections,

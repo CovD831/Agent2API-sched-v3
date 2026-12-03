@@ -34,6 +34,8 @@ pub(crate) struct RequestRouting {
     require_account: bool,
     pub strict_vision: bool,
     vision_model: Option<String>,
+    pub request_body_bytes: usize,
+    pub payload_size_fallback: bool,
 }
 
 impl RequestRouting {
@@ -67,6 +69,8 @@ impl RequestRouting {
             vision_model: None,
             group_projection: Default::default(),
             positions: hit.positions.clone(),
+            request_body_bytes: 0,
+            payload_size_fallback: false,
         })
     }
 
@@ -200,6 +204,8 @@ impl RequestRouting {
             vision_model: None,
             group_projection: Default::default(),
             positions,
+            request_body_bytes: 0,
+            payload_size_fallback: false,
         }
     }
 

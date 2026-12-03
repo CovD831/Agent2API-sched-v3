@@ -467,7 +467,7 @@ impl UpstreamService {
             vision_compat::RequestVision::capture(&request.body)?
         } else { None };
         let route_vision = vision.clone();
-        let routing = if let Some(resumed) = &resumed_vision { resumed.routing.clone() } else {
+        let mut routing = if let Some(resumed) = &resumed_vision { resumed.routing.clone() } else {
             crate::server::core::blocking::run(move || {
                 route_context::RequestRouting::capture_request_with_group_id(
                     &route_model,
@@ -521,6 +521,7 @@ impl UpstreamService {
                 &format!("历史 sanitize：{}", history.describe()),
             );
         }
+        routing.request_body_bytes = payload::estimate_json_bytes(&upstream_body);
         // 内容处理的两个开关**按请求取一次快照**：同一次请求里各 provider 的判定用同一
         // 份值（请求进行中改设置不会让语义漂移）。上面那两处改动（stream 归一、
         // 历史 sanitize）之后 body 才算「待发送的定稿」—— 提示词/脱敏等逐家处理

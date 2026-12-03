@@ -622,7 +622,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             }
             let (view, prov_view, proxy_counter) =
                 self.snapshot_slot_views(&arena, slot, &meta, req.model, req.now_ms, &cfg.health);
-            let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+            let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
             let Some((inflight_after, lease)) = try_acquire_with_proxy(
                 slot,
                 meta.max_concurrent,
@@ -734,7 +734,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                         let deadline = policy.attempt_ttft_deadline_ms(
                                             &view,
                                             &prov_view,
-                                            req.attempt_index,
+                                            req,
                                         );
                                         let mut dec = build_decision(
                                             slot, &view, deadline, true, false, score, 1, 1,
@@ -1012,7 +1012,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             let deadline = policy.attempt_ttft_deadline_ms(
                                 &view,
                                 &prov_view,
-                                req.attempt_index,
+                                req,
                             );
                             let tel = DecisionTelemetry {
                                 picked_slot: slot.slot_id.0,
@@ -1135,7 +1135,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             let deadline = policy.attempt_ttft_deadline_ms(
                                 &view,
                                 &prov_view,
-                                req.attempt_index,
+                                req,
                             );
                             let tel = DecisionTelemetry {
                                 picked_slot: slot.slot_id.0,
@@ -1212,7 +1212,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 if ch_disp == ChannelDisposition::Open {
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                         let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                         let cand = build_pick_candidate(
                             slot,
                             &meta,
@@ -1244,7 +1244,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                         let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                         let cand = build_pick_candidate(
                             slot,
                             &meta,
@@ -1277,7 +1277,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     }
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                         let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                         let cand = build_pick_candidate(
                             slot,
                             &meta,
@@ -1301,7 +1301,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 ) {
                     if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                         let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                         let cand = build_pick_candidate(
                             slot,
                             &meta,
@@ -1335,7 +1335,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                     evaluated += 1;
                     let deadline =
-                        policy.attempt_ttft_deadline_ms(&view, &prov_view, req.attempt_index);
+                        policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                     best_candidates.push(build_pick_candidate(
                         slot,
                         &meta,
@@ -2324,6 +2324,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
         // With acc-full healthy, new flow strictly avoids DrainOnly acc-1
@@ -2372,6 +2373,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 1_000,
         };
         let (dec1, lease1) = scheduler.schedule(&req1).unwrap();
@@ -2449,6 +2451,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 1_000,
         };
         let (_d1, l1) = scheduler.schedule(&req).expect("slot 1");
@@ -2546,6 +2549,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 1_000,
         };
 
@@ -2611,6 +2615,7 @@ mod tests {
                 soft_drain_ids: None,
                 pinned_node_id: None,
                 attempt_index: 0,
+                request_body_bytes: 0,
                 now_ms: 2_000,
             };
             let expected = format!("odd-{}", pool_n - 1);
@@ -2649,6 +2654,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
         let mut counts = vec![0u64; 12];
@@ -2698,6 +2704,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
         let (dec1, lease1) = scheduler
@@ -2783,6 +2790,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 12_000,
         };
         let (dec, lease) = scheduler.schedule(&req).expect("spills to healthy tier 1 backup");
@@ -2840,6 +2848,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 12_000,
         };
         let (probe_dec, probe_lease) = scheduler
@@ -2914,6 +2923,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 3_000,
         };
         for _ in 0..8 {
@@ -2943,6 +2953,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
         let (d_cold, l_cold) = scheduler.schedule(&req).unwrap();
@@ -2992,6 +3003,81 @@ mod tests {
     }
 
     #[test]
+    fn large_request_body_relaxes_ttft_deadline_and_skips_fast_ewma_tightening() {
+        let scheduler = Scheduler::default();
+        scheduler.sync_nodes(&[NodeDescriptor::new("oa0", "officeace")], 1_000);
+        // Fast small-request EWMA (5_000ms): small requests tighten to 5_000 * 2.5 + 8_000 = 20_500ms.
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "oa0".into(),
+            model: "deepseek-v4.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(5_000),
+                total_ms: 8_000,
+                prompt_tokens: 1_000,
+                completion_tokens: 200,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 2_000,
+        });
+
+        let providers = ["officeace"];
+        let base_req = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 3_000,
+        };
+        let (d_zero, l_zero) = scheduler.schedule(&base_req).unwrap();
+        assert_eq!(d_zero.attempt_ttft_deadline_ms, 20_500);
+        drop(l_zero);
+
+        let small_req = ScheduleRequest {
+            request_body_bytes: 200 * 1024,
+            ..base_req
+        };
+        let (d_small, l_small) = scheduler.schedule(&small_req).unwrap();
+        assert_eq!(d_small.attempt_ttft_deadline_ms, 20_500);
+        drop(l_small);
+
+        let one_mib_req = ScheduleRequest {
+            request_body_bytes: 1024 * 1024,
+            ..base_req
+        };
+        let (d_1m, l_1m) = scheduler.schedule(&one_mib_req).unwrap();
+        // >= 1 MiB skips fast-EWMA tightening below base (30_000) and adds 5_000ms grace.
+        assert_eq!(d_1m.attempt_ttft_deadline_ms, 35_000);
+        drop(l_1m);
+
+        let ten_mib_req = ScheduleRequest {
+            request_body_bytes: 10 * 1024 * 1024,
+            ..base_req
+        };
+        let (d_10m, l_10m) = scheduler.schedule(&ten_mib_req).unwrap();
+        // base 30_000 + grace 41_000 = 71_000ms.
+        assert_eq!(d_10m.attempt_ttft_deadline_ms, 71_000);
+        drop(l_10m);
+
+        let huge_retry_req = ScheduleRequest {
+            attempt_index: 3,
+            request_body_bytes: 20 * 1024 * 1024,
+            ..base_req
+        };
+        let (d_cap, _l_cap) = scheduler.schedule(&huge_retry_req).unwrap();
+        assert_eq!(d_cap.attempt_ttft_deadline_ms, 90_000);
+    }
+
+    #[test]
     fn proxy_group_wave_penalizes_healthy_nodes_sharing_degraded_egress() {
         let scheduler = Scheduler::default();
         let mut nodes = Vec::new();
@@ -3036,6 +3122,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 11_000,
         };
         for _ in 0..40 {
@@ -3084,6 +3171,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: now,
         };
         let (dec_other, lease_other) =
@@ -3148,6 +3236,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: now + 1,
         };
         assert_eq!(
@@ -3183,6 +3272,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
 
@@ -3256,6 +3346,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 2_000,
         };
         for step in 0..120 {
@@ -3334,6 +3425,7 @@ mod tests {
                 soft_drain_ids: None,
                 pinned_node_id: Some(&format!("hot-{i}")),
                 attempt_index: 0,
+                request_body_bytes: 0,
                 now_ms: 3_000 + i * 10,
             };
             let (_d, l) = scheduler.schedule(&req_pinned).unwrap();
@@ -3352,6 +3444,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 3_500,
         };
         let (dec_sticky, lease_sticky) = scheduler.schedule(&req_sticky).unwrap();
@@ -3373,6 +3466,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 4_000,
         };
         for _ in 0..8 {
@@ -3440,6 +3534,7 @@ mod tests {
             soft_drain_ids: Some(&soft_drain),
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 10_000,
         };
         let (dec_sticky, lease_sticky) = scheduler.schedule(&req_sticky).expect("sticky keeps oa-1");
@@ -3588,6 +3683,7 @@ mod tests {
                 soft_drain_ids: None,
                 pinned_node_id: None,
                 attempt_index: 0,
+                request_body_bytes: 0,
                 now_ms: 12_000,
             };
             let (dec, lease) = scheduler.schedule(&req).expect("spills to officeace");
@@ -3607,6 +3703,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 12_500,
         };
         let (dec_other, lease_other) = scheduler.schedule(&req_other).unwrap();
@@ -3625,6 +3722,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 71_500,
         };
         let (probe1, lease_p1) = scheduler.schedule(&req_half_open).expect("first gets HalfOpen probe");
@@ -3784,6 +3882,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 20_000,
         };
         let (dec_new, l_new) = scheduler.schedule(&req_new).unwrap();
@@ -3951,6 +4050,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 15_000,
         };
         let (dec_stk, l_stk) = scheduler.schedule(&req_stk).unwrap();
@@ -4007,6 +4107,7 @@ mod tests {
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: 6_000,
         };
         let (dec, lease) = scheduler

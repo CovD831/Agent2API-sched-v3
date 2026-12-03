@@ -212,12 +212,26 @@ pub(super) fn select_target_account_sync(
     });
     let (effective_providers, share_blocked_provider, share_sticky_only_providers) =
         if pinned.is_none() {
-            service.governance.filter_share_providers(
+            let routing_snap = service.store.routing_snapshot();
+            let present_providers: Vec<&str> = providers
+                .iter()
+                .copied()
+                .filter(|p| routing_snap.by_provider.get(*p).is_some_and(|list| !list.is_empty()))
+                .collect();
+            let candidates = if present_providers.is_empty() {
+                providers.to_vec()
+            } else {
+                present_providers
+            };
+            super::payload::filter_providers_with_body_and_share(
+                service,
                 keys.request_model(),
-                providers.to_vec(),
+                candidates,
                 sticky_provider.as_deref(),
+                request_routing.request_body_bytes,
+                request_routing.payload_size_fallback,
+                !tried_ids.is_empty(),
                 now_u2,
-                crate::server::core::governance::share_regulator::LogMode::BlockOnly,
             )
         } else {
             (providers.to_vec(), None, Vec::new())
@@ -1073,12 +1087,26 @@ pub(super) fn pick_next_account(
     }
     let now_u2 = logging::now_ms();
     let (effective_providers, _, _) = if pinned.is_none() {
-        service.governance.filter_share_providers(
+        let routing_snap = service.store.routing_snapshot();
+        let present_providers: Vec<&str> = providers
+            .iter()
+            .copied()
+            .filter(|p| routing_snap.by_provider.get(*p).is_some_and(|list| !list.is_empty()))
+            .collect();
+        let candidates = if present_providers.is_empty() {
+            providers.to_vec()
+        } else {
+            present_providers
+        };
+        super::payload::filter_providers_with_body_and_share(
+            service,
             keys.request_model(),
-            providers.to_vec(),
+            candidates,
             None,
+            request_routing.request_body_bytes,
+            request_routing.payload_size_fallback,
+            !tried_ids.is_empty(),
             now_u2,
-            crate::server::core::governance::share_regulator::LogMode::BlockOnly,
         )
     } else {
         (providers.to_vec(), None, Vec::new())

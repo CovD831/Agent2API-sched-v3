@@ -9,6 +9,14 @@ use super::payload::ProviderContext;
 
 pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_>, providers: &[&str], keys: &rotate::CooldownKeys<'_>,
     target: &RouteTarget, error: &mut GatewayError, tried: &mut Vec<String>, switches_left: &mut usize, switch_total: usize) -> bool {
+    let payload_too_large = error_policy::is_gateway_payload_too_large(&target.provider, error);
+    if payload_too_large {
+        ctx.telemetry.mark_payload_size_fallback();
+        if error.status_code == 400 {
+            error.status_code = 413;
+            error.code = Some("payload_too_large".to_string());
+        }
+    }
     let model = error.routing_error.as_ref().map(|decision| decision.model.clone()).unwrap_or_else(|| {
         target.account.as_ref().map(|account| keys.for_account(account)).unwrap_or_else(|| keys.for_provider(&target.provider))
     });
@@ -59,8 +67,21 @@ pub(super) fn finish_failure(service: &UpstreamService, ctx: &ProviderContext<'_
         error_policy::exclude_provider(service, providers, keys.request_model(), &target.provider, tried, ctx.pinned_account, &ctx.routing);
     }
     if let Some(id) = target.attempt_key() { tried.retain(|other| other != &id); tried.push(id); }
+    let mut next_routing = ctx.routing.clone();
+    if payload_too_large || ctx.telemetry.payload_size_fallback() {
+        next_routing.payload_size_fallback = true;
+    }
+    let next_providers: Vec<&str> = if decision.skips_provider() {
+        providers
+            .iter()
+            .copied()
+            .filter(|provider| !provider.eq_ignore_ascii_case(&target.provider))
+            .collect()
+    } else {
+        providers.to_vec()
+    };
     let Some(next) = crate::server::core::blocking::in_place(|| {
-        rotate::pick_next_account(service, providers, keys, tried, ctx.pinned_account, &ctx.routing)
+        rotate::pick_next_account(service, &next_providers, keys, tried, ctx.pinned_account, &next_routing)
     }) else {
         ctx.telemetry.note_error_policy(json!({ "reason": "当前路由没有其他可用对象" })); return false;
     };

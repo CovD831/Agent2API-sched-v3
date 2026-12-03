@@ -56,6 +56,7 @@ pub fn run_trace_replay<P: SchedulingPolicy>(
             soft_drain_ids: None,
             pinned_node_id: None,
             attempt_index: 0,
+            request_body_bytes: 0,
             now_ms: item.arrival_ms,
         };
         match scheduler.schedule(&req) {

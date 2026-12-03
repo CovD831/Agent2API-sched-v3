@@ -32,8 +32,24 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
         &self,
         node: &NodeRuntimeView<'_>,
         provider: &ProviderRuntimeView,
-        attempt_index: u8,
+        req: &ScheduleRequest<'_>,
     ) -> u64;
+}
+
+const LARGE_BODY_GRACE_START_BYTES: usize = 256 * 1024;
+const LARGE_BODY_NO_TIGHTEN_BYTES: usize = 1024 * 1024;
+const MAX_LARGE_BODY_GRACE_MS: u64 = 45_000;
+const MAX_LARGE_BODY_DEADLINE_MS: u64 = 90_000;
+
+/// Extra TTFT prefill grace (ms) scaled smoothly for large prompts (`>= 256 KiB`),
+/// preventing fast small-request EWMAs from prematurely killing large-context requests.
+fn payload_ttft_grace_ms(request_body_bytes: usize) -> u64 {
+    if request_body_bytes < LARGE_BODY_GRACE_START_BYTES {
+        return 0;
+    }
+    let excess = (request_body_bytes - LARGE_BODY_GRACE_START_BYTES) as u64;
+    let scaled = 2_000u64.saturating_add(excess.saturating_mul(4_000) / (1024 * 1024));
+    scaled.min(MAX_LARGE_BODY_GRACE_MS)
 }
 
 /// Configuration for Phase-1 [`HysteresisLoadBalancePolicy`].
@@ -186,7 +202,7 @@ impl SchedulingPolicy for HysteresisLoadBalancePolicy {
         &self,
         _node: &NodeRuntimeView<'_>,
         provider: &ProviderRuntimeView,
-        attempt_index: u8,
+        req: &ScheduleRequest<'_>,
     ) -> u64 {
         let base = self
             .config
@@ -194,18 +210,27 @@ impl SchedulingPolicy for HysteresisLoadBalancePolicy {
             .get(&provider.provider)
             .copied()
             .unwrap_or(self.config.default_ttft_deadline_ms);
-        let effective_base = if provider.provider_ewma_ttft_ms > 0.0 && !provider.wave_degraded {
+        let grace_ms = payload_ttft_grace_ms(req.request_body_bytes);
+        let effective_base = if req.request_body_bytes < LARGE_BODY_NO_TIGHTEN_BYTES
+            && provider.provider_ewma_ttft_ms > 0.0
+            && !provider.wave_degraded
+        {
             ((provider.provider_ewma_ttft_ms * 2.5 + 8_000.0) as u64).clamp(15_000.min(base), base)
         } else {
             base
         };
+        let attempt_relax = u64::from(req.attempt_index) * 5_000;
+        if grace_ms > 0 {
+            return effective_base
+                .saturating_add(grace_ms)
+                .saturating_add(attempt_relax)
+                .min(MAX_LARGE_BODY_DEADLINE_MS);
+        }
         // Slightly relax deadline on final fallback attempt to avoid premature abort when all fast channels failed.
-        if attempt_index == 0 {
+        if req.attempt_index == 0 {
             effective_base
         } else {
-            effective_base
-                .saturating_add(u64::from(attempt_index) * 5_000)
-                .min(60_000)
+            effective_base.saturating_add(attempt_relax).min(60_000)
         }
     }
 }
@@ -303,7 +328,7 @@ impl SchedulingPolicy for PrimalDualCongestionPolicy {
         &self,
         node: &NodeRuntimeView<'_>,
         provider: &ProviderRuntimeView,
-        attempt_index: u8,
+        req: &ScheduleRequest<'_>,
     ) -> u64 {
         let mu = if provider.provider_ewma_ttft_ms > 0.0 {
             provider.provider_ewma_ttft_ms
@@ -312,9 +337,23 @@ impl SchedulingPolicy for PrimalDualCongestionPolicy {
         } else {
             self.base_deadline_ms as f64 * 0.4
         };
+        let grace_ms = payload_ttft_grace_ms(req.request_body_bytes);
         // Optimal stopping rule approximation: E[T_switch] + tail buffer
         let opt = (mu * 2.5 + 6_000.0) as u64;
-        opt.clamp(10_000, 45_000)
-            .saturating_add(u64::from(attempt_index) * 5_000)
+        let floor_ms = if req.request_body_bytes >= LARGE_BODY_NO_TIGHTEN_BYTES {
+            self.base_deadline_ms.clamp(30_000, 45_000)
+        } else {
+            10_000
+        };
+        let clamped = opt.clamp(floor_ms, 45_000);
+        let attempt_relax = u64::from(req.attempt_index) * 5_000;
+        if grace_ms > 0 {
+            clamped
+                .saturating_add(grace_ms)
+                .saturating_add(attempt_relax)
+                .min(MAX_LARGE_BODY_DEADLINE_MS)
+        } else {
+            clamped.saturating_add(attempt_relax)
+        }
     }
 }

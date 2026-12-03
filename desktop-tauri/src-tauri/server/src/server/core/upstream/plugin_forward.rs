@@ -123,7 +123,19 @@ pub(super) async fn forward(
 }
 
 fn is_explicit_pre_exec_rejection(error: &GatewayError) -> bool {
-    if matches!(error.status_code, 401 | 402 | 429) {
+    if matches!(error.status_code, 401 | 402 | 413 | 429) {
+        return true;
+    }
+    if matches!(
+        error.code.as_deref(),
+        Some("payload_too_large" | "request_too_large" | "plugin_request_too_large")
+    ) {
+        return true;
+    }
+    if error.status_code == 400
+        && (error.message.contains("超过上游 10 MiB 上限")
+            || (error.message.contains("CodeArts 请求约") && error.message.contains("超过上游")))
+    {
         return true;
     }
     if matches!(error.status_code, 400 | 409)
@@ -160,5 +172,21 @@ mod tests {
         assert!(is_explicit_pre_exec_rejection(&err_400));
         assert!(!is_explicit_pre_exec_rejection(&generic_409));
         assert!(!is_explicit_pre_exec_rejection(&err_502));
+    }
+
+    #[test]
+    fn payload_too_large_allows_replay_unfreeze() {
+        let codearts_10m = GatewayError::with_status(
+            400,
+            "CodeArts 请求约 10.2 MiB，超过上游 10 MiB 上限；请压缩上下文或新建会话后重试",
+        );
+        let status_413 = GatewayError::with_status(413, "请求超过大小上限");
+        let plugin_too_large = GatewayError::with_status(400, "too big").with_code("plugin_request_too_large");
+        let generic_400 = GatewayError::with_status(400, "the content of image_url.url field is unsafe");
+
+        assert!(is_explicit_pre_exec_rejection(&codearts_10m));
+        assert!(is_explicit_pre_exec_rejection(&status_413));
+        assert!(is_explicit_pre_exec_rejection(&plugin_too_large));
+        assert!(!is_explicit_pre_exec_rejection(&generic_400));
     }
 }

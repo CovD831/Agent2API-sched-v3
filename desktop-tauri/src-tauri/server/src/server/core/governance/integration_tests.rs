@@ -1691,3 +1691,106 @@ fn isolated_governance_engines_do_not_leak_state() {
     assert!(!g1.admission_peek_for_sticky(&rc_acc, false, now + 1000));
     assert!(g2.admission_peek_for_sticky(&rc_acc, false, now + 1000));
 }
+
+#[test]
+fn large_body_skips_codearts_and_bypasses_officeace_share_cap_while_small_body_obeys_cap() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::large_body_skips_codearts_and_bypasses_officeace_share_cap_while_small_body_obeys_cap"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["officeace", "codearts"]);
+            let model = "deepseek-v4.1-flash";
+            let gov = Arc::new(GovernanceEngine::new(None));
+            gov.share_regulator.set_config_override_for_test(Some(
+                ShareTargetConfig::parse_kv_value(Some(
+                    r#"{"enabled":true,"preserveSticky":true,"windowMinutes":15,"models":{"deepseek-v4.1-flash":70}}"#,
+                )),
+            ));
+            let (_dir, service, ids) = setup_store_and_service(
+                None,
+                gov.clone(),
+                &[
+                    ("oa-large", "officeace", 10, true),
+                    ("ca-large", "codearts", 20, true),
+                ],
+            );
+            let oa_id = ids[0].clone();
+            let ca_id = ids[1].clone();
+            let keys = routing::CooldownKeys::new(model);
+            let mut small_routing = test_routing(&service, model);
+            small_routing.request_body_bytes = 100 * 1024;
+            let now = logging::now_ms();
+
+            // Push officeace share to 90% (> 70% cap).
+            for _ in 0..9 {
+                gov.record_primary_pick(model, "officeace", now);
+            }
+            gov.record_primary_pick(model, "codearts", now);
+
+            // 1) Small request obeys officeace share cap -> selects codearts.
+            let small_pick = service
+                .try_select_fast_for_test(
+                    &["officeace", "codearts"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-small",
+                    &small_routing,
+                )
+                .unwrap()
+                .expect("small payload obeys share cap and picks codearts");
+            assert_eq!(small_pick.provider, "codearts");
+            assert_eq!(small_pick.account_id.as_deref(), Some(ca_id.as_str()));
+
+            // 2) Large request skips codearts and bypasses officeace share cap -> selects officeace.
+            let mut large_routing = small_routing.clone();
+            large_routing.request_body_bytes = 10 * 1024 * 1024;
+            let large_pick = service
+                .try_select_fast_for_test(
+                    &["officeace", "codearts"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-large-cold",
+                    &large_routing,
+                )
+                .unwrap()
+                .expect("large payload skips codearts and bypasses share cap onto officeace");
+            assert_eq!(large_pick.provider, "officeace");
+            assert_eq!(large_pick.account_id.as_deref(), Some(oa_id.as_str()));
+
+            // 3) Session previously sticky on codearts also migrates off codearts to officeace when body grows >= 9 MiB.
+            service.bind_sticky_for_test("sess-ca-grow", model, &ca_id, now, 3_600_000);
+            let grown_pick = service
+                .try_select_fast_for_test(
+                    &["officeace", "codearts"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-ca-grow",
+                    &large_routing,
+                )
+                .unwrap()
+                .expect("grown sticky codearts session must migrate to officeace");
+            assert_eq!(grown_pick.provider, "officeace");
+            assert_eq!(grown_pick.account_id.as_deref(), Some(oa_id.as_str()));
+
+            // 4) CodeArts-only pool never drops to empty for large requests (allows plugin to report clean 413/10 MiB).
+            let ca_only_pick = service
+                .try_select_fast_for_test(
+                    &["codearts"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-ca-only",
+                    &large_routing,
+                )
+                .unwrap()
+                .expect("codearts-only pool preserves codearts candidate");
+            assert_eq!(ca_only_pick.provider, "codearts");
+            assert_eq!(ca_only_pick.account_id.as_deref(), Some(ca_id.as_str()));
+        },
+    );
+}

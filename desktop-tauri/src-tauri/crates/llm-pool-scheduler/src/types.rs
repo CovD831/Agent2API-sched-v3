@@ -134,6 +134,8 @@ pub struct ScheduleRequest<'a> {
     pub pinned_node_id: Option<&'a str>,
     /// Attempt index within this request (`0` = initial attempt).
     pub attempt_index: u8,
+    /// Estimated serialized outbound request body size in bytes (`0` if unknown / small).
+    pub request_body_bytes: usize,
     /// Current epoch timestamp in milliseconds.
     pub now_ms: i64,
 }

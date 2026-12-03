@@ -650,3 +650,138 @@ pub(super) async fn apply_reasoning(
         }
     }
 }
+
+/// CodeArts 上游硬上限 10 MiB；留约 1 MiB 给 JSON 转义与插件封装字段，
+/// 超出时优先跳过 codearts 直接交由支持大包的渠道承接。
+pub(crate) const CODEARTS_PREFILTER_BODY_BYTES: usize = 9 * 1024 * 1024;
+
+pub(crate) fn provider_prefilter_body_limit(provider: &str) -> Option<usize> {
+    if provider.eq_ignore_ascii_case("codearts") {
+        Some(CODEARTS_PREFILTER_BODY_BYTES)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn provider_accepts_body_bytes(provider: &str, body_bytes: usize) -> bool {
+    body_bytes == 0 || provider_prefilter_body_limit(provider).is_none_or(|limit| body_bytes < limit)
+}
+
+/// $O(\text{nodes})$ 零分配估算序列化 JSON 字节数下界（字符串按原始字节长 + 引号计，
+/// 转义只会让实际体积更大，不会低估成过度过滤小包）。
+pub(crate) fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 8,
+        Value::String(s) => s.len().saturating_add(2),
+        Value::Array(items) => {
+            let inner: usize = items.iter().map(estimate_json_bytes).sum();
+            2usize
+                .saturating_add(items.len().saturating_sub(1))
+                .saturating_add(inner)
+        }
+        Value::Object(map) => {
+            let inner: usize = map
+                .iter()
+                .map(|(k, v)| k.len().saturating_add(3).saturating_add(estimate_json_bytes(v)))
+                .sum();
+            2usize
+                .saturating_add(map.len().saturating_sub(1))
+                .saturating_add(inner)
+        }
+    }
+}
+
+/// 根据估算请求体大小前置过滤有硬体积上限的提供商，并在需要承接大包或体积超限回切时
+/// 放行被份额管制拦截的高上限提供商（常规小请求仍严格遵守份额管制，零静默回退）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn filter_providers_with_body_and_share<'a>(
+    service: &super::UpstreamService,
+    model: &str,
+    candidates: Vec<&'a str>,
+    sticky_provider: Option<&str>,
+    body_bytes: usize,
+    payload_size_fallback: bool,
+    attempt_is_retry: bool,
+    now_ms: i64,
+) -> (Vec<&'a str>, Option<String>, Vec<String>) {
+    let body_ok: Vec<&str> = if body_bytes > 0 {
+        candidates
+            .iter()
+            .copied()
+            .filter(|p| provider_accepts_body_bytes(p, body_bytes))
+            .collect()
+    } else {
+        candidates.clone()
+    };
+    let body_filtered_out =
+        body_bytes > 0 && !body_ok.is_empty() && body_ok.len() < candidates.len();
+    let capable_providers = if body_filtered_out {
+        body_ok
+    } else {
+        candidates
+    };
+    let effective_sticky = sticky_provider
+        .filter(|sp| capable_providers.iter().any(|p| p.eq_ignore_ascii_case(sp)));
+
+    let (mut scoped, mut blocked_provider, mut sticky_only) =
+        service.governance.filter_share_providers(
+            model,
+            capable_providers.clone(),
+            effective_sticky,
+            now_ms,
+            crate::server::core::governance::share_regulator::LogMode::BlockOnly,
+        );
+
+    let payload_exempt = body_filtered_out || payload_size_fallback;
+    if payload_exempt
+        && (scoped.is_empty()
+            || (attempt_is_retry && blocked_provider.is_some())
+            || (effective_sticky.is_none()
+                && !sticky_only.is_empty()
+                && scoped
+                    .iter()
+                    .all(|p| sticky_only.iter().any(|s| s.eq_ignore_ascii_case(p))))
+            || (!sticky_only.is_empty() && capable_providers.len() == 1))
+    {
+        scoped = capable_providers;
+        blocked_provider = None;
+        sticky_only.clear();
+    }
+
+    (scoped, blocked_provider, sticky_only)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        estimate_json_bytes, provider_accepts_body_bytes, CODEARTS_PREFILTER_BODY_BYTES,
+    };
+
+    #[test]
+    fn estimate_json_bytes_bounds_small_nested_and_large_payloads() {
+        let small = json!({ "model": "deepseek-v4.1-flash", "messages": [{ "role": "user", "content": "hi" }] });
+        let exact_small = serde_json::to_vec(&small).unwrap().len();
+        let est_small = estimate_json_bytes(&small);
+        assert!(est_small > 0 && est_small <= exact_small + 32, "est={est_small} exact={exact_small}");
+
+        let large_text = "x".repeat(CODEARTS_PREFILTER_BODY_BYTES);
+        let large = json!({ "model": "deepseek-v4.1-flash", "messages": [{ "role": "user", "content": large_text }] });
+        let est_large = estimate_json_bytes(&large);
+        assert!(est_large >= CODEARTS_PREFILTER_BODY_BYTES, "est_large={est_large}");
+    }
+
+    #[test]
+    fn provider_accepts_body_bytes_filters_only_codearts_above_9mib() {
+        assert!(provider_accepts_body_bytes("codearts", 0));
+        assert!(provider_accepts_body_bytes("codearts", CODEARTS_PREFILTER_BODY_BYTES - 1));
+        assert!(!provider_accepts_body_bytes("codearts", CODEARTS_PREFILTER_BODY_BYTES));
+        assert!(!provider_accepts_body_bytes("CodeArts", 10 * 1024 * 1024));
+        assert!(provider_accepts_body_bytes("officeace", 15 * 1024 * 1024));
+        assert!(provider_accepts_body_bytes("raccoon", 15 * 1024 * 1024));
+    }
+}

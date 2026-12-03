@@ -509,6 +509,8 @@ pub struct RequestTelemetry {
     cancel: Mutex<Option<Arc<super::cancellation::CancelToken>>>,
     /// 当前尝试的首包救援超时毫秒数（`0` = 未设置，沿用全局等待响应头超时）。
     attempt_deadline_ms: std::sync::atomic::AtomicU64,
+    /// 本请求是否已因单路体积上限触发跨商切流（允许后续尝试与选路豁免单商份额封顶）。
+    payload_size_fallback: std::sync::atomic::AtomicBool,
     /// 请求收尾（含流式结束）时向 `llm-pool-scheduler` 回传终态遥测的上下文。
     scheduler_settle: Mutex<Option<Arc<super::scheduler_bridge::SchedulerSettleContext>>>,
     governance: Mutex<Option<Arc<crate::server::core::governance::GovernanceEngine>>>,
@@ -549,6 +551,7 @@ impl RequestTelemetry {
             live: Mutex::new(LiveWrite::default()),
             cancel: Mutex::new(None),
             attempt_deadline_ms: std::sync::atomic::AtomicU64::new(0),
+            payload_size_fallback: std::sync::atomic::AtomicBool::new(false),
             scheduler_settle: Mutex::new(None),
             governance: Mutex::new(None),
             model_gate_checked_attempt: Mutex::new(-1),
@@ -569,6 +572,16 @@ impl RequestTelemetry {
             .attempt_deadline_ms
             .load(std::sync::atomic::Ordering::Acquire);
         (v > 0).then_some(v)
+    }
+
+    pub(crate) fn mark_payload_size_fallback(&self) {
+        self.payload_size_fallback
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn payload_size_fallback(&self) -> bool {
+        self.payload_size_fallback
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// 建一个已带关联 id 的槽位（三个对话入口都走这条：转发开始前生成一次）。

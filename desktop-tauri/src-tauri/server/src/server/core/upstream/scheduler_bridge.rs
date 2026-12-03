@@ -478,14 +478,17 @@ fn try_select_fast_inner(
         None
     };
 
-    // Per-provider rolling share gate + sticky preservation.
+    // Body-size pre-filter + per-provider rolling share gate + sticky preservation.
     let (scoped_providers, share_blocked_provider, share_sticky_only_providers) =
-        service.governance.filter_share_providers(
+        super::payload::filter_providers_with_body_and_share(
+            service,
             keys.request_model(),
             scoped_providers,
             sticky_provider.as_deref(),
+            request_routing.request_body_bytes,
+            request_routing.payload_size_fallback,
+            !tried_ids.is_empty(),
             now,
-            crate::server::core::governance::share_regulator::LogMode::BlockOnly,
         );
     if scoped_providers.is_empty() {
         if let Some(blocked) = share_blocked_provider.as_deref() {
@@ -626,6 +629,7 @@ fn try_select_fast_inner(
             soft_drain_ids: soft_drain_set.as_ref(),
             pinned_node_id: None,
             attempt_index: (tried_ids.len().min(u8::MAX as usize)) as u8,
+            request_body_bytes: request_routing.request_body_bytes,
             now_ms: now,
         };
 

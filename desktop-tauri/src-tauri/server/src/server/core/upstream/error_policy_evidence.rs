@@ -32,6 +32,26 @@ pub(super) fn is_codearts_concurrent_limit(provider: &str, status: u16, body: &V
         })
 }
 
+pub(crate) fn is_provider_payload_too_large(provider: &str, status: u16, code: &str, body: &Value) -> bool {
+    if status == 413
+        || matches!(code, "payload_too_large" | "request_too_large" | "plugin_request_too_large")
+    {
+        return true;
+    }
+    provider == "codearts"
+        && status == 400
+        && message_texts(body).any(|text| {
+            text.contains("超过上游 10 MiB 上限")
+                || (text.contains("CodeArts 请求约") && text.contains("超过上游"))
+        })
+}
+
+pub(crate) fn is_gateway_payload_too_large(provider: &str, error: &GatewayError) -> bool {
+    let status = u16::try_from(error.status_code).unwrap_or(0);
+    let code = error.code.as_deref().unwrap_or("");
+    is_provider_payload_too_large(provider, status, code, &detail(error))
+}
+
 pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code: &str, body: &Value) -> ErrorKind {
     if matches!(class, UpstreamErrorClass::ContentBlocked { .. }) { return ErrorKind::Content; }
     if matches!(class, UpstreamErrorClass::TokenExpired { .. }) { return ErrorKind::Auth; }
@@ -69,6 +89,9 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     }
     if is_codearts_concurrent_limit(provider, status, body) {
         return ErrorKind::RateLimit;
+    }
+    if is_provider_payload_too_large(provider, status, code, body) {
+        return ErrorKind::Unsupported;
     }
     if matches!(status, 400 | 413 | 422) || matches!(code, "context_length_exceeded" | "payload_too_large" | "invalid_request_error"
         | "invalid_request" | "context_window_exceeded" | "model_context_window_exceeded") { return ErrorKind::BadRequest; }
