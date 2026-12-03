@@ -16,8 +16,24 @@ const DEFAULT_MAX_ENTRIES: usize = 131_072;
 struct StickyEntry {
     slot_id: SlotId,
     node_id: String,
+    sticky_key: String,
+    model: String,
+    created_at_ms: i64,
     updated_at_ms: i64,
     expires_at_ms: i64,
+    hits: u64,
+}
+
+/// Read-only snapshot of an active sticky binding in [`ShardedStickyTable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StickyEntrySnapshot {
+    pub sticky_key: String,
+    pub model: String,
+    pub node_id: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub hits: u64,
 }
 
 #[derive(Default)]
@@ -91,6 +107,7 @@ impl ShardedStickyTable {
             Some(entry) if entry.expires_at_ms > now_ms => {
                 entry.updated_at_ms = now_ms;
                 entry.expires_at_ms = now_ms.saturating_add(ttl_ms);
+                entry.hits = entry.hits.saturating_add(1);
                 return Some((entry.slot_id, entry.node_id.clone()));
             }
             Some(_) => true,
@@ -120,13 +137,23 @@ impl ShardedStickyTable {
         if !shard.entries.contains_key(&hash) && shard.entries.len() >= self.max_per_shard {
             evict_bounded(&mut shard, now_ms);
         }
+        let (created_at_ms, hits) = shard
+            .entries
+            .get(&hash)
+            .filter(|prev| prev.expires_at_ms > now_ms && prev.node_id == node_id)
+            .map(|prev| (prev.created_at_ms, prev.hits))
+            .unwrap_or((now_ms, 0));
         shard.entries.insert(
             hash,
             StickyEntry {
                 slot_id,
                 node_id: node_id.to_string(),
+                sticky_key: sticky_key.to_string(),
+                model: model.to_string(),
+                created_at_ms,
                 updated_at_ms: now_ms,
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
+                hits,
             },
         );
     }
@@ -139,6 +166,44 @@ impl ShardedStickyTable {
         let hash = composite_hash(sticky_key, model);
         let mut shard = self.locate(hash).lock().unwrap_or_else(|e| e.into_inner());
         shard.entries.remove(&hash);
+    }
+
+    /// Removes all entries matching `predicate(sticky_key, model)` across all 64 shards.
+    pub fn remove_matching(&self, predicate: impl Fn(&str, &str) -> bool) -> usize {
+        let mut removed = 0usize;
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let before = guard.entries.len();
+            guard
+                .entries
+                .retain(|_, entry| !predicate(&entry.sticky_key, &entry.model));
+            removed = removed.saturating_add(before.saturating_sub(guard.entries.len()));
+        }
+        removed
+    }
+
+    /// Read-only snapshot of live sticky bindings (pruning expired entries without refreshing TTLs).
+    pub fn snapshot_entries(&self, model: Option<&str>, now_ms: i64) -> Vec<StickyEntrySnapshot> {
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            guard.entries.retain(|_, entry| entry.expires_at_ms > now_ms);
+            for entry in guard.entries.values() {
+                if model.is_none_or(|m| entry.model.eq_ignore_ascii_case(m)) {
+                    out.push(StickyEntrySnapshot {
+                        sticky_key: entry.sticky_key.clone(),
+                        model: entry.model.clone(),
+                        node_id: entry.node_id.clone(),
+                        created_at_ms: entry.created_at_ms,
+                        updated_at_ms: entry.updated_at_ms,
+                        expires_at_ms: entry.expires_at_ms,
+                        hits: entry.hits,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        out
     }
 
     pub fn clear_all(&self) {

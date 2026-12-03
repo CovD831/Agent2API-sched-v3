@@ -549,7 +549,13 @@ impl GuardState {
         entry
     }
 
-    pub fn classify_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> PeekState {
+    pub fn classify_peek_with_rhythm(
+        &self,
+        account_id: &str,
+        cohort: Cohort,
+        include_rhythm: bool,
+        now_ms: i64,
+    ) -> PeekState {
         let Some(entry) = self.accounts.get(account_id) else {
             return PeekState::Clear;
         };
@@ -561,6 +567,9 @@ impl GuardState {
                 return PeekState::Clear;
             }
             RestrictedDecision::Clear => {}
+        }
+        if !include_rhythm {
+            return PeekState::Clear;
         }
         let hard_ceiling = self.cfg.ceiling_for(cohort).saturating_mul(2);
         if hard_ceiling > 0 {
@@ -596,11 +605,31 @@ impl GuardState {
         }
     }
 
+    pub fn classify_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> PeekState {
+        self.classify_peek_with_rhythm(account_id, cohort, true, now_ms)
+    }
+
     pub fn is_admissible_peek(&self, account_id: &str, cohort: Cohort, now_ms: i64) -> bool {
         matches!(
             self.classify_peek(account_id, cohort, now_ms),
             PeekState::Clear
         )
+    }
+
+    pub fn is_admissible_peek_sticky_with_rhythm(
+        &self,
+        account_id: &str,
+        cohort: Cohort,
+        is_sticky_hit: bool,
+        include_rhythm: bool,
+        now_ms: i64,
+    ) -> bool {
+        let state = self.classify_peek_with_rhythm(account_id, cohort, include_rhythm, now_ms);
+        if !is_sticky_hit {
+            matches!(state, PeekState::Clear)
+        } else {
+            !matches!(state, PeekState::HardBlock)
+        }
     }
 
     pub fn is_admissible_peek_sticky(
@@ -610,13 +639,34 @@ impl GuardState {
         is_sticky_hit: bool,
         now_ms: i64,
     ) -> bool {
-        if !is_sticky_hit {
-            return self.is_admissible_peek(account_id, cohort, now_ms);
+        self.is_admissible_peek_sticky_with_rhythm(account_id, cohort, is_sticky_hit, true, now_ms)
+    }
+
+    pub fn admission_sticky_with_rhythm(
+        &mut self,
+        account_id: &str,
+        cohort: Cohort,
+        is_sticky_hit: bool,
+        include_rhythm: bool,
+        now_ms: i64,
+    ) -> bool {
+        if !include_rhythm {
+            let cfg = self.cfg.clone();
+            let entry = self.account_mut(account_id, cohort, now_ms);
+            return match restricted_decide(&cfg, entry.restricted.as_ref(), now_ms) {
+                RestrictedDecision::Blocked { .. } | RestrictedDecision::ProbeExhausted { .. } => {
+                    false
+                }
+                RestrictedDecision::Probe => {
+                    if let Some(state) = entry.restricted.as_mut() {
+                        restricted_record_probe(&cfg, state, now_ms);
+                    }
+                    true
+                }
+                RestrictedDecision::Clear => true,
+            };
         }
-        !matches!(
-            self.classify_peek(account_id, cohort, now_ms),
-            PeekState::HardBlock
-        )
+        self.admission_sticky(account_id, cohort, is_sticky_hit, now_ms)
     }
 
     pub fn admission_sticky(
@@ -863,25 +913,11 @@ impl RestrictionGuardController {
         work(&mut guard)
     }
 
-    pub fn admission_for_sticky(&self, account: &Value, is_sticky_hit: bool, now_ms: i64) -> bool {
-        if !routing::provider_of(account).eq_ignore_ascii_case(&self.target_provider) {
-            return true;
-        }
-        let Some(id) = routing::account_id(account) else {
-            return true;
-        };
-        let cohort = cohort_of(account);
-        self.with_state(|state| state.admission_sticky(id, cohort, is_sticky_hit, now_ms))
-    }
-
-    pub fn admission_for(&self, account: &Value, now_ms: i64) -> bool {
-        self.admission_for_sticky(account, false, now_ms)
-    }
-
-    pub fn admission_peek_for_sticky(
+    pub fn admission_for_sticky_with_rhythm(
         &self,
         account: &Value,
         is_sticky_hit: bool,
+        include_rhythm: bool,
         now_ms: i64,
     ) -> bool {
         if !routing::provider_of(account).eq_ignore_ascii_case(&self.target_provider) {
@@ -891,17 +927,62 @@ impl RestrictionGuardController {
             return true;
         };
         let cohort = cohort_of(account);
-        self.with_state(|state| state.is_admissible_peek_sticky(id, cohort, is_sticky_hit, now_ms))
+        self.with_state(|state| {
+            state.admission_sticky_with_rhythm(id, cohort, is_sticky_hit, include_rhythm, now_ms)
+        })
+    }
+
+    pub fn admission_for_sticky(&self, account: &Value, is_sticky_hit: bool, now_ms: i64) -> bool {
+        self.admission_for_sticky_with_rhythm(account, is_sticky_hit, true, now_ms)
+    }
+
+    pub fn admission_for(&self, account: &Value, now_ms: i64) -> bool {
+        self.admission_for_sticky(account, false, now_ms)
+    }
+
+    pub fn admission_peek_for_sticky_with_rhythm(
+        &self,
+        account: &Value,
+        is_sticky_hit: bool,
+        include_rhythm: bool,
+        now_ms: i64,
+    ) -> bool {
+        if !routing::provider_of(account).eq_ignore_ascii_case(&self.target_provider) {
+            return true;
+        }
+        let Some(id) = routing::account_id(account) else {
+            return true;
+        };
+        let cohort = cohort_of(account);
+        self.with_state(|state| {
+            state.is_admissible_peek_sticky_with_rhythm(
+                id,
+                cohort,
+                is_sticky_hit,
+                include_rhythm,
+                now_ms,
+            )
+        })
+    }
+
+    pub fn admission_peek_for_sticky(
+        &self,
+        account: &Value,
+        is_sticky_hit: bool,
+        now_ms: i64,
+    ) -> bool {
+        self.admission_peek_for_sticky_with_rhythm(account, is_sticky_hit, true, now_ms)
     }
 
     pub fn admission_peek_for(&self, account: &Value, now_ms: i64) -> bool {
         self.admission_peek_for_sticky(account, false, now_ms)
     }
 
-    pub(crate) fn partition_account_ids_for_providers(
+    pub(crate) fn partition_account_ids_for_providers_with_rhythm(
         &self,
         snapshot: &RoutingSnapshot,
         providers: &[&str],
+        include_rhythm: bool,
         now_ms: i64,
     ) -> (HashSet<String>, HashSet<String>) {
         if !providers
@@ -923,7 +1004,7 @@ impl RestrictionGuardController {
                 let Some(id) = routing::account_id(acc) else {
                     continue;
                 };
-                match state.classify_peek(id, cohort_of(acc), now_ms) {
+                match state.classify_peek_with_rhythm(id, cohort_of(acc), include_rhythm, now_ms) {
                     PeekState::Clear => {}
                     PeekState::SoftDrain => {
                         soft.insert(id.to_string());
@@ -934,6 +1015,22 @@ impl RestrictionGuardController {
                 }
             }
             (hard, soft)
+        })
+    }
+
+    pub(crate) fn partition_account_ids_for_providers(
+        &self,
+        snapshot: &RoutingSnapshot,
+        providers: &[&str],
+        now_ms: i64,
+    ) -> (HashSet<String>, HashSet<String>) {
+        self.partition_account_ids_for_providers_with_rhythm(snapshot, providers, true, now_ms)
+    }
+
+    pub fn is_share_narrowed(&self, now_ms: i64) -> bool {
+        self.with_state(|state| {
+            let _ = state.share.effective_cap_pct(&state.cfg, now_ms);
+            state.share.narrowed
         })
     }
 

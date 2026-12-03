@@ -144,13 +144,6 @@ impl ConnectionGuard {
         }
     }
 
-    pub(super) fn set_scheduler_lease(
-        &mut self,
-        lease: Option<llm_pool_scheduler::ConcurrencyLease>,
-    ) {
-        self.scheduler_lease = lease;
-    }
-
     /// 改绑到另一个账号：先放掉旧的，再给新的 +1（同一个账号则原样不动）。
     ///
     /// 空字符串与 None 等价（都表示「没有账号」），这样调用方可以直接把
@@ -164,6 +157,30 @@ impl ConnectionGuard {
         if let Some(previous) = self.account_id.as_deref() {
             self.connections.sub(previous);
         }
+        if let Some(current) = next.as_deref() {
+            self.connections.add(current);
+        }
+        self.account_id = next;
+    }
+
+    /// 绑定已由 `llm-pool-scheduler` 原子校验并发上限的租约：`Connections` 仅作实时统计镜像，
+    /// 不再重复校验 `maxConcurrent`，避免与 `ConcurrencyLease` 双重门控冲突。
+    pub(super) fn rebind_with_lease(
+        &mut self,
+        account_id: Option<String>,
+        lease: Option<llm_pool_scheduler::ConcurrencyLease>,
+    ) {
+        let next = account_id.filter(|id| !id.is_empty());
+        if self.account_id == next {
+            self.scheduler_lease = lease;
+            return;
+        }
+        // 先释放旧调度器租约，再扣减镜像连接计数并唤醒等待者。
+        self.scheduler_lease = None;
+        if let Some(previous) = self.account_id.as_deref() {
+            self.connections.sub(previous);
+        }
+        self.scheduler_lease = lease;
         if let Some(current) = next.as_deref() {
             self.connections.add(current);
         }
@@ -214,6 +231,8 @@ impl ConnectionGuard {
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
+        // 严格先释放调度器原子租约，再通知排队等待者，避免唤醒后撞上尚未释放的 inflight 槽位。
+        self.scheduler_lease = None;
         if let Some(account_id) = self.account_id.as_deref() {
             self.connections.sub(account_id);
         }

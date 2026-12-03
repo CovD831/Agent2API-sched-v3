@@ -336,6 +336,8 @@ fn extract_quota_params(
         "officeace" => Some(100.0),
         "raccoon" => Some(200.0),
         "trae" => Some(300.0),
+        "minimax-code" | "minimax-code-global" => Some(400.0),
+        "autoclaw" | "autoclaw-intl" => Some(500.0),
         _ => None,
     };
     let cfg = ref_full.map(|reference_full_credits| QuotaHysteresisConfig {
@@ -651,16 +653,12 @@ fn try_select_fast_inner(
                 let effective_reset = persisted_reset.max(policy_cd);
                 if effective_reset > now {
                     lease.release();
-                    service.scheduler.inner.record_feedback(AttemptFeedback {
-                        node_id: decision.node_id.clone(),
-                        model: keys.request_model().to_string(),
-                        sticky_key: String::new(),
-                        sticky_ttl_ms: 0,
-                        kind: AttemptFeedbackKind::RateLimited {
-                            reset_at_ms: Some(effective_reset),
-                        },
-                        now_ms: now,
-                    });
+                    service.scheduler.inner.mark_model_skip_until(
+                        &decision.node_id,
+                        keys.request_model(),
+                        effective_reset,
+                        now,
+                    );
                     local_excluded.push(decision.node_id);
                     continue;
                 }
@@ -668,31 +666,23 @@ fn try_select_fast_inner(
                     == Some(false)
                 {
                     lease.release();
-                    service.scheduler.inner.record_feedback(AttemptFeedback {
-                        node_id: decision.node_id.clone(),
-                        model: keys.request_model().to_string(),
-                        sticky_key: String::new(),
-                        sticky_ttl_ms: 0,
-                        kind: AttemptFeedbackKind::RateLimited {
-                            reset_at_ms: Some(now + 60_000),
-                        },
-                        now_ms: now,
-                    });
+                    service.scheduler.inner.mark_model_skip_until(
+                        &decision.node_id,
+                        keys.request_model(),
+                        now + 60_000,
+                        now,
+                    );
                     local_excluded.push(decision.node_id);
                     continue;
                 }
                 if let Some(reset_at_ms) = single_account_limiter_cooldown_until(pub_acc, &wire_model, now) {
                     lease.release();
-                    service.scheduler.inner.record_feedback(AttemptFeedback {
-                        node_id: decision.node_id.clone(),
-                        model: keys.request_model().to_string(),
-                        sticky_key: String::new(),
-                        sticky_ttl_ms: 0,
-                        kind: AttemptFeedbackKind::RateLimited {
-                            reset_at_ms: Some(reset_at_ms),
-                        },
-                        now_ms: now,
-                    });
+                    service.scheduler.inner.mark_model_skip_until(
+                        &decision.node_id,
+                        keys.request_model(),
+                        reset_at_ms,
+                        now,
+                    );
                     local_excluded.push(decision.node_id);
                     continue;
                 }
@@ -1035,6 +1025,12 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::NeutralAbort
     };
 
+    let unbinds_sticky = matches!(
+        kind,
+        AttemptFeedbackKind::TtftTimeout { .. }
+            | AttemptFeedbackKind::QuotaExhausted { .. }
+            | AttemptFeedbackKind::CredentialDead { .. }
+    );
     let action = service.scheduler.inner.record_feedback(AttemptFeedback {
         node_id: node_id.to_string(),
         model: request_model.to_string(),
@@ -1043,6 +1039,10 @@ pub(super) fn report_attempt_failure(
         kind,
         now_ms,
     });
+    if unbinds_sticky && !conv_key.is_empty() {
+        let sid = super::route_sticky::entry_id(conv_key, request_model);
+        service.route.sticky_clear(Some(&sid), Some(request_model));
+    }
 
     match &action {
         HostAction::QuarantineAccount {

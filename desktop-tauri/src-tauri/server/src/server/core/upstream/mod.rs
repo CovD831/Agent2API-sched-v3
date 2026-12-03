@@ -385,19 +385,95 @@ impl UpstreamService {
         HashMap<String, i64>,
         std::collections::HashSet<String>,
     ) {
-        let snapshot = self.route.snapshot("", now, 0);
+        let mut snapshot = self.route.snapshot("", now, 0);
+        let (sched_resting, sched_quarantined) = self.scheduler.inner.health_queue_facts(now);
+        for (id, until) in sched_resting {
+            snapshot
+                .resting
+                .entry(id)
+                .and_modify(|cur| {
+                    if until > *cur {
+                        *cur = until;
+                    }
+                })
+                .or_insert(until);
+        }
+        snapshot.open.extend(sched_quarantined);
         (snapshot.sunk, snapshot.resting, snapshot.open)
     }
 
     pub fn route_sticky_sessions(&self, model: Option<&str>, now: i64) -> Vec<Value> {
-        self.route.sticky_list(model, now)
+        let legacy_entries = self.route.sticky_list(model, now);
+        let mut source_by_id: HashMap<String, String> = HashMap::with_capacity(legacy_entries.len());
+        for entry in &legacy_entries {
+            if let (Some(id), Some(src)) = (
+                entry.get("id").and_then(Value::as_str),
+                entry.get("source").and_then(Value::as_str),
+            ) {
+                source_by_id.insert(id.to_string(), src.to_string());
+            }
+        }
+        let sched_entries = self.scheduler.inner.sticky_snapshot(model, now);
+        let mut by_id: HashMap<String, Value> = HashMap::with_capacity(sched_entries.len() + legacy_entries.len());
+        for item in sched_entries {
+            let id = route_sticky::entry_id(&item.sticky_key, &item.model);
+            let source = source_by_id
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| "scheduler".to_string());
+            let key_preview: String = id.chars().take(12).collect();
+            by_id.insert(
+                id.clone(),
+                json!({
+                    "id": id,
+                    "keyPreview": format!("{key_preview}…"),
+                    "accountId": crate::server::core::routing_groups::account_key(&item.node_id),
+                    "candidateId": item.node_id,
+                    "memberId": crate::server::core::routing_groups::member_key(&item.node_id),
+                    "model": item.model,
+                    "source": source,
+                    "createdAt": item.created_at_ms,
+                    "lastSeen": item.updated_at_ms,
+                    "expiresAt": item.expires_at_ms,
+                    "remainingMs": item.expires_at_ms.saturating_sub(now).max(0),
+                    "hits": item.hits,
+                }),
+            );
+        }
+        // Preserve virtual-group-only bindings (entries containing "::") that bypass scheduler fast path.
+        for entry in legacy_entries {
+            let Some(id) = entry.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_virtual_member = entry
+                .get("candidateId")
+                .and_then(Value::as_str)
+                .is_some_and(|cid| cid.contains("::"));
+            if is_virtual_member {
+                by_id.entry(id.to_string()).or_insert(entry);
+            }
+        }
+        let mut out: Vec<Value> = by_id.into_values().collect();
+        out.sort_by(|a, b| {
+            let ta = a.get("lastSeen").and_then(Value::as_i64).unwrap_or(0);
+            let tb = b.get("lastSeen").and_then(Value::as_i64).unwrap_or(0);
+            tb.cmp(&ta)
+        });
+        out
     }
 
     pub fn clear_route_sticky(&self, id: Option<&str>, model: Option<&str>) -> usize {
-        if id.is_none() && model.is_none() {
-            self.scheduler.inner.clear_sticky();
-        }
-        self.route.sticky_clear(id, model)
+        let sched_cleared = if id.is_none() && model.is_none() {
+            self.scheduler.inner.clear_sticky_matching(|_, _| true)
+        } else {
+            self.scheduler.inner.clear_sticky_matching(|sticky_key, entry_model| {
+                let model_ok = model.is_none_or(|m| entry_model.eq_ignore_ascii_case(m));
+                let id_ok = id.is_none_or(|target| route_sticky::entry_id(sticky_key, entry_model) == target);
+                model_ok && id_ok
+            })
+        };
+        let legacy_cleared = self.route.sticky_clear(id, model);
+        sched_cleared.max(legacy_cleared)
     }
 
     /// 账号级活跃连接计数句柄（`api::accounts` 的 `/api/accounts/connections` 读它）。

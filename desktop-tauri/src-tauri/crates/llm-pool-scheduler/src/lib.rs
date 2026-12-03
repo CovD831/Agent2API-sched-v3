@@ -34,7 +34,7 @@ pub use policy::{
     HysteresisLoadBalancePolicy, HysteresisPolicyConfig, PrimalDualCongestionPolicy,
     SchedulingPolicy,
 };
-pub use sticky::{build_isolated_sticky_key, ShardedStickyTable};
+pub use sticky::{build_isolated_sticky_key, ShardedStickyTable, StickyEntrySnapshot};
 pub use types::{
     AttemptFeedback, AttemptFeedbackKind, ChannelHealthProbeSummary, DecisionTelemetry, HostAction,
     NodeDescriptor, NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView,
@@ -442,6 +442,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 }
                 if let Some(rem) = desc.initial_remaining_quota {
                     let mut q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_band = q.band;
                     if let Some(custom) = &desc.quota_config {
                         q.config = custom.sanitized();
                     }
@@ -452,6 +453,20 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     if let Some(ratio) = q.config.normalize_quota(rem, q.total) {
                         q.ratio = ratio;
                         q.band = q.config.transition(q.band, ratio);
+                    } else if matches!(q.band, QuotaBand::Exhausted) && rem.is_finite() && rem > 0.0
+                    {
+                        // Positive refreshed balance without a total denominator must not stay permanently
+                        // trapped in `Exhausted`: recover conservatively to `Throttle` + `Probation`.
+                        q.band = QuotaBand::Throttle;
+                        q.ratio = q.config.b2_up.clamp(0.10, 0.50);
+                    }
+                    if matches!(prev_band, QuotaBand::Exhausted)
+                        && !matches!(q.band, QuotaBand::Exhausted)
+                    {
+                        let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+                        if matches!(h.state, HealthState::Active) {
+                            h.state = HealthState::Probation;
+                        }
                     }
                 }
                 existing_id
@@ -1775,6 +1790,66 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
     pub fn clear_sticky(&self) {
         self.sticky.clear_all();
+    }
+
+    /// Removes sticky bindings matching `predicate(sticky_key, model)` from the live sharded table.
+    pub fn clear_sticky_matching(&self, predicate: impl Fn(&str, &str) -> bool) -> usize {
+        self.sticky.remove_matching(predicate)
+    }
+
+    /// Returns a read-only snapshot of live sticky bindings from the authoritative sharded table.
+    pub fn sticky_snapshot(&self, model: Option<&str>, now_ms: i64) -> Vec<StickyEntrySnapshot> {
+        self.sticky.snapshot_entries(model, now_ms)
+    }
+
+    /// Records a model-level local skip window (e.g. user limiter rule or persisted cooldown mirror)
+    /// WITHOUT mutating `failure_streak`, `HealthState`, `WaveGuard`, or `ChannelHealth`.
+    pub fn mark_model_skip_until(
+        &self,
+        node_id: &str,
+        model: &str,
+        until_ms: i64,
+        now_ms: i64,
+    ) {
+        if node_id.is_empty() || model.is_empty() || until_ms <= now_ms {
+            return;
+        }
+        let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
+        let Some(&slot_id) = arena.by_id.get(node_id) else {
+            return;
+        };
+        let slot = &arena.slots[slot_id.0 as usize];
+        let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = h.model_cooldowns.entry(model.to_string()).or_insert(0);
+        if until_ms > *entry {
+            *entry = until_ms;
+        }
+    }
+
+    /// Read-only view of live per-node cooldown (`SlowCooldown`/`TempBackoff`) and `Quarantined` sets
+    /// for reconciliation with admin queue previews (`/api/routing/queue`).
+    pub fn health_queue_facts(
+        &self,
+        now_ms: i64,
+    ) -> (HashMap<String, i64>, std::collections::HashSet<String>) {
+        let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
+        let mut resting = HashMap::new();
+        let mut quarantined = std::collections::HashSet::new();
+        for slot in &arena.slots {
+            let h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+            match h.state {
+                HealthState::Quarantined => {
+                    quarantined.insert(slot.id.clone());
+                }
+                HealthState::SlowCooldown | HealthState::TempBackoff
+                    if h.state_until_ms > now_ms =>
+                {
+                    resting.insert(slot.id.clone(), h.state_until_ms);
+                }
+                _ => {}
+            }
+        }
+        (resting, quarantined)
     }
 
     /// Captures a lock-light macro telemetry summary across all registered accounts & channels.
@@ -4190,5 +4265,56 @@ mod tests {
             evals.get("codearts").copied(),
             Some(ChannelDisposition::Healthy)
         );
+    }
+
+    #[test]
+    fn model_skip_preserves_health_and_exhausted_recovers_on_positive_refresh_without_total() {
+        let scheduler = Scheduler::default();
+        let mut node = NodeDescriptor::new("mm-1", "minimax-code");
+        node.initial_remaining_quota = Some(100.0);
+        scheduler.sync_nodes(&[node.clone()], 1_000);
+
+        // 1) Local model skip must NOT increment failure_streak or flip HealthState.
+        scheduler.mark_model_skip_until("mm-1", "minimax-m3", 61_000, 1_000);
+        {
+            let arena = scheduler.arena.read().unwrap();
+            let slot = &arena.slots[arena.by_id["mm-1"].0 as usize];
+            let h = slot.health.lock().unwrap();
+            assert_eq!(h.state, HealthState::Active);
+            assert_eq!(h.failure_streak, 0);
+            assert_eq!(h.model_cooling_until("minimax-m3", 10_000), Some(61_000));
+        }
+
+        // 2) Exhaust node via 0.0 quota, then refresh positive balance without total/ref_full -> must recover!
+        assert_eq!(
+            scheduler.update_quota("mm-1", 0.0, None),
+            Some(QuotaBand::Exhausted)
+        );
+        let mut refreshed = node;
+        refreshed.initial_remaining_quota = Some(399.4);
+        refreshed.initial_total_quota = None;
+        refreshed.quota_config = None;
+        scheduler.sync_nodes(&[refreshed], 2_000);
+        {
+            let arena = scheduler.arena.read().unwrap();
+            let slot = &arena.slots[arena.by_id["mm-1"].0 as usize];
+            let q = slot.quota.lock().unwrap();
+            assert_eq!(q.band, QuotaBand::Throttle);
+        }
+
+        // 3) health_queue_facts exposes TempBackoff and Quarantined nodes cleanly.
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-1".into(),
+            model: "minimax-m3".into(),
+            sticky_key: "sess-x".into(),
+            sticky_ttl_ms: 60_000,
+            kind: AttemptFeedbackKind::TransientFailure {
+                is_network_or_proxy: false,
+            },
+            now_ms: 3_000,
+        });
+        let (resting, quarantined) = scheduler.health_queue_facts(3_500);
+        assert!(resting.contains_key("mm-1"));
+        assert!(quarantined.is_empty());
     }
 }

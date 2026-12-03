@@ -10,9 +10,9 @@
 | `share_regulator.rs` | `ShareRegulatorController` | 限制目标提供商在滚动时间窗内的全局转发占比（支持多提供商并行窗口与 Sticky 粘性保留） | KV 热配置 + 调度派发窗口计数 |
 | `sleep_shift.rs` | `SleepShiftController` | 按 UTC+8 自然日为账号分配确定性夜间/跨时段轮休及日内周期休眠窗口（保证最少在线保留数） | KV 热配置 + 确定性 `fnv1a_64` 哈希排班 |
 | `usage_rhythm.rs` | `UsageRhythmController` | 控制全渠道账号级小时软/硬上限、突发-休息周期与最小请求间隔/确定性抖动 | KV 热配置 + 实时派发样本 |
-| `account_health.rs` | `AccountHealthController` | 追踪首响时长（p95 FRT）与无首响比例，支持指数升级冷却、分钟级速率封顶与账号到期紧迫度排序 | `RequestTelemetry` 样本 + `UsageRecord` |
+| `account_health.rs` | `AccountHealthController` | 追踪首响时长（p95 FRT）与无首响比例，支持指数升级冷却、分钟级速率封顶（若 `accountUsageRhythm` 已配置该提供商则自动让权避免双重限速）与账号到期紧迫度排序 | `RequestTelemetry` 样本 + `UsageRecord` |
 | `model_gate.rs` | `ModelGateController` | 比对上游实际返回 `model` 与请求 `wire_model`，拦截模型偷换并按滚动窗口自动停用隔离 | `RequestTelemetry::check_response_model` |
-| `restriction_guard.rs` | `RestrictionGuardController` | 针对受限签名的多维保护（受限错误休息、分组频率节律、多模型广度及余额刷新追踪） | `RequestTelemetry` + 调度准入检查 |
+| `restriction_guard.rs` | `RestrictionGuardController` | 针对受限签名的多维保护（受限错误休息、探针、余额新鲜度与多模型广度）；当 `accountUsageRhythm` / `providerShareTarget` 已覆盖目标提供商时自动让权常规节律与常态份额门控，仅保留受限隔离与异常缩窄保护 | `RequestTelemetry` + 调度准入检查 |
 
 ## 2. KV 热更新机制与旧键兼容性
 

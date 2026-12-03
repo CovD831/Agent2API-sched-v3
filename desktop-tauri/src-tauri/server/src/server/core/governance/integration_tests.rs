@@ -1839,3 +1839,174 @@ fn large_body_skips_codearts_and_bypasses_officeace_share_cap_while_small_body_o
         },
     );
 }
+
+#[test]
+fn selective_sticky_clear_evicts_live_scheduler_binding_and_lists_authoritative_state() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::selective_sticky_clear_evicts_live_scheduler_binding_and_lists_authoritative_state"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["officeace"]);
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("sticky-unify.db")).unwrap();
+            let gov = Arc::new(GovernanceEngine::new(Some(db.clone())));
+            let (_tmp, service, ids) = setup_store_and_service(
+                Some(db),
+                gov,
+                &[
+                    ("oa-st-1", "officeace", 10, true),
+                    ("oa-st-2", "officeace", 20, true),
+                ],
+            );
+            let now = logging::now_ms();
+            service.bind_sticky_for_test("conv-a", "glm-5.3", &ids[0], now, 3_600_000);
+            service.bind_sticky_for_test("conv-b", "kimi-k3", &ids[1], now, 3_600_000);
+
+            let listed = service.route_sticky_sessions(None, now);
+            assert_eq!(listed.len(), 2);
+            let glm_entry = listed
+                .iter()
+                .find(|v| v["model"].as_str() == Some("glm-5.3"))
+                .expect("glm-5.3 sticky listed");
+            let glm_id = glm_entry["id"].as_str().unwrap().to_string();
+
+            // Clear ONLY single entry by ID -> must evict from live llm-pool-scheduler too!
+            let cleared = service.clear_route_sticky(Some(&glm_id), None);
+            assert_eq!(cleared, 1);
+
+            let remaining = service.route_sticky_sessions(None, now);
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0]["model"].as_str(), Some("kimi-k3"));
+
+            // Clear by model name -> evicts remaining kimi-k3 entry from live scheduler.
+            let cleared_model = service.clear_route_sticky(None, Some("KIMI-K3"));
+            assert_eq!(cleared_model, 1);
+            assert!(service.route_sticky_sessions(None, now).is_empty());
+        },
+    );
+}
+
+#[test]
+fn governance_single_authority_delegates_rate_rhythm_and_share_without_double_gating() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::governance_single_authority_delegates_rate_rhythm_and_share_without_double_gating"
+        ),
+        || {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("single-authority.db")).unwrap();
+            let now = logging::now_ms();
+            db.with(|conn| {
+                // Configure UsageRhythm for BOTH loomy and raccoon, and ShareRegulator for raccoon.
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        KEY_ACCOUNT_USAGE_RHYTHM,
+                        r#"{"enabled":true,"providers":{"loomy":{"enabled":true,"maxPerHour":100,"minActiveAccounts":0},"raccoon":{"enabled":true,"maxPerHour":100,"minActiveAccounts":0}}}"#
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        super::share_regulator::KEY_SHARE_TARGET,
+                        r#"{"enabled":true,"providers":{"raccoon":{"default":80}}}"#
+                    ],
+                )
+                .unwrap();
+            });
+            let gov = GovernanceEngine::new_at(Some(db), now);
+
+            // 1. Loomy: 35 fast attempts exceed legacy AccountHealth RATE_MAX_ATTEMPTS=30,
+            //    but UsageRhythm owns loomy -> must NOT double-block on rate window.
+            let loomy_acc = json!({"id": "loomy-1", "provider": "loomy", "enabled": true});
+            for i in 0..35 {
+                gov.observe_health_attempt("loomy", "loomy-1", now + i * 100, Some(500), false);
+            }
+            assert!(
+                !gov.is_rate_capped(&loomy_acc, now + 4_000),
+                "UsageRhythm should supersede legacy AccountHealth 60s rate ceiling"
+            );
+            // Pending FRT cooldown still blocks even when rate window is delegated!
+            for i in 0..20 {
+                gov.observe_health_attempt("loomy", "loomy-1", now + 5_000 + i * 100, Some(45_000), false);
+            }
+            assert!(
+                gov.is_rate_capped(&loomy_acc, now + 8_000),
+                "Pending FRT health cooldown must still block"
+            );
+
+            // 2. Raccoon: rapid attempts would trip RestrictionGuard's hardcoded TooSoon/Ceiling,
+            //    but UsageRhythm owns raccoon -> RestrictionGuard only enforces 200109 restriction!
+            let rc_acc = json!({"id": "rc-1", "provider": "raccoon", "enabled": true});
+            gov.observe_restriction_attempt("rc-1", "raccoon", Cohort::Untagged, "m", None, now);
+            assert!(
+                gov.admission_for_sticky(&rc_acc, false, now + 100),
+                "UsageRhythm should supersede RestrictionGuard hardcoded min-interval/rhythm"
+            );
+            // 200109 signature STILL hard-blocks raccoon!
+            gov.observe_restriction_attempt(
+                "rc-1",
+                "raccoon",
+                Cohort::Untagged,
+                "m",
+                Some("200109"),
+                now + 200,
+            );
+            assert!(
+                !gov.admission_for_sticky(&rc_acc, false, now + 300),
+                "200109 restriction signature must still hard-block"
+            );
+
+            // 3. Raccoon share gate: normal 70% cap yields to active providerShareTarget,
+            //    while emergency 200109 narrowing (5+ hits/hr) still steps in!
+            for i in 0..10 {
+                gov.observe_restriction_attempt(
+                    "rc-share",
+                    "raccoon",
+                    Cohort::Untagged,
+                    "m",
+                    None,
+                    now + 1_000 + i * 100,
+                );
+            }
+            let (kept, _) = gov.apply_restriction_provider_gate(
+                vec!["raccoon", "codearts"],
+                None,
+                |_| false,
+                now + 3_000,
+            );
+            assert_eq!(
+                kept,
+                vec!["raccoon", "codearts"],
+                "normal RestrictionGuard ShareGate yields to ShareRegulator"
+            );
+
+            // Trigger 5 restriction hits to enter emergency narrowed mode (30%).
+            for i in 0..5 {
+                gov.observe_restriction_attempt(
+                    &format!("rc-hit-{i}"),
+                    "raccoon",
+                    Cohort::Untagged,
+                    "m",
+                    Some("200109"),
+                    now + 4_000 + i * 100,
+                );
+            }
+            let (narrowed, _) = gov.apply_restriction_provider_gate(
+                vec!["raccoon", "codearts"],
+                None,
+                |_| false,
+                now + 5_000,
+            );
+            assert_eq!(
+                narrowed,
+                vec!["codearts"],
+                "emergency 200109 narrowed ShareGate must still protect"
+            );
+        },
+    );
+}

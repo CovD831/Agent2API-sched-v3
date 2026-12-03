@@ -680,6 +680,13 @@ impl ShareRegulatorController {
         self.kv.get(now_ms)
     }
 
+    /// Whether `provider` currently has an active KV share target rule (`providerShareTarget`).
+    pub fn has_active_provider_rule(&self, provider: &str, now_ms: i64) -> bool {
+        let cfg = self.current_config(now_ms);
+        cfg.provider_config(provider)
+            .is_some_and(ProviderShareConfig::is_active)
+    }
+
     /// Record a primary bound route selection (callers must omit failed/fallback attempts).
     pub fn record_primary_pick(&self, model: &str, provider: &str, now_ms: i64) {
         if model.trim().is_empty() || provider.trim().is_empty() {

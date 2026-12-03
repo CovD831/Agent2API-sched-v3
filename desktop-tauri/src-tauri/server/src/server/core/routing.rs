@@ -234,6 +234,11 @@ pub fn pick_account_by_priority(
 ) -> Option<Value> {
     let gov = super::governance::global();
     let sleeping_ids = gov.sleeping_account_ids_for_accounts(accounts, now);
+    let rhythm_blocked_ids = if gov.is_rhythm_active(now) {
+        gov.blocked_rhythm_attempt_keys(accounts, &sleeping_ids, now)
+    } else {
+        std::collections::HashSet::new()
+    };
     let mut candidates: Vec<Value> = accounts
         .iter()
         .filter(|account| {
@@ -243,7 +248,7 @@ pub fn pick_account_by_priority(
             if exclude_ids.iter().any(|excluded| excluded == id) {
                 return false;
             }
-            if sleeping_ids.contains(id) {
+            if sleeping_ids.contains(id) || rhythm_blocked_ids.contains(id) {
                 return false;
             }
             account_usability(account, keys, now).usable

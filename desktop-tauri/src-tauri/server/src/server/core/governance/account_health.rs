@@ -337,20 +337,47 @@ impl AccountHealthController {
     }
 
     pub fn is_rate_capped(&self, account: &Value, now_ms: i64) -> bool {
+        self.is_rate_capped_with_override(account, false, now_ms)
+    }
+
+    /// Evaluates per-account health gate: always blocks pending FRT/no-response cooldowns,
+    /// while skipping the legacy 60s `RATE_MAX_ATTEMPTS` ceiling when `skip_legacy_rate_ceiling`
+    /// is true (single-authority delegation to `UsageRhythmController`).
+    pub fn is_rate_capped_with_override(
+        &self,
+        account: &Value,
+        skip_legacy_rate_ceiling: bool,
+        now_ms: i64,
+    ) -> bool {
         if !self.provider_in_scope(routing::provider_of(account)) {
             return false;
         }
         let Some(id) = routing::account_id(account) else {
             return false;
         };
-        self.is_pending_cooldown(id)
-            || self.tracker.attempts_in_rate_window(id, now_ms) >= RATE_MAX_ATTEMPTS
+        if self.is_pending_cooldown(id) {
+            return true;
+        }
+        !skip_legacy_rate_ceiling
+            && self.tracker.attempts_in_rate_window(id, now_ms) >= RATE_MAX_ATTEMPTS
     }
 
     pub fn rate_capped_ids(&self, accounts: &[Value], now_ms: i64) -> HashSet<String> {
+        self.rate_capped_ids_with_override(accounts, |_| false, now_ms)
+    }
+
+    pub fn rate_capped_ids_with_override(
+        &self,
+        accounts: &[Value],
+        skip_legacy_for_provider: impl Fn(&str) -> bool,
+        now_ms: i64,
+    ) -> HashSet<String> {
         accounts
             .iter()
-            .filter(|account| self.is_rate_capped(account, now_ms))
+            .filter(|account| {
+                let prov = routing::provider_of(account);
+                self.is_rate_capped_with_override(account, skip_legacy_for_provider(prov), now_ms)
+            })
             .map(crate::server::core::routing_groups::attempt_key)
             .collect()
     }
@@ -359,6 +386,21 @@ impl AccountHealthController {
         &self,
         snapshot: &RoutingSnapshot,
         providers: &[&str],
+        now_ms: i64,
+    ) -> HashSet<String> {
+        self.rate_capped_account_ids_for_providers_with_override(
+            snapshot,
+            providers,
+            |_| false,
+            now_ms,
+        )
+    }
+
+    pub(crate) fn rate_capped_account_ids_for_providers_with_override(
+        &self,
+        snapshot: &RoutingSnapshot,
+        providers: &[&str],
+        skip_legacy_for_provider: impl Fn(&str) -> bool,
         now_ms: i64,
     ) -> HashSet<String> {
         if !providers.iter().any(|p| self.provider_in_scope(p)) {
@@ -372,11 +414,12 @@ impl AccountHealthController {
             let Some(list) = snapshot.by_provider.get(provider) else {
                 continue;
             };
+            let skip_legacy = skip_legacy_for_provider(provider);
             for acc in list {
                 if matches!(acc.get("enabled"), Some(Value::Bool(false))) {
                     continue;
                 }
-                if self.is_rate_capped(acc, now_ms) {
+                if self.is_rate_capped_with_override(acc, skip_legacy, now_ms) {
                     if let Some(id) = routing::account_id(acc) {
                         blocked.insert(id.to_string());
                     }

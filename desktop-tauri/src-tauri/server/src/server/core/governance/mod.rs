@@ -115,6 +115,14 @@ impl GovernanceEngine {
         if providers.len() <= 1 || !has_target {
             return (providers, None);
         }
+        // Single-authority share delegation: when `providerShareTarget` already actively governs
+        // `target`, defer normal-state share capping to `ShareRegulatorController` and only let
+        // `RestrictionGuard::ShareGate` step in during an active 200109 narrowing incident.
+        if self.share_regulator.has_active_provider_rule(target, now_ms)
+            && !self.restriction_guard.is_share_narrowed(now_ms)
+        {
+            return (providers, None);
+        }
         let has_healthy_alternative = providers
             .iter()
             .any(|p| !p.eq_ignore_ascii_case(target) && !is_channel_open_or_half_open(p));
@@ -403,11 +411,23 @@ impl GovernanceEngine {
     }
 
     pub fn is_rate_capped(&self, account: &Value, now_ms: i64) -> bool {
-        self.account_health.is_rate_capped(account, now_ms)
+        let provider = crate::server::core::routing::provider_of(account);
+        let delegated_to_rhythm = self
+            .usage_rhythm
+            .current_config(now_ms)
+            .rule_for(provider)
+            .is_some();
+        self.account_health
+            .is_rate_capped_with_override(account, delegated_to_rhythm, now_ms)
     }
 
     pub fn rate_capped_ids(&self, accounts: &[Value], now_ms: i64) -> HashSet<String> {
-        self.account_health.rate_capped_ids(accounts, now_ms)
+        let rhythm_cfg = self.usage_rhythm.current_config(now_ms);
+        self.account_health.rate_capped_ids_with_override(
+            accounts,
+            |provider| rhythm_cfg.rule_for(provider).is_some(),
+            now_ms,
+        )
     }
 
     pub(crate) fn rate_capped_account_ids_for_providers(
@@ -416,8 +436,14 @@ impl GovernanceEngine {
         providers: &[&str],
         now_ms: i64,
     ) -> HashSet<String> {
+        let rhythm_cfg = self.usage_rhythm.current_config(now_ms);
         self.account_health
-            .rate_capped_account_ids_for_providers(snapshot, providers, now_ms)
+            .rate_capped_account_ids_for_providers_with_override(
+                snapshot,
+                providers,
+                |provider| rhythm_cfg.rule_for(provider).is_some(),
+                now_ms,
+            )
     }
 
     pub fn urgency_map(&self, accounts: &[Value], now_ms: i64) -> HashMap<String, UrgencyRank> {
@@ -461,9 +487,21 @@ impl GovernanceEngine {
             .note_attempt(account_id, provider, cohort, model, error_text, now_ms)
     }
 
+    fn restriction_includes_rhythm(&self, now_ms: i64) -> bool {
+        let target = self.restriction_guard.target_provider();
+        self.usage_rhythm
+            .current_config(now_ms)
+            .rule_for(target)
+            .is_none()
+    }
+
     pub fn admission_for_sticky(&self, account: &Value, is_sticky_hit: bool, now_ms: i64) -> bool {
-        self.restriction_guard
-            .admission_for_sticky(account, is_sticky_hit, now_ms)
+        self.restriction_guard.admission_for_sticky_with_rhythm(
+            account,
+            is_sticky_hit,
+            self.restriction_includes_rhythm(now_ms),
+            now_ms,
+        )
     }
 
     pub fn admission_peek_for_sticky(
@@ -473,7 +511,12 @@ impl GovernanceEngine {
         now_ms: i64,
     ) -> bool {
         self.restriction_guard
-            .admission_peek_for_sticky(account, is_sticky_hit, now_ms)
+            .admission_peek_for_sticky_with_rhythm(
+                account,
+                is_sticky_hit,
+                self.restriction_includes_rhythm(now_ms),
+                now_ms,
+            )
     }
 
     pub(crate) fn partition_restriction_account_ids(
@@ -483,7 +526,12 @@ impl GovernanceEngine {
         now_ms: i64,
     ) -> (HashSet<String>, HashSet<String>) {
         self.restriction_guard
-            .partition_account_ids_for_providers(snapshot, providers, now_ms)
+            .partition_account_ids_for_providers_with_rhythm(
+                snapshot,
+                providers,
+                self.restriction_includes_rhythm(now_ms),
+                now_ms,
+            )
     }
 
     pub fn note_balance_refresh(&self, account_id: &str, ok: bool, now_ms: i64) {

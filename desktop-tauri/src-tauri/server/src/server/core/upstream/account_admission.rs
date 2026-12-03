@@ -26,9 +26,19 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
         match selected {
             Ok((target, _lease)) if target.account_id.is_none() && excluded.len() > tried.len() => {},
             Ok((target, lease)) => {
-                let limit = target.account.as_ref().map(crate::server::core::routing::max_concurrent_of).unwrap_or(0);
-                if connection.try_rebind(target.account_id.clone(), limit) {
-                    connection.set_scheduler_lease(lease);
+                let admitted = if lease.is_some() {
+                    // `llm-pool-scheduler` 已原子完成 `maxConcurrent` 租约扣占；直接镜像登记，不再二次门控。
+                    connection.rebind_with_lease(target.account_id.clone(), lease);
+                    true
+                } else {
+                    let limit = target
+                        .account
+                        .as_ref()
+                        .map(crate::server::core::routing::max_concurrent_of)
+                        .unwrap_or(0);
+                    connection.try_rebind(target.account_id.clone(), limit)
+                };
+                if admitted {
                     if pinned.is_none() && tried.is_empty() && target.account_id.is_some() {
                         service.governance.record_primary_pick(
                             keys.request_model(),
@@ -38,7 +48,6 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                     }
                     return Ok(target);
                 }
-                drop(lease);
                 if pinned.is_none() {
                     if let Some(key) = target.attempt_key() { excluded.push(key); }
                     if excluded.len().saturating_sub(tried.len()) < 32 { continue; }
