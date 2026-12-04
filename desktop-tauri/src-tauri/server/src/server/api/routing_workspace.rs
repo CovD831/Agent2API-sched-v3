@@ -218,20 +218,25 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
 
 pub async fn get_sticky(State(state): State<ServerState>, Query(params): Query<Params>) -> Response {
     let model = model_of(&params);
-    let now = crate::server::logging::now_ms();
-    let accounts = routing::accounts_of(&state.store().list_accounts());
-    let mut entries = state.upstream().route_sticky_sessions(model.as_deref(), now);
-    for entry in &mut entries {
-        let id = entry.get("accountId").and_then(Value::as_str).unwrap_or("").to_string();
-        let account = accounts.iter().find(|account| routing::account_id(account) == Some(&id));
-        if let Some(object) = entry.as_object_mut() {
-            object.insert("accountName".to_string(), Value::String(account.map(|account| routing::account_name(account, &id)).unwrap_or(id)));
-            let provider = account.map(routing::provider_of).unwrap_or("");
-            object.insert("provider".to_string(), Value::String(provider.to_string()));
-            object.insert("providerLabel".to_string(), Value::String(providers::label_of(provider)));
+    match tokio::task::spawn_blocking(move || {
+        let now = crate::server::logging::now_ms();
+        let snapshot = state.store().routing_snapshot();
+        let mut entries = state.upstream().route_sticky_sessions(model.as_deref(), now);
+        for entry in &mut entries {
+            let id = entry.get("accountId").and_then(Value::as_str).unwrap_or("").to_string();
+            let account = snapshot.public_by_id.get(id.as_str()).map(std::sync::Arc::as_ref);
+            if let Some(object) = entry.as_object_mut() {
+                object.insert("accountName".to_string(), Value::String(account.map(|account| routing::account_name(account, &id)).unwrap_or(id)));
+                let provider = account.map(routing::provider_of).unwrap_or("");
+                object.insert("provider".to_string(), Value::String(provider.to_string()));
+                object.insert("providerLabel".to_string(), Value::String(providers::label_of(provider)));
+            }
         }
+        json!({ "entries": entries, "now": now, "sticky": config::routing_settings_for_model(model.as_deref().unwrap_or("")).sticky.as_str() })
+    }).await {
+        Ok(value) => ok_json(value),
+        Err(error) => errors::management_error(500, format!("读取会话粘滞失败: {error}")),
     }
-    ok_json(json!({ "entries": entries, "now": now, "sticky": config::routing_settings_for_model(model.as_deref().unwrap_or("")).sticky.as_str() }))
 }
 
 pub async fn clear_sticky(State(state): State<ServerState>, body: Bytes) -> Response {

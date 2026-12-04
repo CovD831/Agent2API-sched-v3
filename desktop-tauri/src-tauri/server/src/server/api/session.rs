@@ -45,11 +45,18 @@ use crate::server::ServerState;
 
 /// GET /api/session —— 首屏状态（管理面鉴权见 http.rs）
 pub async fn get_session(State(state): State<ServerState>, Query(query): Query<std::collections::HashMap<String, String>>) -> Response {
+    let index_only = query.get("accounts").is_some_and(|value| value == "index");
+    match tokio::task::spawn_blocking(move || build_session_payload(&state, index_only)).await {
+        Ok(payload) => ok_json(payload),
+        Err(error) => management_error(500, format!("读取会话状态失败: {error}")),
+    }
+}
+
+fn build_session_payload(state: &ServerState, index_only: bool) -> Value {
     let snapshot = config::current();
     let plugin_startup = crate::server::core::plugin_host::startup::snapshot();
     // 可见账号与路由页预演共用同一份快照，插件未就绪的账号不参与。
-    let index_only = query.get("accounts").is_some_and(|value| value == "index");
-    let accounts = if index_only { crate::server::core::blocking::in_place(|| crate::server::core::accounts_list::summary(state.store())) }
+    let accounts = if index_only { crate::server::core::accounts_list::summary(state.store()) }
         else { state.store().list_visible_accounts() };
     let route_accounts = if index_only {
         let cached = state.store().routing_snapshot();
@@ -59,7 +66,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
     } else { crate::server::core::routing::accounts_of(&accounts) };
     let last_request_model = config::last_request_model_live();
     let routed = super::routing_api::queue_for_accounts(
-        &state, last_request_model.clone(), &route_accounts,
+        state, last_request_model.clone(), &route_accounts,
     )
         .get("pickedId").and_then(Value::as_str).filter(|id| !id.is_empty())
         .map(|id| Value::String(id.to_string())).unwrap_or(Value::Null);
@@ -68,7 +75,7 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         .get("configured")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    ok_json(json!({
+    json!({
         "health": {
             "upstreamConfigured": configured,
             "upstreamBaseUrl": summary.get("baseUrl").cloned().unwrap_or(Value::Null),
@@ -117,9 +124,9 @@ pub async fn get_session(State(state): State<ServerState>, Query(query): Query<s
         // 没申报的家不在表里 —— 界面走自己的兜底表，旧插件照常工作。
         "accountFeatures": account_features(),
         "desktopLaunch": crate::server::core::plugin_host::wasm::desktop_launch::summaries(),
-        "providerIcons": crate::server::core::blocking::in_place(crate::server::core::plugin_host::provider_icons),
+        "providerIcons": crate::server::core::plugin_host::provider_icons(),
         "pluginStartup": plugin_startup,
-    }))
+    })
 }
 
 /// 插件与内置订阅共用的公开账号能力表。

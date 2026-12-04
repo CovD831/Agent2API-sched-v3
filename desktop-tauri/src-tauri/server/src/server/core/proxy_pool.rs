@@ -42,7 +42,7 @@ fn read_items() -> Vec<Value> {
     let Some(db) = DB.get().and_then(Option::as_ref) else {
         return Vec::new();
     };
-    db.with(|conn| {
+    db.with_read(|conn| {
         conn.query_row("SELECT value FROM kv WHERE key = ?1", [KV_KEY], |row| {
             row.get::<_, String>(0)
         })

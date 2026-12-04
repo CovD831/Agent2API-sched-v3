@@ -82,6 +82,7 @@ mod report;
 mod cache_report;
 mod counts;
 mod filters_cache;
+mod summary_cache;
 mod model_recency;
 mod routing;
 mod trace;
@@ -332,6 +333,7 @@ pub struct RequestStats {
     model_recency: Arc<model_recency::ModelRecency>,
     counts: counts::CountsCache,
     filters_cache: filters_cache::FilterOptionsCache,
+    summary_cache: summary_cache::SummaryCache,
     /// 按天聚合行的内存写合并缓冲：消除每笔请求都反序列化/重写数千账号 JSON 大字段造成的 WAL 暴涨。
     daily_buffer: Mutex<daily::DailyBuffer>,
     /// 待合并批写的进行中起始记录（锁序要求：只能单独加锁，或先拿 `self.guard()` 再加本锁）。
@@ -381,6 +383,7 @@ impl RequestStats {
             model_recency: Arc::new(model_recency::ModelRecency::default()),
             counts: counts::CountsCache::default(),
             filters_cache: filters_cache::FilterOptionsCache::new(),
+            summary_cache: summary_cache::SummaryCache::default(),
             daily_buffer: Mutex::new(daily::DailyBuffer::default()),
             pending_started: Mutex::new(HashMap::new()),
             started_flush_scheduled: AtomicBool::new(false),
@@ -629,50 +632,87 @@ impl RequestStats {
         custom: Option<(NaiveDate, NaiveDate)>,
         api_key: Option<&str>,
     ) -> Value {
-        let now = clock::now_ms();
-        let windows: Vec<i64> = CACHE_WINDOWS.iter().map(|(_, ms)| *ms).collect();
+        let normalized_range = report::normalize_range(range);
+        let today_str = date_key(today());
+        let database = crate::server::db::query_cache_generation();
+        let requests_rev = self.db.as_ref().map_or(0, Db::request_revision);
         let (mut epoch_before, mut dirty_days) = self.snapshot_dirty_daily();
-        let loaded = self.with_read_conn(|conn| {
-            let mut daily = daily::select_daily_map(conn)?;
-            if self.daily_buffer_epoch() != epoch_before {
-                let (next_epoch, next_dirty) = self.snapshot_dirty_daily();
-                epoch_before = next_epoch;
-                dirty_days = next_dirty;
-                daily = daily::select_daily_map(conn)?;
-            }
-            if self.daily_buffer_epoch() == epoch_before {
-                for dirty in &dirty_days {
-                    match daily.get(&dirty.date) {
-                        Some(existing) if existing.requests >= dirty.requests => {}
-                        _ => {
-                            daily.insert(dirty.date.clone(), dirty.clone());
+        let version = summary_cache::SummaryVersion {
+            requests: requests_rev,
+            daily_mutations: self.daily_buffer_mutations(),
+            daily_epoch: epoch_before,
+            database,
+        };
+        let cache_key = summary_cache::SummaryKey {
+            range: normalized_range.to_string(),
+            custom,
+            api_key: api_key.map(str::to_string),
+        };
+        let mut summary = if let Some(cached) = self.summary_cache.get_response(&cache_key, version, &today_str) {
+            cached
+        } else {
+            let now = clock::now_ms();
+            let windows: Vec<i64> = CACHE_WINDOWS.iter().map(|(_, ms)| *ms).collect();
+            let loaded = self.with_read_conn(|conn| {
+                let mut daily = self
+                    .summary_cache
+                    .load_daily_map(conn, database, epoch_before, &today_str)?;
+                if self.daily_buffer_epoch() != epoch_before {
+                    let (next_epoch, next_dirty) = self.snapshot_dirty_daily();
+                    epoch_before = next_epoch;
+                    dirty_days = next_dirty;
+                    daily = self
+                        .summary_cache
+                        .load_daily_map(conn, database, epoch_before, &today_str)?;
+                }
+                if self.daily_buffer_epoch() == epoch_before {
+                    for dirty in &dirty_days {
+                        match daily.get(&dirty.date) {
+                            Some(existing) if existing.requests >= dirty.requests => {}
+                            _ => {
+                                daily.insert(dirty.date.clone(), dirty.clone());
+                            }
                         }
                     }
                 }
+                // 四档命中率在 SQL 侧聚合（一次索引扫描出四组合计）
+                let cache_totals = sql::sum_cache_windows(conn, now, &windows)?;
+                // 报表侧排除模型测试（见 `select_summary_rows` 的说明）：
+                // 趋势图与排行回答的是「真实流量长什么样」
+                let entries = sql::select_summary_rows(conn, now - SUMMARY_WINDOW_MS, now)?;
+                Ok((daily, cache_totals, entries))
+            });
+            let (daily, cache_totals, entries) = loaded.unwrap_or_default();
+            let mut built = summarize(&daily, &cache_totals, &entries, range, now, custom);
+            let start = built["startDate"].as_str().unwrap_or("");
+            let end = built["endDate"].as_str().unwrap_or("");
+            let sources = source_report::source_summary(&daily, start, end, api_key);
+            if let (Some(target), Some(sources)) = (built.as_object_mut(), sources.as_object()) {
+                target.extend(sources.clone());
             }
-            // 四档命中率在 SQL 侧聚合（一次索引扫描出四组合计）
-            let cache_totals = sql::sum_cache_windows(conn, now, &windows)?;
-            // 报表侧排除模型测试（见 `select_summary_rows` 的说明）：
-            // 趋势图与排行回答的是「真实流量长什么样」
-            let entries = sql::select_summary_rows(conn, now - SUMMARY_WINDOW_MS, now)?;
-            Ok((daily, cache_totals, entries))
-        });
-        let (daily, cache_totals, entries) = loaded.unwrap_or_default();
-        let mut summary = summarize(&daily, &cache_totals, &entries, range, now, custom);
-        let start = summary["startDate"].as_str().unwrap_or("");
-        let end = summary["endDate"].as_str().unwrap_or("");
-        let mut sources = source_report::source_summary(&daily, start, end, api_key);
+            if self.db.as_ref().map_or(0, Db::request_revision) == requests_rev
+                && self.daily_buffer_epoch() == epoch_before
+                && crate::server::db::query_cache_generation() == database
+            {
+                let final_version = summary_cache::SummaryVersion {
+                    requests: requests_rev,
+                    daily_mutations: self.daily_buffer_mutations(),
+                    daily_epoch: epoch_before,
+                    database,
+                };
+                self.summary_cache
+                    .put_response(cache_key, final_version, today_str, built.clone());
+            }
+            built
+        };
         let keys = crate::server::core::api_keys::list();
-        if let Some(rows) = sources["apiKeys"].as_array_mut() {
+        if let Some(rows) = summary.get_mut("apiKeys").and_then(Value::as_array_mut) {
             for row in rows {
                 if row["source"] != "key" { continue; }
                 let entry = keys.iter().find(|key| Some(key.id.as_str()) == row["id"].as_str());
                 row["state"] = json!(match entry { Some(key) if key.enabled => "enabled", Some(_) => "disabled", None => "deleted" });
                 if let Some(key) = entry { row["label"] = json!(key.name); }
             }
-        }
-        if let (Some(target), Some(sources)) = (summary.as_object_mut(), sources.as_object()) {
-            target.extend(sources.clone());
         }
         summary
     }
@@ -859,6 +899,7 @@ impl RequestStats {
         }).is_some();
         if ok {
             self.filters_cache.invalidate();
+            self.summary_cache.invalidate();
             crate::server::core::panel_events::notify_requests();
         }
         // 显式裁剪（启动 / 改保留期）之后重置节拍：下一次记账从新的一批开始。
@@ -989,6 +1030,7 @@ impl RequestStats {
         match outcome {
             Some(changed) if !changed.is_empty() => {
                 self.filters_cache.invalidate();
+                self.summary_cache.invalidate();
                 crate::server::core::panel_events::notify_requests();
                 logging::log(
                 "[Stats]",

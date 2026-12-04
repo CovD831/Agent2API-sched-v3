@@ -157,7 +157,7 @@ pub fn load(account_id: &str) -> UsageRecord {
         query_request_id: String::new(),
     };
     let Some(db) = database() else { return fallback };
-    db.with(|conn| {
+    db.with_read(|conn| {
         conn.query_row(
             &format!(
                 "SELECT {RECORD_COLUMNS} FROM account_usage_records WHERE account_id = ?1"
@@ -175,7 +175,7 @@ pub fn load(account_id: &str) -> UsageRecord {
 /// 全部记录（快照接口的组装原料）。库不可用时给空表 —— 上层按「没查过」降级。
 pub fn load_all() -> HashMap<String, UsageRecord> {
     let Some(db) = database() else { return HashMap::new() };
-    db.with(|conn| {
+    db.with_read(|conn| {
         let Ok(mut statement) = conn.prepare(&format!(
             "SELECT account_id, {RECORD_COLUMNS} FROM account_usage_records"
         )) else {

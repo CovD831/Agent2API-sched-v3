@@ -60,7 +60,11 @@ pub async fn query_records(
 ) -> Response {
     let limit = parse_usize(params.get("limit")).unwrap_or(200);
     let offset = parse_usize(params.get("offset")).unwrap_or(0);
-    ok_json(checkin_records::query(&query_of(&params), limit, offset))
+    let query = query_of(&params);
+    match tokio::task::spawn_blocking(move || checkin_records::query(&query, limit, offset)).await {
+        Ok(value) => ok_json(value),
+        Err(error) => crate::server::errors::management_error(500, format!("读取签到记录失败: {error}")),
+    }
 }
 
 /// DELETE /api/checkin-records —— 按筛选删除 / 显式全清（护栏见模块头）

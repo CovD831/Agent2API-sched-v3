@@ -13,8 +13,7 @@ use super::{entry_json, sql, RequestStats};
 ///
 /// 写成内联表达式而不是单独的常量：`BASE` 是 `const &str`，字符串里插不进别的
 /// 常量（`concat!` 只吃字面量），拼起来反而更难读。
-const BASE: &str = "WITH flow AS (
-    SELECT row_id, id, ts,
+const FLOW_COLUMNS: &str = "row_id, id, ts,
       CASE WHEN client IN ('assistant', 'assistant_images', 'assistant_title') THEN 'assistant' ELSE client END AS client,
       provider, account_id, account_name, status, error, attempts,
       CASE WHEN (detail_flags & 32) <> 0 THEN ((detail_flags & 16) <> 0)
@@ -25,13 +24,9 @@ const BASE: &str = "WITH flow AS (
       CASE WHEN (detail_flags & 32) <> 0 THEN session_id
            WHEN json_valid(route) THEN COALESCE(json_extract(route, '$.sessionId'), json_extract(route, '$.stickyId'), '') ELSE '' END AS session_id,
       CASE WHEN (detail_flags & 32) <> 0 THEN session_source
-           WHEN json_valid(route) THEN COALESCE(json_extract(route, '$.sessionSource'), '') ELSE '' END AS session_source,
-      (status = 0 AND error IS NULL) AS running,
-      CASE WHEN status = 0 AND error IS NULL THEN ?1 ELSE ts + MAX(duration_ms, 0) END AS last_seen
-    FROM requests
-    WHERE (status <> 0 OR error IS NOT NULL OR ts >= ?8)
-      AND ((status = 0 AND error IS NULL) OR (?4 = 0 AND ts + MAX(duration_ms, 0) >= ?2))
-  ), selected AS (
+           WHEN json_valid(route) THEN COALESCE(json_extract(route, '$.sessionSource'), '') ELSE '' END AS session_source";
+
+const SELECTED_CTE: &str = "selected AS (
     SELECT * FROM flow WHERE (?3 = '' OR request_model = ?3 COLLATE NOCASE)
       AND (?5 = '' OR instr(lower(client || ' ' || client_name || ' ' || request_model || ' ' || provider || ' ' || account_name || ' ' || id || ' ' || session_id), lower(?5)) > 0)
       AND (?6 = '' OR json_array(client, request_model, provider, account_id, CASE WHEN account_id = '' THEN account_name ELSE '' END) = ?6)
@@ -41,6 +36,39 @@ const BASE: &str = "WITH flow AS (
       AND (?12 = '' OR account_id = ?12)
       AND (?13 = '' OR instr(lower(session_id || ' ' || account_name), lower(?13)) > 0)
   )";
+
+fn base_cte(running_only: bool) -> String {
+    if running_only {
+        format!(
+            "WITH flow AS (
+    SELECT {FLOW_COLUMNS},
+      1 AS running,
+      ?1 AS last_seen
+    FROM requests
+    WHERE status = 0 AND error IS NULL AND ts >= ?8 AND (?4 = 1 OR ?2 = ?2)
+  ), {SELECTED_CTE}"
+        )
+    } else {
+        // 拆成「当前在途」与「近时间窗内已完成」两条互斥分支 UNION ALL：
+        // 前者命中 idx_requests_running，后者命中 idx_requests_finished_ts，避免整表扫描。
+        format!(
+            "WITH flow AS (
+    SELECT {FLOW_COLUMNS},
+      1 AS running,
+      ?1 AS last_seen
+    FROM requests
+    WHERE status = 0 AND error IS NULL AND ts >= ?8 AND (?4 = 0 OR ?4 = 1)
+    UNION ALL
+    SELECT {FLOW_COLUMNS},
+      0 AS running,
+      ts + CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END AS last_seen
+    FROM requests
+    WHERE (status <> 0 OR error IS NOT NULL)
+      AND (ts + CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END) >= ?2
+  ), {SELECTED_CTE}"
+        )
+    }
+}
 
 pub struct FlowQuery {
     pub model: String,
@@ -76,14 +104,25 @@ impl RequestStats {
     pub fn routing_flow(&self, query: &FlowQuery, detail: Option<&str>) -> Value {
         let now = crate::server::logging::now_ms();
         let since = now.saturating_sub(query.minutes * 60_000);
+        let base = base_cte(query.running_only);
         let loaded = self.with_read_conn(|conn| {
                 let parameters = params![now, since, query.model, query.running_only, query.search, query.path,
                     query.session, crate::server::logging::process_started_at(), query.client.is_some(), query.client.as_deref().unwrap_or(""), query.provider, query.account, query.session_search];
                 if detail == Some("requests") {
-                    let matched: i64 = conn.query_row(&format!("{BASE} SELECT COUNT(*) FROM selected"), parameters, |row| row.get(0))?;
-                    let mut statement = conn.prepare(&format!("{BASE} SELECT row_id FROM selected ORDER BY running DESC, ts DESC, row_id DESC LIMIT {} OFFSET {}",
-                        query.limit.min(100), query.offset.min(i64::MAX as usize)))?;
+                    let limit = query.limit.min(100);
+                    let offset = query.offset.min(i64::MAX as usize);
+                    let order_by = if query.running_only {
+                        "ts DESC, row_id DESC"
+                    } else {
+                        "running DESC, ts DESC, row_id DESC"
+                    };
+                    let mut statement = conn.prepare(&format!("{base} SELECT row_id FROM selected ORDER BY {order_by} LIMIT {limit} OFFSET {offset}"))?;
                     let ids = statement.query_map(parameters, |row| row.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    let matched: i64 = if offset == 0 && ids.len() < limit {
+                        ids.len() as i64
+                    } else {
+                        conn.query_row(&format!("{base} SELECT COUNT(*) FROM selected"), parameters, |row| row.get(0))?
+                    };
                     let entries = ids.into_iter().map(|id| value_at(conn, id)).collect::<rusqlite::Result<Vec<_>>>()?;
                     return Ok(json!({ "available": true, "entries": entries, "matched": matched, "now": now }));
                 }
@@ -93,7 +132,7 @@ impl RequestStats {
                 if detail == Some("models") {
                     let model_free = params![now, since, "", query.running_only, query.search, query.path,
                         query.session, crate::server::logging::process_started_at(), query.client.is_some(), query.client.as_deref().unwrap_or(""), query.provider, query.account, query.session_search];
-                    let mut statement = conn.prepare(&format!("{BASE} SELECT request_model, COUNT(*) AS n FROM selected \
+                    let mut statement = conn.prepare(&format!("{base} SELECT request_model, COUNT(*) AS n FROM selected \
                         WHERE request_model <> '' GROUP BY request_model ORDER BY n DESC, request_model ASC LIMIT 300"))?;
                     let models = statement.query_map(model_free, |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -105,9 +144,9 @@ impl RequestStats {
                         "idle" => " HAVING NOT EXISTS (SELECT 1 FROM flow f WHERE f.session_id = selected.session_id AND f.request_model = selected.request_model COLLATE NOCASE AND f.running = 1)",
                         _ => "",
                     };
-                    let matched: i64 = conn.query_row(&format!("{BASE} SELECT COUNT(*) FROM (SELECT request_model, session_id FROM selected WHERE session_id <> '' GROUP BY request_model, session_id{activity})"), parameters, |row| row.get(0))?;
-                    let unknown: i64 = conn.query_row(&format!("{BASE} SELECT COUNT(*) FROM selected WHERE session_id = ''"), parameters, |row| row.get(0))?;
-                    let statement = format!("{BASE}, sessions AS (
+                    let matched: i64 = conn.query_row(&format!("{base} SELECT COUNT(*) FROM (SELECT request_model, session_id FROM selected WHERE session_id <> '' GROUP BY request_model, session_id{activity})"), parameters, |row| row.get(0))?;
+                    let unknown: i64 = conn.query_row(&format!("{base} SELECT COUNT(*) FROM selected WHERE session_id = ''"), parameters, |row| row.get(0))?;
+                    let statement = format!("{base}, sessions AS (
                         SELECT request_model, session_id, COUNT(*) AS request_count FROM selected
                         WHERE session_id <> '' GROUP BY request_model, session_id{activity}
                       ) SELECT s.request_model, s.session_id, s.request_count, SUM(f.running), MAX(f.last_seen),
@@ -124,12 +163,12 @@ impl RequestStats {
                     }).collect::<rusqlite::Result<Vec<_>>>()?;
                     return Ok(json!({ "available": true, "entries": entries, "matched": matched, "unknownRequests": unknown, "now": now }));
                 }
-                let (requests, running, sessions, unknown): (i64, i64, i64, i64) = conn.query_row(&format!("{BASE} SELECT COUNT(*), COALESCE(SUM(running),0),
+                let (requests, running, sessions, unknown): (i64, i64, i64, i64) = conn.query_row(&format!("{base} SELECT COUNT(*), COALESCE(SUM(running),0),
                     COUNT(DISTINCT CASE WHEN session_id <> '' THEN json_array(request_model, session_id) END),
                     COALESCE(SUM(session_id = ''),0) FROM selected"), parameters, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
                 let group = "client, request_model, provider, account_id, CASE WHEN account_id = '' THEN account_name ELSE '' END";
-                let matched: i64 = conn.query_row(&format!("{BASE} SELECT COUNT(*) FROM (SELECT 1 FROM selected GROUP BY {group})"), parameters, |row| row.get(0))?;
-                let mut statement = conn.prepare(&format!("{BASE} SELECT json_array({group}), client, request_model, provider, account_id,
+                let matched: i64 = conn.query_row(&format!("{base} SELECT COUNT(*) FROM (SELECT 1 FROM selected GROUP BY {group})"), parameters, |row| row.get(0))?;
+                let mut statement = conn.prepare(&format!("{base} SELECT json_array({group}), client, request_model, provider, account_id,
                     MAX(account_name), COUNT(*), SUM(running), SUM(status >= 200 AND status < 300 AND error IS NULL),
                     SUM((status <> 0 OR error IS NOT NULL) AND (status < 200 OR status >= 300 OR error IS NOT NULL)), COUNT(DISTINCT NULLIF(session_id, '')),
                     SUM(sticky_hit), SUM(attempts > 1), MAX(last_seen), MAX(client_name)

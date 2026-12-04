@@ -35,7 +35,8 @@
 
 use std::sync::OnceLock;
 
-use rusqlite::params;
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter};
 use serde_json::{json, Value};
 
 use crate::server::core::beijing;
@@ -311,13 +312,13 @@ impl Query {
             || self.end.is_some()
     }
 
-    /// 拼 WHERE 子句与参数（查询与删除共用同一份过滤链 —— 「筛出什么就删什么」）
-    fn clause(&self) -> (String, Vec<Value>) {
+    /// 拼 WHERE 子句与原生类型参数（查询与删除共用同一份过滤链 —— 「筛出什么就删什么」）
+    fn clause(&self) -> (String, Vec<SqlValue>) {
         let mut conditions: Vec<String> = Vec::new();
-        let mut params_json: Vec<Value> = Vec::new();
+        let mut binds: Vec<SqlValue> = Vec::new();
         if let Some(outcome) = self.outcome.as_deref().filter(|text| !text.is_empty()) {
             conditions.push("outcome = ?".to_string());
-            params_json.push(json!(outcome));
+            binds.push(SqlValue::Text(outcome.to_string()));
         }
         match self.kind.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
             // 手动签到：手动批量 / 条目立即执行、单账号签到、国际版活动的手动
@@ -341,7 +342,7 @@ impl Query {
         }
         if let Some(provider) = self.provider.as_deref().filter(|text| !text.is_empty()) {
             conditions.push("provider = ?".to_string());
-            params_json.push(json!(provider));
+            binds.push(SqlValue::Text(provider.to_string()));
         }
         if let Some(keyword) = self.keyword.as_deref().filter(|text| !text.is_empty()) {
             // 关键词扫账号名 / 收益文案 / 错误原文 / 触发原因四个可读字段
@@ -354,21 +355,21 @@ impl Query {
                     .to_string(),
             );
             for _ in 0..4 {
-                params_json.push(json!(pattern));
+                binds.push(SqlValue::Text(pattern.clone()));
             }
         }
         if let Some(start) = self.start {
             conditions.push("ts >= ?".to_string());
-            params_json.push(json!(start));
+            binds.push(SqlValue::Integer(start));
         }
         if let Some(end) = self.end {
             conditions.push("ts <= ?".to_string());
-            params_json.push(json!(end));
+            binds.push(SqlValue::Integer(end));
         }
         if conditions.is_empty() {
-            (String::new(), params_json)
+            (String::new(), binds)
         } else {
-            (format!(" WHERE {}", conditions.join(" AND ")), params_json)
+            (format!(" WHERE {}", conditions.join(" AND ")), binds)
         }
     }
 }
@@ -391,18 +392,10 @@ pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
     );
     let sql_count = format!("SELECT COUNT(*) FROM checkin_records{where_clause}");
     let loaded = db
-        .with(|conn| -> Result<Value, rusqlite::Error> {
-            let params_from_json = |values: &[Value]| -> Vec<String> {
-                values.iter().map(value_to_text).collect()
-            };
-            let total: i64 = conn.query_row(
-                &sql_count,
-                rusqlite::params_from_iter(params_from_json(&filter_params)),
-                |row| row.get(0),
-            )?;
+        .with_read(|conn| -> Result<Value, rusqlite::Error> {
             let mut statement = conn.prepare(&sql_rows)?;
             let rows = statement.query_map(
-                rusqlite::params_from_iter(params_from_json(&filter_params)),
+                params_from_iter(filter_params.iter()),
                 |row| {
                     Ok(json!({
                         "rowId": row.get::<_, i64>("row_id")?,
@@ -429,6 +422,15 @@ pub fn query(query: &Query, limit: usize, offset: usize) -> Value {
                 },
             )?;
             let records: Vec<Value> = rows.filter_map(|item| item.ok()).collect();
+            let total: i64 = if offset == 0 && records.len() < limit {
+                records.len() as i64
+            } else {
+                conn.query_row(
+                    &sql_count,
+                    params_from_iter(filter_params.iter()),
+                    |row| row.get(0),
+                )?
+            };
             Ok(json!({ "records": records, "total": total }))
         })
         .and_then(|result| result.ok())
@@ -443,11 +445,8 @@ pub fn clear_where(query: &Query) -> Option<usize> {
     let db = database()?;
     let (where_clause, filter_params) = query.clause();
     let sql = format!("DELETE FROM checkin_records{where_clause}");
-    let params_from_json = |values: &[Value]| -> Vec<String> {
-        values.iter().map(value_to_text).collect()
-    };
     db.with_mut(|conn| {
-        conn.execute(&sql, rusqlite::params_from_iter(params_from_json(&filter_params)))
+        conn.execute(&sql, params_from_iter(filter_params.iter()))
             .ok()
     })
     .flatten()
@@ -459,10 +458,30 @@ pub fn clear_all() -> Option<usize> {
     db.with_mut(|conn| conn.execute("DELETE FROM checkin_records", []).ok()).flatten()
 }
 
-/// rusqlite 的参数都是 ToSql：这里统一转文本（数字 / 字符串都安全）
-fn value_to_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `start` / `end` 必须以原生 SQLite Integer 绑定，避免 TEXT 强转破坏 `ts` 整数索引范围扫描。
+    #[test]
+    fn clause_binds_ts_bounds_as_native_integers() {
+        let query = Query {
+            provider: Some("codearts".into()),
+            start: Some(1_700_000_000_000),
+            end: Some(1_700_086_400_000),
+            ..Default::default()
+        };
+        let (where_sql, binds) = query.clause();
+        assert!(where_sql.contains("provider = ?"));
+        assert!(where_sql.contains("ts >= ?"));
+        assert!(where_sql.contains("ts <= ?"));
+        assert_eq!(
+            binds,
+            vec![
+                SqlValue::Text("codearts".into()),
+                SqlValue::Integer(1_700_000_000_000),
+                SqlValue::Integer(1_700_086_400_000),
+            ]
+        );
     }
 }

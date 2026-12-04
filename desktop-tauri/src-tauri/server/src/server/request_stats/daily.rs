@@ -80,6 +80,38 @@ pub(super) fn select_daily_map(conn: &Connection) -> rusqlite::Result<BTreeMap<S
     Ok(out)
 }
 
+/// 仅读取早于 `before_date` 的历史自然日聚合行（供历史日报内存缓存使用）。
+pub(super) fn select_daily_before(
+    conn: &Connection,
+    before_date: &str,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    let sql = format!("SELECT {DAILY_COLUMNS} FROM request_daily WHERE date < ?1 ORDER BY date ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![before_date])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let day = decode_daily(row)?;
+        out.insert(day.date.clone(), day);
+    }
+    Ok(out)
+}
+
+/// 仅读取 `date >= since_date` 的近期聚合行（通常仅今日 1 行，命中主键索引）。
+pub(super) fn select_daily_since(
+    conn: &Connection,
+    since_date: &str,
+) -> rusqlite::Result<BTreeMap<String, DailyEntry>> {
+    let sql = format!("SELECT {DAILY_COLUMNS} FROM request_daily WHERE date >= ?1 ORDER BY date ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![since_date])?;
+    let mut out = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let day = decode_daily(row)?;
+        out.insert(day.date.clone(), day);
+    }
+    Ok(out)
+}
+
 /// 取某一天的聚合行（`record` 的读-改-写的「读」）
 pub(super) fn select_daily_row(
     conn: &Connection,
@@ -176,6 +208,7 @@ pub(super) struct DailyBuffer {
     pub dirty_ops: usize,
     pub last_flush_ms: i64,
     pub epoch: u64,
+    pub mutations: u64,
 }
 
 impl super::RequestStats {
@@ -190,6 +223,7 @@ impl super::RequestStats {
             return Ok(());
         }
         let date = super::clock::date_key(super::clock::day_of(entry.ts));
+        let today_date = super::clock::date_key(super::clock::today());
         let should_flush = {
             let mut buf = self.daily_buffer.lock().unwrap_or_else(|e| e.into_inner());
             if !buf.days.contains_key(&date) {
@@ -199,8 +233,12 @@ impl super::RequestStats {
             if let Some(day) = buf.days.get_mut(&date) {
                 super::fold_into_daily(day, entry);
             }
+            if date.as_str() < today_date.as_str() {
+                buf.epoch = buf.epoch.wrapping_add(1);
+            }
             buf.dirty_dates.insert(date);
             buf.dirty_ops += 1;
+            buf.mutations = buf.mutations.wrapping_add(1);
             if buf.last_flush_ms == 0 {
                 buf.last_flush_ms = now;
             }
@@ -247,6 +285,10 @@ impl super::RequestStats {
         self.daily_buffer.lock().unwrap_or_else(|e| e.into_inner()).epoch
     }
 
+    pub(super) fn daily_buffer_mutations(&self) -> u64 {
+        self.daily_buffer.lock().unwrap_or_else(|e| e.into_inner()).mutations
+    }
+
     pub(super) fn snapshot_dirty_daily(&self) -> (u64, Vec<DailyEntry>) {
         let buf = self.daily_buffer.lock().unwrap_or_else(|e| e.into_inner());
         let dirty = buf
@@ -263,6 +305,7 @@ impl super::RequestStats {
         buf.dirty_dates.clear();
         buf.dirty_ops = 0;
         buf.epoch = buf.epoch.wrapping_add(1);
+        buf.mutations = buf.mutations.wrapping_add(1);
     }
 
     pub(super) fn evict_daily_buffer_before(&self, cutoff_key: &str) {
@@ -270,5 +313,6 @@ impl super::RequestStats {
         buf.days.retain(|k, _| k.as_str() >= cutoff_key);
         buf.dirty_dates.retain(|k| k.as_str() >= cutoff_key);
         buf.epoch = buf.epoch.wrapping_add(1);
+        buf.mutations = buf.mutations.wrapping_add(1);
     }
 }

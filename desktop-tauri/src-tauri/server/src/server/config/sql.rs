@@ -238,7 +238,7 @@ pub(crate) fn marker_present_conn(conn: &Connection, marker: &str) -> rusqlite::
 /// 初始化都在 `bootstrap` 的单线程路径上），但一次取锁就没有这个问题，
 /// 且少一次锁往返。
 pub(super) fn read_snapshot(db: &Db) -> Option<(Map<String, Value>, bool)> {
-    db.with(|conn| {
+    db.with_read(|conn| {
         let raw = read_conn(conn).ok()?;
         let migrated = marker_present_conn(conn, KEY_CONFIG_MIGRATED).unwrap_or(false);
         Some((raw, migrated))

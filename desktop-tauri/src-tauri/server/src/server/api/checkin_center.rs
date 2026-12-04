@@ -127,18 +127,24 @@ fn out_of_scope_reason(account: &Value) -> &'static str {
 /// 签到中心的聚合快照（不发任何上游请求 —— 资格类状态由前端按需惰性查询）
 pub async fn get_center(State(state): State<ServerState>, Query(params): Query<BTreeMap<String, String>>) -> Response {
     let summary_only = params.get("view").is_some_and(|view| view == "summary");
-    // 界面视图：插件不在的家不出现（账号仍在库里，装上插件原样回来）
-    let accounts: Vec<Value> = state
-        .store()
-        .list_visible_accounts()
-        .get("accounts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+    match tokio::task::spawn_blocking(move || build_center_payload(&state, summary_only)).await {
+        Ok(payload) => ok_json(payload),
+        Err(error) => crate::server::errors::management_error(500, format!("读取签到中心失败: {error}")),
+    }
+}
+
+fn build_center_payload(state: &ServerState, summary_only: bool) -> Value {
+    // 界面视图：直接消费增量账号快照中的可见账号，避免额外整表 JSON 深拷贝；插件不在的家不出现。
+    let cached = state.store().routing_snapshot_fresh();
+    let accounts: Vec<&Value> = cached
+        .public_accounts
+        .iter()
+        .map(std::sync::Arc::as_ref)
         .filter(|account| {
-            account.get("provider").and_then(Value::as_str) != Some(kind_id(ProviderKind::Chatglm))
-                || account.get("isGuest").and_then(Value::as_bool) != Some(true)
+            crate::server::core::account_store::store_view::account_visible(
+                crate::server::core::routing::provider_of(account),
+            ) && (account.get("provider").and_then(Value::as_str) != Some(kind_id(ProviderKind::Chatglm))
+                || account.get("isGuest").and_then(Value::as_bool) != Some(true))
         })
         .collect();
 
@@ -152,13 +158,13 @@ pub async fn get_center(State(state): State<ServerState>, Query(params): Query<B
     // 这家，或库里已有它的账号」—— 见 `providers::serves_or_has_accounts`。
     let checkin_providers = auto_checkin::available_checkin_providers(state.store());
     if summary_only {
-        let eligible: Vec<_> = accounts.iter().filter(|account| {
+        let eligible: Vec<_> = accounts.iter().copied().filter(|account| {
             let provider = account.get("provider").and_then(Value::as_str).filter(|provider| !provider.is_empty())
                 .unwrap_or(crate::server::core::providers::DEFAULT_PROVIDER_ID);
             checkin_providers.iter().any(|id| id == provider) && checkin::supports_checkin(account)
         }).collect();
         let done = eligible.iter().filter(|account| checked_in_today(account)).count();
-        return ok_json(json!({ "daily": { "todayDone": done, "todayEligible": eligible.len() } }));
+        return json!({ "daily": { "todayDone": done, "todayEligible": eligible.len() } });
     }
     let mut buckets: Vec<Vec<Value>> = vec![Vec::new(); checkin_providers.len()];
     let mut out_of_scope: BTreeMap<String, (String, String, i64)> = BTreeMap::new();
@@ -337,7 +343,7 @@ pub async fn get_center(State(state): State<ServerState>, Query(params): Query<B
         "available": account.get("available").and_then(Value::as_bool).unwrap_or(true),
     })).collect();
 
-    ok_json(json!({
+    json!({
         "daily": {
             "providers": provider_rows,
             "outOfScope": out_rows,
@@ -366,5 +372,5 @@ pub async fn get_center(State(state): State<ServerState>, Query(params): Query<B
         // `daily.providers[]` 里也带了一份（按组取用更方便）；这里再给一份完整的，
         // 供界面对「还没出现分组」的家也拿到说明（例如没账号时的占位行）。
         "checkinFeatures": crate::server::core::plugin_host::checkin_features(),
-    }))
+    })
 }

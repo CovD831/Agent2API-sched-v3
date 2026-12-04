@@ -123,7 +123,7 @@ fn db() -> Option<Db> {
 /// 处理的异常，它只有「有」与「没有」两种结果。
 pub fn load(scope: &str) -> Option<CachedCatalog> {
     let db = db()?;
-    let all = db.with(read_all).flatten()?;
+    let all = db.with_read(|conn| read_all(conn)).flatten()?;
     let entry = all.get(scope)?;
     let models = entry.get("models").and_then(Value::as_array).cloned()?;
     // 空清单不算缓存：它表达的是「这次没拉到东西」，装回去等于把目录清空
@@ -195,7 +195,7 @@ pub fn save_migrated(scope: &str, cached: CachedCatalog) -> Option<CachedCatalog
 /// 库里存在的非空缓存及拉取时刻；不代表该目录已装入当前插件。
 pub fn cached_scopes() -> Vec<(String, i64)> {
     let Some(db) = db() else { return Vec::new() };
-    let Some(all) = db.with(read_all).flatten() else { return Vec::new() };
+    let Some(all) = db.with_read(|conn| read_all(conn)).flatten() else { return Vec::new() };
     all.iter()
         .filter_map(|(scope, entry)| {
             let models = entry.get("models").and_then(Value::as_array)?;

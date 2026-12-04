@@ -914,3 +914,88 @@ fn request_detail_retention_prunes_old_details_while_preserving_parent_requests(
     assert!(stats.request_detail(None, Some("req-old-detail"), Some(ts_old)).is_some());
     assert!(stats.request_detail(None, Some("req-new-detail"), Some(ts_new)).is_some());
 }
+
+// ─── SummaryCache 与 Schema v32 索引 ───
+
+#[test]
+fn summary_cache_invalidates_on_today_backdated_and_clear_mutations() {
+    let (_dir, stats) = temp_stats();
+    let now = crate::server::logging::now_ms();
+    let yesterday = now - 24 * 60 * 60 * 1000;
+
+    stats.record(entry("hist-1", yesterday));
+    stats.record(entry("today-1", now));
+
+    let s1 = stats.usage_summary("all", None, None);
+    assert_eq!(s1["overview"]["requests"], 2);
+    // 二次查询命中二级缓存且结果完全一致
+    let s2 = stats.usage_summary("all", None, None);
+    assert_eq!(s2["overview"]["requests"], 2);
+
+    // 写入今日新请求：必须立刻失效二级缓存
+    stats.record(entry("today-2", now + 1));
+    let s3 = stats.usage_summary("all", None, None);
+    assert_eq!(s3["overview"]["requests"], 3);
+
+    // 写入历史回填请求（昨天）：必须立刻失效一级历史缓存与二级缓存
+    stats.record(entry("hist-2", yesterday + 1));
+    let s4 = stats.usage_summary("all", None, None);
+    assert_eq!(s4["overview"]["requests"], 4);
+
+    // 清空（包含历史聚合）后缓存必须失效
+    assert!(stats.clear_requests(&RequestQuery::default(), false).is_some());
+    let s5 = stats.usage_summary("all", None, None);
+    assert_eq!(s5["overview"]["requests"], 0);
+}
+
+#[test]
+fn schema_v32_perf_indexes_are_selected_without_temp_sort() {
+    let (_dir, stats, _now) = seed();
+
+    fn explain(conn: &rusqlite::Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join(" | ")
+    }
+
+    stats
+        .with_read_conn(|conn| {
+            let eqp_route = explain(
+                conn,
+                "SELECT row_id FROM requests WHERE (((detail_flags & 32) <> 0 AND (detail_flags & 1) <> 0) OR ((detail_flags & 32) = 0 AND route IS NOT NULL)) ORDER BY ts DESC, row_id DESC LIMIT 50",
+            );
+            let eqp_finished = explain(
+                conn,
+                "SELECT row_id FROM requests WHERE (status <> 0 OR error IS NOT NULL) AND (ts + CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END) >= 1000",
+            );
+            let eqp_logs = explain(
+                conn,
+                "SELECT id FROM logs WHERE level <> 'debug' ORDER BY id DESC LIMIT 50",
+            );
+            let eqp_checkin = explain(
+                conn,
+                "SELECT row_id FROM checkin_records WHERE provider = 'codearts' AND ts >= 1000 ORDER BY ts DESC, row_id DESC LIMIT 50",
+            );
+            assert!(
+                eqp_route.contains("idx_requests_route_ts") && !eqp_route.contains("TEMP B-TREE"),
+                "route plan: {eqp_route}"
+            );
+            assert!(
+                eqp_finished.contains("idx_requests_finished_ts") && !eqp_finished.contains("TEMP B-TREE"),
+                "finished plan: {eqp_finished}"
+            );
+            assert!(
+                eqp_logs.contains("idx_logs_important_id") && !eqp_logs.contains("TEMP B-TREE"),
+                "logs plan: {eqp_logs}"
+            );
+            assert!(
+                eqp_checkin.contains("idx_checkin_records_provider_ts") && !eqp_checkin.contains("TEMP B-TREE"),
+                "checkin plan: {eqp_checkin}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}

@@ -57,8 +57,9 @@ impl RequestStats {
             })
         });
         if let Some(result) = outcome {
-            if !raw_only && result.deleted > 0 {
+            if !raw_only && (result.deleted > 0 || plan.is_empty()) {
                 self.filters_cache.invalidate();
+                self.summary_cache.invalidate();
             }
             if result.deleted > 0 || result.raw > 0 {
                 crate::server::core::panel_events::notify_requests();

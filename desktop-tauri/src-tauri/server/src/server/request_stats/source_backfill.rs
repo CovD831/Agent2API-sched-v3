@@ -165,5 +165,6 @@ impl RequestStats {
             backfill_sources(&tx)?;
             tx.commit()
         });
+        self.summary_cache.invalidate();
     }
 }
