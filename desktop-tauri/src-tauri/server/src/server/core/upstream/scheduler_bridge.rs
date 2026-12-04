@@ -1004,14 +1004,25 @@ pub(super) fn report_attempt_failure(
                 (parsed > now_ms).then_some(parsed)
             });
         AttemptFeedbackKind::RateLimited { reset_at_ms: reset }
-    } else if matches!(
-        error.code.as_deref(),
-        Some("account_model_permissions_unknown" | "account_model_unavailable")
-    ) || msg.contains("当前账号的模型权限尚未取得")
+    } else if error.status_code == 418
+        || msg.contains("CloudWAF")
+        || msg.contains("cloudwaf")
+        || msg.contains("HTTP 418")
+    {
+        AttemptFeedbackKind::TransientFailure {
+            is_network_or_proxy: true,
+        }
+    } else if error.code.as_deref() == Some("account_model_permissions_unknown")
+        || msg.contains("当前账号的模型权限尚未取得")
+    {
+        // 缺少账号级目录会影响该账号上的全部模型：传 reset_at_ms = None 触发整号指数 TempBackoff，
+        // 避免仅冷却单一模型导致 20s 后又被其他模型命中死循环。
+        AttemptFeedbackKind::RateLimited { reset_at_ms: None }
+    } else if error.code.as_deref() == Some("account_model_unavailable")
         || msg.contains("当前账号没有该模型的使用权限")
     {
         AttemptFeedbackKind::RateLimited {
-            reset_at_ms: Some(now_ms + 60_000),
+            reset_at_ms: Some(now_ms + 300_000),
         }
     } else if error.status_code >= 500 || error.status_code == 408 {
         AttemptFeedbackKind::TransientFailure {
@@ -1030,7 +1041,7 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::TtftTimeout { .. }
             | AttemptFeedbackKind::QuotaExhausted { .. }
             | AttemptFeedbackKind::CredentialDead { .. }
-    );
+    ) || error.code.as_deref() == Some("account_model_permissions_unknown");
     let action = service.scheduler.inner.record_feedback(AttemptFeedback {
         node_id: node_id.to_string(),
         model: request_model.to_string(),
@@ -1127,7 +1138,9 @@ pub(crate) fn is_upstream_outage_transient(
     {
         return false;
     }
-    matches!(status_code, 502 | 503 | 504 | 520..=530)
+    matches!(status_code, 418 | 502 | 503 | 504 | 520..=530)
+        || lower.contains("cloudwaf")
+        || msg.contains("HTTP 418")
         || msg.contains("代理")
         || msg.contains("连接")
         || msg.contains("超时")
@@ -1210,7 +1223,14 @@ pub(crate) fn quota_error_scope(status: i32, msg: &str) -> Option<QuotaScope> {
     None
 }
 
-fn is_dead_account_error(status: i32, msg: &str) -> bool {
+pub(super) fn is_dead_account_error(status: i32, msg: &str) -> bool {
+    if status == 418
+        || msg.contains("CloudWAF")
+        || msg.contains("cloudwaf")
+        || msg.contains("HTTP 418")
+    {
+        return false;
+    }
     if msg.contains("\"credentialScope\":\"model\"") || msg.contains("\"credentialScope\": \"model\"") {
         return false;
     }
@@ -1624,5 +1644,163 @@ mod tests {
             "提供商插件当前不可用，请检查插件状态"
         ));
         assert!(!is_upstream_outage_transient(500, None, "internal prompt error"));
+        assert!(is_upstream_outage_transient(
+            418,
+            None,
+            "CodeArts 续期失败（HTTP 418）：CloudWAF"
+        ));
+    }
+
+    #[test]
+    fn dead_account_error_excludes_cloudwaf_and_detects_wrapped_sts5_1806() {
+        use super::is_dead_account_error;
+
+        assert!(is_dead_account_error(
+            400,
+            "CodeArts 续期失败（HTTP 400 / STS5.1806）：invalid refresh token: 'the refresh token has been used'"
+        ));
+        assert!(is_dead_account_error(
+            503,
+            "当前账号的模型权限尚未取得，未使用其他账号的目录代替（CodeArts 续期失败（HTTP 400 / STS5.1806）：invalid refresh token: 'the refresh token has been used'）"
+        ));
+        assert!(!is_dead_account_error(
+            418,
+            "CodeArts 续期失败（HTTP 418）：<html>CloudWAF</html>"
+        ));
+        assert!(!is_dead_account_error(
+            401,
+            "CodeArts 续期失败（HTTP 418）：<html>CloudWAF</html>"
+        ));
+    }
+
+    #[test]
+    fn report_attempt_failure_handles_permissions_unknown_sts5_1806_and_cloudwaf() {
+        use super::report_attempt_failure;
+        use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+        use crate::server::core::account_store::AccountStore;
+        use crate::server::core::auth::AuthService;
+        use crate::server::core::upstream::UpstreamService;
+        use crate::server::db::Db;
+        use crate::server::errors::GatewayError;
+        use llm_pool_scheduler::HostAction;
+        use serde_json::json;
+
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::report_attempt_failure_handles_permissions_unknown_sts5_1806_and_cloudwaf"
+            ),
+            || {
+                let _vis = TestVisibleProvidersGuard::allow(&["codearts"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("sched-codearts-feedback.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+
+                let mut ids = Vec::new();
+                for name in ["ca-unknown", "ca-dead", "ca-waf"] {
+                    let id = store
+                        .plugin_upsert_account(
+                            name,
+                            "codearts",
+                            name,
+                            &json!({
+                                "uid": name,
+                                "accessToken": format!("at-{name}"),
+                                "refreshToken": format!("rt-{name}")
+                            }),
+                            &json!({}),
+                            false,
+                        )
+                        .unwrap()["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    ids.push(id);
+                }
+                assert_ne!(ids[0], ids[1]);
+                assert_ne!(ids[1], ids[2]);
+                assert_ne!(ids[0], ids[2]);
+                let (id_unknown, id_dead, id_waf) = (&ids[0], &ids[1], &ids[2]);
+                let service = UpstreamService::new(store.clone(), AuthService::for_store(store.clone()));
+                // Ensure scheduler arena has synced all 3 codearts nodes.
+                let _ = service.scheduler_probe(crate::server::logging::now_ms());
+                let codearts_counts = || {
+                    let sum = service
+                        .scheduler
+                        .inner
+                        .probe_summary(crate::server::logging::now_ms());
+                    let prov = sum
+                        .providers
+                        .iter()
+                        .find(|p| p.provider == "codearts")
+                        .unwrap();
+                    (
+                        prov.health_active,
+                        prov.health_temp_backoff,
+                        prov.health_quarantined,
+                    )
+                };
+                assert_eq!(codearts_counts(), (3, 0, 0));
+
+                // 1. Plain account_model_permissions_unknown cools down the WHOLE account (TempBackoff) without quarantine.
+                let err_unknown = GatewayError::with_status(
+                    503,
+                    "当前账号的模型权限尚未取得，未使用其他账号的目录代替（upstream timeout）",
+                )
+                .with_code("account_model_permissions_unknown");
+                let act_unknown = report_attempt_failure(
+                    &service,
+                    Some(id_unknown),
+                    "deepseek-v4.1-flash",
+                    "deepseek-v4.1-flash",
+                    "conv-u",
+                    60_000,
+                    None,
+                    &err_unknown,
+                );
+                assert!(!matches!(act_unknown, HostAction::QuarantineAccount { .. }));
+                assert!(!store.needs_relogin(id_unknown));
+                assert_eq!(codearts_counts(), (2, 1, 0));
+
+                // 2. Wrapped STS5.1806 inside account_model_permissions_unknown triggers QuarantineAccount (WaveGuard clean).
+                let err_dead = GatewayError::with_status(
+                    503,
+                    "当前账号的模型权限尚未取得，未使用其他账号的目录代替（CodeArts 续期失败（HTTP 400 / STS5.1806）：invalid refresh token: 'the refresh token has been used'）",
+                )
+                .with_code("account_model_permissions_unknown");
+                let act_dead = report_attempt_failure(
+                    &service,
+                    Some(id_dead),
+                    "deepseek-v4.1-flash",
+                    "deepseek-v4.1-flash",
+                    "conv-d",
+                    60_000,
+                    None,
+                    &err_dead,
+                );
+                assert!(matches!(act_dead, HostAction::QuarantineAccount { .. }));
+                assert!(store.needs_relogin(id_dead));
+                assert_eq!(codearts_counts(), (1, 1, 1));
+
+                // 3. HTTP 418 CloudWAF must NOT quarantine healthy accounts; puts node in TempBackoff.
+                let err_waf = GatewayError::with_status(
+                    418,
+                    "CodeArts 续期失败（HTTP 418）：<html>CloudWAF</html>",
+                );
+                let act_waf = report_attempt_failure(
+                    &service,
+                    Some(id_waf),
+                    "deepseek-v4.1-flash",
+                    "deepseek-v4.1-flash",
+                    "conv-w",
+                    60_000,
+                    None,
+                    &err_waf,
+                );
+                assert!(!matches!(act_waf, HostAction::QuarantineAccount { .. }));
+                assert!(!store.needs_relogin(id_waf));
+                assert_eq!(codearts_counts(), (0, 2, 1));
+            },
+        );
     }
 }

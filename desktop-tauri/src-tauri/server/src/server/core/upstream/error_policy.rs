@@ -64,16 +64,21 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
         (CooldownScope::Auto, _) => upstream_scope,
         (scope, _) => scope,
     };
-    let account_model = matches!(code.as_str(), "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account");
+    let account_model = matches!(code.as_str(), "account_model_unavailable" | "model_not_available_for_account");
+    let account_permissions_unknown = code == "account_model_permissions_unknown";
+    let account_auth_refresh_dead = evidence::is_account_auth_refresh_failure(status, &code, body);
     let concurrent_limit = evidence::is_codearts_concurrent_limit(provider, status, body);
     let payload_too_large = evidence::is_provider_payload_too_large(provider, status, &code, body);
     let hard_stop = explicit_stop || (!concurrent_limit && !payload_too_large && evidence::hard_stop(status, &code))
         || matches!(kind, ErrorKind::BadRequest | ErrorKind::Content)
-        || local && status == 501 && !account_model && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
+        || local && status == 501 && !account_model && !account_permissions_unknown && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
     let mut action = if hard_stop { ErrorAction::ReturnError } else { rule.action };
     if concurrent_limit {
         scope = CooldownScope::Account;
+    } else if account_permissions_unknown {
+        scope = CooldownScope::Account;
+        if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
     } else if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
@@ -84,6 +89,9 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto { scope = CooldownScope::Provider; }
     if matches!(kind, ErrorKind::Auth | ErrorKind::Balance) && rule.scope == CooldownScope::Auto && scope != CooldownScope::Provider {
         scope = CooldownScope::Account;
+    }
+    if account_auth_refresh_dead && action == ErrorAction::RefreshThenSwitch {
+        action = ErrorAction::SwitchAccount;
     }
     if kind != ErrorKind::Auth && action == ErrorAction::RefreshThenSwitch { action = ErrorAction::ReturnError; }
     let now = logging::now_ms();
@@ -135,6 +143,12 @@ pub(super) fn plugin_stops(provider: &str, policy: &crate::server::core::provide
         return false;
     }
     if evidence::is_provider_payload_too_large(provider, status, &code, body) && !policy.suspend_account {
+        return false;
+    }
+    if (evidence::is_account_auth_refresh_failure(status, &code, body)
+        || evidence::is_cloudwaf_or_challenge_transient(status, body))
+        && !policy.suspend_account
+    {
         return false;
     }
     let unsupported = kind == ErrorKind::Unsupported;
@@ -410,5 +424,143 @@ mod tests {
             assert!(!decision.switches(), "code={code}");
             assert_eq!(decision.action, ErrorAction::ReturnError, "code={code}");
         }
+    }
+
+    #[test]
+    fn codearts_sts5_1806_400_classifies_as_auth_and_switches_account() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "CodeArts 续期失败（HTTP 400 / STS5.1806）：invalid refresh token: 'the refresh token has been used'";
+        let class = UpstreamErrorClass::Fatal {
+            status: 400,
+            message: msg.to_string(),
+            upstream_code: None,
+        };
+        let body = json!({ "message": msg });
+        let decision = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &class,
+            400,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::Auth);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Account);
+        assert!(decision.switches());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("codearts", &policy, &class, 400, &body));
+    }
+
+    #[test]
+    fn http_418_cloudwaf_classifies_as_transient_and_switches_account() {
+        let snapshot = ErrorPolicySnapshot::default();
+        for status in [418u16, 401u16, 502u16] {
+            let msg = "CodeArts 续期失败（HTTP 418）：<html>CloudWAF</html>";
+            let class = UpstreamErrorClass::Fatal {
+                status,
+                message: msg.to_string(),
+                upstream_code: None,
+            };
+            let body = json!({ "message": msg });
+            let decision = decide_with(
+                &snapshot,
+                "codearts",
+                "deepseek-v4.1-flash",
+                &class,
+                status,
+                &body,
+                false,
+                false,
+            );
+            assert_eq!(decision.kind, ErrorKind::Transient, "status={status}");
+            assert!(!decision.hard_stop, "status={status}");
+            assert!(decision.switches(), "status={status}");
+
+            let policy = ErrorPolicy {
+                stop: true,
+                stop_switching: true,
+                suspend_account: false,
+                ..Default::default()
+            };
+            assert!(!plugin_stops("codearts", &policy, &class, status, &body));
+        }
+    }
+
+    #[test]
+    fn account_model_permissions_unknown_uses_account_scope_while_unavailable_stays_model_scope() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let unknown_class = UpstreamErrorClass::Fatal {
+            status: 503,
+            message: "当前账号的模型权限尚未取得，未使用其他账号的目录代替".to_string(),
+            upstream_code: None,
+        };
+        let unknown_body = json!({
+            "code": "account_model_permissions_unknown",
+            "message": "当前账号的模型权限尚未取得，未使用其他账号的目录代替"
+        });
+        let d_unknown = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &unknown_class,
+            503,
+            &unknown_body,
+            true,
+            false,
+        );
+        assert_eq!(d_unknown.kind, ErrorKind::Unsupported);
+        assert!(!d_unknown.hard_stop);
+        assert_eq!(d_unknown.scope, CooldownScope::Account);
+        assert_eq!(d_unknown.action, ErrorAction::SwitchAccount);
+
+        let wrapped_dead_body = json!({
+            "code": "account_model_permissions_unknown",
+            "message": "当前账号的模型权限尚未取得，未使用其他账号的目录代替（CodeArts 续期失败（HTTP 400 / STS5.1806）：invalid refresh token: 'the refresh token has been used'）"
+        });
+        let d_wrapped_dead = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &unknown_class,
+            503,
+            &wrapped_dead_body,
+            true,
+            false,
+        );
+        assert_eq!(d_wrapped_dead.kind, ErrorKind::Auth);
+        assert!(!d_wrapped_dead.hard_stop);
+        assert_eq!(d_wrapped_dead.scope, CooldownScope::Account);
+        assert_eq!(d_wrapped_dead.action, ErrorAction::SwitchAccount);
+
+        let unavail_class = UpstreamErrorClass::Fatal {
+            status: 403,
+            message: "当前账号没有该模型的使用权限".to_string(),
+            upstream_code: None,
+        };
+        let unavail_body = json!({
+            "code": "account_model_unavailable",
+            "message": "当前账号没有该模型的使用权限"
+        });
+        let d_unavail = decide_with(
+            &snapshot,
+            "codearts",
+            "deepseek-v4.1-flash",
+            &unavail_class,
+            403,
+            &unavail_body,
+            true,
+            false,
+        );
+        assert_eq!(d_unavail.scope, CooldownScope::Model);
     }
 }

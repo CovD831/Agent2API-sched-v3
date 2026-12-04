@@ -95,11 +95,16 @@ pub(crate) use task_guard::{TaskTransaction, TaskTransactionError};
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+    Arc, Condvar, Mutex,
 };
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+
+const READ_POOL_MAX_CONNS: usize = 8;
+const READ_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const READ_POOL_SATURATED_LOG_INTERVAL_MS: i64 = 30_000;
 
 /// 数据库文件名。放配置目录（`~/.agent2api`）里，与 config.json / 日志并排 ——
 /// 用户在设置页看到的「配置目录」就是这一个位置，备份与排障只需要它。
@@ -140,66 +145,149 @@ pub struct Db {
     inner: Arc<DbInner>,
 }
 
+struct ReadPoolState {
+    idle: Vec<Connection>,
+    checked_out: usize,
+    generation: u64,
+}
+
+enum AcquireOutcome {
+    Acquired { conn: Connection, generation: u64 },
+    Unsupported,
+    Saturated,
+}
+
 struct ReadPool {
     file: PathBuf,
-    idle: Mutex<Vec<Connection>>,
-    max_idle: usize,
+    state: Mutex<ReadPoolState>,
+    available: Condvar,
+    max_conns: usize,
+    wait_timeout: Duration,
+    last_saturated_log_ms: AtomicI64,
 }
 
 impl ReadPool {
-    fn new(file: PathBuf, max_idle: usize) -> Self {
+    fn with_timeout(file: PathBuf, max_conns: usize, wait_timeout: Duration) -> Self {
+        let max_conns = max_conns.max(1);
         Self {
             file,
-            idle: Mutex::new(Vec::with_capacity(max_idle)),
-            max_idle,
+            state: Mutex::new(ReadPoolState {
+                idle: Vec::with_capacity(max_conns),
+                checked_out: 0,
+                generation: 0,
+            }),
+            available: Condvar::new(),
+            max_conns,
+            wait_timeout,
+            last_saturated_log_ms: AtomicI64::new(0),
         }
     }
 
-    fn acquire(&self) -> Option<Connection> {
+    fn acquire(&self) -> AcquireOutcome {
         if self.file.as_os_str().is_empty() || self.file == Path::new(":memory:") {
-            return None;
+            return AcquireOutcome::Unsupported;
         }
-        {
-            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(conn) = idle.pop() {
-                return Some(conn);
+        let deadline = Instant::now() + self.wait_timeout;
+        let generation = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(conn) = state.idle.pop() {
+                    state.checked_out += 1;
+                    return AcquireOutcome::Acquired {
+                        conn,
+                        generation: state.generation,
+                    };
+                }
+                if state.checked_out < self.max_conns {
+                    state.checked_out += 1;
+                    break state.generation;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return AcquireOutcome::Saturated;
+                }
+                let (next_state, wait_res) = self
+                    .available
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next_state;
+                if wait_res.timed_out()
+                    && state.idle.is_empty()
+                    && state.checked_out >= self.max_conns
+                {
+                    return AcquireOutcome::Saturated;
+                }
             }
-        }
+        };
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&self.file, flags).ok()?;
-        if apply_read_pragmas(&conn).is_err() {
-            return None;
+        let opened = Connection::open_with_flags(&self.file, flags)
+            .ok()
+            .and_then(|conn| apply_read_pragmas(&conn).ok().map(|()| conn));
+        match opened {
+            Some(conn) => AcquireOutcome::Acquired { conn, generation },
+            None => {
+                self.release(None, generation);
+                AcquireOutcome::Unsupported
+            }
         }
-        Some(conn)
     }
 
-    fn recycle(&self, conn: Connection) {
-        if !conn.is_autocommit() {
-            return;
+    fn release(&self, conn: Option<Connection>, acquired_generation: u64) {
+        let mut discarded = None;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.checked_out = state.checked_out.saturating_sub(1);
+            if let Some(conn) = conn {
+                if acquired_generation == state.generation
+                    && conn.is_autocommit()
+                    && state.idle.len() + state.checked_out < self.max_conns
+                {
+                    state.idle.push(conn);
+                } else {
+                    discarded = Some(conn);
+                }
+            }
+            self.available.notify_one();
         }
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.len() < self.max_idle {
-            idle.push(conn);
-        }
+        drop(discarded);
     }
 
     fn clear_idle(&self) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.clear();
+        let drained = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            std::mem::take(&mut state.idle)
+        };
+        drop(drained);
+    }
+
+    fn note_saturated(&self) {
+        let now = crate::server::logging::now_ms();
+        let prev = self.last_saturated_log_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= READ_POOL_SATURATED_LOG_INTERVAL_MS
+            && self
+                .last_saturated_log_ms
+                .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            crate::server::logging::console_line(
+                "[Db]",
+                "⚠️ SQLite 只读连接池饱和（等待超时），本次只读查询已放弃以避免挤占主写连接",
+            );
+        }
     }
 }
 
 struct PooledReader<'a> {
     pool: &'a ReadPool,
     conn: Option<Connection>,
+    generation: u64,
 }
 
 impl Drop for PooledReader<'_> {
     fn drop(&mut self) {
-        if let Some(conn) = self.conn.take() {
-            self.pool.recycle(conn);
-        }
+        self.pool.release(self.conn.take(), self.generation);
     }
 }
 
@@ -238,6 +326,14 @@ impl Db {
     /// 用户刚改过保存位置），而 SQLite 的 `open` 只创建**库文件**，不会
     /// 递归建目录 —— 缺目录时它会直接以「无法打开数据库文件」失败。
     pub fn open(path: &Path) -> Result<Db, String> {
+        Self::open_with_read_pool(path, READ_POOL_MAX_CONNS, READ_POOL_WAIT_TIMEOUT)
+    }
+
+    fn open_with_read_pool(
+        path: &Path,
+        max_read_conns: usize,
+        read_wait_timeout: Duration,
+    ) -> Result<Db, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -255,7 +351,7 @@ impl Db {
         Ok(Db {
             inner: Arc::new(DbInner {
                 conn: Mutex::new(credential_epoch::ConnectionState::new(conn)),
-                readers: ReadPool::new(file.clone(), 4),
+                readers: ReadPool::with_timeout(file.clone(), max_read_conns, read_wait_timeout),
                 task_guard_unusable: AtomicBool::new(false),
                 file,
                 accounts,
@@ -263,6 +359,15 @@ impl Db {
                 usage,
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_read_pool_for_test(
+        path: &Path,
+        max_read_conns: usize,
+        read_wait_timeout: Duration,
+    ) -> Result<Db, String> {
+        Self::open_with_read_pool(path, max_read_conns, read_wait_timeout)
     }
 
     /// 取锁执行闭包（普通读写）。**锁中毒（某次持锁 panic）时返回 `None`**，
@@ -326,25 +431,31 @@ impl Db {
         }
     }
 
-    /// 使用 WAL 只读连接池执行纯读操作，不争抢主连接写锁。
-    /// 若只读连接打开失败（如 `:memory:` 库），则保守回落到 `with_mut`。
+    /// 使用有界 WAL 只读连接池执行纯读操作，不争抢主连接写锁。
+    /// 若只读连接不支持或无法打开（如 `:memory:` 库），保守回落到 `with_mut`；
+    /// 若只读池并发已达上限且等待超时，直接返回 `None` 以避免只读风暴拖垮主写连接。
     pub fn with_read<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
         if self.inner.task_guard_unusable.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(conn) = self.inner.readers.acquire() {
-            let mut guard = PooledReader {
-                pool: &self.inner.readers,
-                conn: Some(conn),
-            };
-            if self.inner.task_guard_unusable.load(Ordering::Acquire) {
-                return None;
+        match self.inner.readers.acquire() {
+            AcquireOutcome::Acquired { conn, generation } => {
+                let mut guard = PooledReader {
+                    pool: &self.inner.readers,
+                    conn: Some(conn),
+                    generation,
+                };
+                if self.inner.task_guard_unusable.load(Ordering::Acquire) {
+                    return None;
+                }
+                guard.conn.as_mut().map(f)
             }
-            if let Some(conn) = guard.conn.as_mut() {
-                return Some(f(conn));
+            AcquireOutcome::Unsupported => self.with_mut(f),
+            AcquireOutcome::Saturated => {
+                self.inner.readers.note_saturated();
+                None
             }
         }
-        self.with_mut(f)
     }
 
     pub(crate) fn clear_read_pool(&self) {
@@ -436,7 +547,8 @@ fn apply_pragmas(conn: &Connection) -> Result<(), String> {
          PRAGMA busy_timeout=5000;
          PRAGMA cache_size=-65536;
          PRAGMA temp_store=MEMORY;
-         PRAGMA mmap_size=268435456;",
+         PRAGMA mmap_size=268435456;
+         PRAGMA journal_size_limit=67108864;",
     )
     .map_err(|error| format!("设置数据库 PRAGMA 失败: {error}"))
 }
@@ -445,9 +557,9 @@ fn apply_read_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "PRAGMA query_only=ON;
          PRAGMA busy_timeout=5000;
-         PRAGMA cache_size=-32768;
+         PRAGMA cache_size=-16384;
          PRAGMA temp_store=MEMORY;
-         PRAGMA mmap_size=268435456;",
+         PRAGMA mmap_size=67108864;",
     )
 }
 
@@ -578,5 +690,153 @@ mod read_pool_tests {
 
         let _ = release_tx.send(());
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn with_read_bounds_concurrency_to_pool_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            super::Db::open_with_read_pool_for_test(
+                &dir.path().join("bounded-pool.db"),
+                3,
+                Duration::from_secs(3),
+            )
+            .unwrap(),
+        );
+        db.with_mut(|conn| {
+            conn.execute("INSERT INTO kv (key, value) VALUES ('k', 'v')", [])
+                .unwrap();
+        })
+        .unwrap();
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(12));
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let db = Arc::clone(&db);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let v = db
+                    .with_read(|conn| {
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::sleep(Duration::from_millis(20));
+                        let val: String = conn
+                            .query_row("SELECT value FROM kv WHERE key = 'k'", [], |row| row.get(0))
+                            .unwrap();
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        val
+                    })
+                    .expect("bounded pool should serve all callers within timeout");
+                assert_eq!(v, "v");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            peak.load(Ordering::Acquire) <= 3,
+            "peak concurrent readers exceeded max_conns=3: {}",
+            peak.load(Ordering::Acquire)
+        );
+        let state = db.inner.readers.state.lock().unwrap();
+        assert_eq!(state.checked_out, 0);
+        assert!(state.idle.len() <= 3);
+    }
+
+    #[test]
+    fn with_read_saturation_returns_none_without_blocking_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            super::Db::open_with_read_pool_for_test(
+                &dir.path().join("saturated-pool.db"),
+                1,
+                Duration::from_millis(80),
+            )
+            .unwrap(),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let db_holder = Arc::clone(&db);
+        let holder = std::thread::spawn(move || {
+            db_holder.with_read(|_conn| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // A second concurrent reader must time out and return None instead of opening extra FDs or blocking with_mut.
+        let saturated = db.with_read(|conn| {
+            conn.query_row("SELECT 1", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        });
+        assert!(saturated.is_none(), "expected None when read pool is saturated");
+
+        // Primary writer connection must remain unblocked even while the read pool is saturated.
+        let written = db.with_mut(|conn| {
+            conn.execute(
+                "INSERT INTO kv (key, value) VALUES ('write_ok', 'yes')",
+                [],
+            )
+            .unwrap()
+        });
+        assert_eq!(written, Some(1));
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn clear_read_pool_discards_stale_checked_out_connections_and_sets_pragmas() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            super::Db::open_with_read_pool_for_test(
+                &dir.path().join("clear-pool.db"),
+                2,
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        );
+        let journal_limit: i64 = db
+            .with(|conn| conn.pragma_query_value(None, "journal_size_limit", |row| row.get(0)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal_limit, 67_108_864);
+
+        let read_cache: i64 = db
+            .with_read(|conn| conn.pragma_query_value(None, "cache_size", |row| row.get(0)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_cache, -16_384);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let db_holder = Arc::clone(&db);
+        let holder = std::thread::spawn(move || {
+            db_holder.with_read(|_conn| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        db.clear_read_pool();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        let state = db.inner.readers.state.lock().unwrap();
+        assert_eq!(state.checked_out, 0);
+        assert!(
+            state.idle.is_empty(),
+            "connection checked out before clear_read_pool must not be recycled into idle"
+        );
     }
 }

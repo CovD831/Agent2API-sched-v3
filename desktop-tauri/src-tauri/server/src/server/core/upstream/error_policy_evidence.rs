@@ -52,6 +52,44 @@ pub(crate) fn is_gateway_payload_too_large(provider: &str, error: &GatewayError)
     is_provider_payload_too_large(provider, status, code, &detail(error))
 }
 
+pub(super) fn is_cloudwaf_or_challenge_transient(status: u16, body: &Value) -> bool {
+    status == 418
+        || message_texts(body).any(|text| {
+            text.contains("CloudWAF")
+                || text.contains("cloudwaf")
+                || text.contains("HTTP 418")
+        })
+}
+
+pub(super) fn is_account_auth_refresh_failure(status: u16, code: &str, body: &Value) -> bool {
+    if status == 403 || is_cloudwaf_or_challenge_transient(status, body) {
+        return false;
+    }
+    if body
+        .get("credentialScope")
+        .or_else(|| body.get("credential_scope"))
+        .or_else(|| body.get("scope"))
+        .and_then(Value::as_str)
+        == Some("model")
+    {
+        return false;
+    }
+    if matches!(
+        code,
+        "STS5.1806" | "invalid_grant" | "codearts_access_expired" | "authorization_verify_error"
+    ) {
+        return true;
+    }
+    message_texts(body).any(|text| {
+        text.contains("STS5.1806")
+            || text.contains("refresh token has been used")
+            || text.contains("refresh token is invalid")
+            || text.contains("invalid_grant")
+            || text.contains("codearts_access_expired")
+            || text.contains("authorization_verify_error")
+    })
+}
+
 pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code: &str, body: &Value) -> ErrorKind {
     if matches!(class, UpstreamErrorClass::ContentBlocked { .. }) { return ErrorKind::Content; }
     if matches!(class, UpstreamErrorClass::TokenExpired { .. }) { return ErrorKind::Auth; }
@@ -73,6 +111,12 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     if matches!(code, "quota_exhausted" | "quota_exceeded" | "insufficient_quota" | "usage_limit_reached" | "monthly_request_count"
         | "quota_limit_reached" | "organization_spend_limit_exceeded" | "project_spend_limit_exceeded"
         | "organization_usage_limit_exceeded" | "subscription_sharing_usage_limit_exceeded") { return ErrorKind::Quota; }
+    if is_cloudwaf_or_challenge_transient(status, body) {
+        return ErrorKind::Transient;
+    }
+    if is_account_auth_refresh_failure(status, code, body) {
+        return ErrorKind::Auth;
+    }
     if matches!(code, "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account"
         | "model_not_available" | "model_not_found" | "unsupported" | "no_method" | "not_implemented" | "route_not_supported"
         | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability") || status == 501 { return ErrorKind::Unsupported; }

@@ -187,19 +187,32 @@ async fn attempt_stateful(
         ));
     }
     if let Some(account_id) = target.account_id.clone() {
-        if let Err(error) = adapter.ensure_access_token(&service.store, &account_id).await {
+        let token_result = {
+            let _refresh_guard =
+                super::super::scheduler_bridge::acquire_refresh_guard(&account_id).await;
+            adapter.ensure_access_token(&service.store, &account_id).await
+        };
+        if let Err(error) = token_result {
             if ctx.telemetry.replay_guard().blocked() {
                 return Err(error);
             }
             if crate::server::core::providers::is_scoped_runtime_provider(provider_id)
                 || adapter.forwards_response() && !adapter.is_stateful()
+                || super::super::scheduler_bridge::is_dead_account_error(
+                    error.status_code,
+                    &error.message,
+                )
+                || crate::server::core::plugin_host::wasm::catalog::needs_permission_refresh(
+                    provider_id,
+                    &account_id,
+                )
             {
                 let name = account_label(target.account.as_ref(), &account_id, &Value::Null);
                 ctx.telemetry.note_attempt(Some(&account_id), &name, provider_id);
                 ctx.telemetry.note_attempt_started(provider_id, &name);
                 ctx.telemetry
                     .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
-                return Err(error); // FULL CAS/来源/出口失败不能沿用旧凭证再发送。
+                return Err(error); // FULL CAS/来源/出口/明确坏号/缺目录账号的凭证准备失败不能吞错再发。
             }
             logging::verbose(
                 "[Upstream]",

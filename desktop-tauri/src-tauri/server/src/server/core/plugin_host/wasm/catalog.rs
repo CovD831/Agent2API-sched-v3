@@ -146,18 +146,52 @@ pub(crate) fn allowed(provider: &str, account: &str, model: &str) -> Option<bool
     Some(list.models.iter().any(|entry| entry["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(model))))
 }
 
+pub(crate) fn needs_permission_refresh(provider: &str, account: &str) -> bool {
+    if !enforces_permissions(provider) || account.is_empty() {
+        return false;
+    }
+    let Some(store) = plugin_accounts::shared() else {
+        return false;
+    };
+    store
+        .provider_catalog(provider)
+        .is_none_or(|snapshot| !snapshot.accounts.contains_key(account))
+}
+
 pub(crate) async fn ensure(adapter: &super::super::RpcAdapter, account: &str, model: &str) -> Result<(), crate::server::errors::GatewayError> {
     if !enforces_permissions(adapter.provider_id()) { return Ok(()) }
     let store = plugin_accounts::shared().ok_or_else(|| crate::server::errors::GatewayError::with_status(503, "账号存储尚未就绪"))?;
-    if allowed(adapter.provider_id(), account, model).is_none() {
-        let _ = adapter.refresh_models(&store, account, false).await;
-    }
+    let refresh_detail = if allowed(adapter.provider_id(), account, model).is_none() {
+        adapter.refresh_models(&store, account, false).await.message
+    } else {
+        None
+    };
     match allowed(adapter.provider_id(), account, model) {
         Some(true) => Ok(()),
         Some(false) => Err(crate::server::errors::GatewayError::with_status(403, "当前账号没有该模型的使用权限")
             .with_code("account_model_unavailable")),
-        None => Err(crate::server::errors::GatewayError::with_status(503, "当前账号的模型权限尚未取得，未使用其他账号的目录代替")
-            .with_code("account_model_permissions_unknown")),
+        None => {
+            let detail = refresh_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    let cleaned: String = text
+                        .chars()
+                        .map(|ch| if ch.is_control() { ' ' } else { ch })
+                        .take(240)
+                        .collect();
+                    format!(
+                        "当前账号的模型权限尚未取得，未使用其他账号的目录代替（{}）",
+                        cleaned.trim()
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "当前账号的模型权限尚未取得，未使用其他账号的目录代替".to_string()
+                });
+            Err(crate::server::errors::GatewayError::with_status(503, detail)
+                .with_code("account_model_permissions_unknown"))
+        }
     }
 }
 

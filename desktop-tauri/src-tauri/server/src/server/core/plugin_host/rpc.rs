@@ -290,6 +290,9 @@ impl RpcAdapter {
                 .ok_or_else(|| GatewayError::with_status(503, "原账号存储尚未就绪"))?;
             let account = params["account"].as_str().unwrap_or("");
             if !account.is_empty() {
+                let _refresh_guard =
+                    crate::server::core::upstream::scheduler_bridge::acquire_refresh_guard(account)
+                        .await;
                 self.ensure_access_token(&store, account).await?;
             }
         }

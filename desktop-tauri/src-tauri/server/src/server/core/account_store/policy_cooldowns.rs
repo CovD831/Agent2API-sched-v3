@@ -41,16 +41,36 @@ impl AccountStore {
                 }
             }
         }
-        let providers = Arc::new(
-            self.database()
-                .and_then(|db| db.with_read(|conn| load_providers(conn)))
-                .and_then(Result::ok)
-                .unwrap_or_else(|| json!({})),
-        );
-        if let Ok(mut guard) = self.policy_cooldown_cache().write() {
-            *guard = Some((providers.clone(), Instant::now()));
+        let _refresh = self
+            .policy_cooldown_refresh()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stale = if let Ok(guard) = self.policy_cooldown_cache().read() {
+            if let Some((state, at)) = guard.as_ref() {
+                if at.elapsed() < POLICY_COOLDOWN_CACHE_TTL {
+                    return state.clone();
+                }
+                Some(state.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let loaded = self
+            .database()
+            .and_then(|db| db.with_read(|conn| load_providers(conn)))
+            .and_then(Result::ok);
+        match loaded {
+            Some(value) => {
+                let providers = Arc::new(value);
+                if let Ok(mut guard) = self.policy_cooldown_cache().write() {
+                    *guard = Some((providers.clone(), Instant::now()));
+                }
+                providers
+            }
+            None => stale.unwrap_or_else(|| Arc::new(json!({}))),
         }
-        providers
     }
 
     pub(crate) fn update_policy_cooldown_cache(&self, state: Value) {
