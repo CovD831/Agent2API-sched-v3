@@ -627,3 +627,30 @@ impl Drop for CoordinatorGuard {
         }
     }
 }
+
+#[cfg(test)]
+impl Shared {
+    /// 测试用：不挂统计、不启动协调任务的最小共享状态，只用来观察关停请求。
+    pub(super) fn isolated() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                deadline: None,
+                outcomes: [None, Some(Outcome::complete()), None, None],
+                listener_errors: [None, None],
+                plugins_claimed: false,
+                stats_claimed: false,
+                completion: None,
+                coordinator_lost: false,
+                startup_failed: false,
+                jobs_retained: false,
+                stats: None,
+                jobs: std::array::from_fn(|_| None),
+                blocking_stats: None,
+                coordinator: None,
+                compatibility: None,
+            }),
+            changed: Notify::new(),
+            panel_events_stop: tokio_util::sync::CancellationToken::new(),
+        })
+    }
+}

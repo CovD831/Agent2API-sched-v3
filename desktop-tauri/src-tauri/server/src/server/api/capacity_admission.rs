@@ -29,6 +29,14 @@ impl<S: Stream + Unpin> Stream for Admitted<S> {
 pub async fn admit(mut request: Request, next: Next) -> Response {
     let class = match request.uri().path() {
         "/v1/chat/completions" | "/v1/responses" | "/v1/messages" => Class::Request,
+        // count_tokens 与工具端点同样把请求体整包读进内存：纳入并发与内存预算治理；
+        // `/mcp/vision` 内部回调本机 `/v1/chat/completions`，避免重复占两张并发票。
+        "/v1/messages/count_tokens"
+        | "/skill/web-search/search"
+        | "/skill/web-search/fetch"
+        | "/api/web-search/search"
+        | "/api/web-search/fetch"
+        | "/mcp/web-search" => Class::Request,
         "/v1/images/generations" | "/v1/images/edits" => Class::ImageRequest,
         _ => return next.run(request).await,
     };

@@ -1012,9 +1012,18 @@ pub fn gateway_router(state: ServerState) -> Router {
         // 这一组 —— 放进 guarded 反而会被 `require_api_key` 的「/api/ 需面板会话
         // 或不受限 Key」判据挡住（工具服务不承载模型请求，Key 的模型白名单无关）。
         .route("/api/web-search", get(api::tool_runtime::api_metadata))
-        .route("/api/web-search/search", post(api::tool_runtime::api_search))
-        .route("/api/web-search/fetch", post(api::tool_runtime::api_fetch))
         .route("/skill/web-search", get(api::tool_runtime::skill_metadata))
+        // REST 搜索端点不挂 require_api_key，显式挂请求体上限 + Key 校验 + 容量准入。
+        .merge(
+            Router::new()
+                .route("/api/web-search/search", post(api::tool_runtime::api_search))
+                .route("/api/web-search/fetch", post(api::tool_runtime::api_fetch))
+                .route_layer(middleware::from_fn(api::capacity_admission::admit))
+                .route_layer(middleware::from_fn(api::tool_runtime::require_tool_key))
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
         .with_state(state.clone());
     // 三条协议入口 + Anthropic 的 token 计数端点：都查 API Key。
     // 与 chat/completions 完全同构：都走同一套转发链路，差异只在出入口的
@@ -1027,21 +1036,45 @@ pub fn gateway_router(state: ServerState) -> Router {
         .route("/v1/chat/completions", post(api::chat::chat_completions))
         .route("/v1/responses", post(api::protocol::responses_endpoint))
         .route("/v1/messages", post(api::protocol::messages_endpoint))
-        .route("/v1/messages/count_tokens", post(api::chat::count_tokens))
+        .route(
+            "/v1/messages/count_tokens",
+            post(api::chat::count_tokens)
+                .route_layer(axum::extract::DefaultBodyLimit::max(api::chat::MAX_COUNT_TOKENS_BYTES)),
+        )
         .route("/v1/images/generations", post(api::images::generations))
         .route("/v1/images/edits", post(api::images::edits))
         // 工具服务的既有协议入口：/skill 与 /mcp 不在 /v1 也不在 /api 下，
         // `require_api_key` 对它们不做任何判定（见该中间件的分支），所以鉴权
         // 必须由 handler 自己做 —— 这正是 `api::tool_runtime` 的做法。
-        .route("/skill/web-search/search", post(api::tool_runtime::skill_search))
-        .route("/skill/web-search/fetch", post(api::tool_runtime::skill_fetch))
+        .route(
+            "/skill/web-search/search",
+            post(api::tool_runtime::skill_search)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
+        .route(
+            "/skill/web-search/fetch",
+            post(api::tool_runtime::skill_fetch)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                )),
+        )
         .route(
             "/mcp/web-search",
-            post(api::tool_runtime::mcp_web_search).get(api::tool_runtime::mcp_unsupported),
+            post(api::tool_runtime::mcp_web_search)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_SEARCH_REQUEST_BYTES,
+                ))
+                .get(api::tool_runtime::mcp_unsupported),
         )
         .route(
             "/mcp/vision",
-            post(api::tool_runtime::mcp_vision).get(api::tool_runtime::mcp_unsupported),
+            post(api::tool_runtime::mcp_vision)
+                .route_layer(axum::extract::DefaultBodyLimit::max(
+                    api::tool_runtime::MAX_VISION_REQUEST_BYTES,
+                ))
+                .get(api::tool_runtime::mcp_unsupported),
         )
         .route("/mcp/image-generation", post(api::tool_runtime::mcp_image_generation)
             .get(api::tool_runtime::mcp_unsupported).delete(api::tool_runtime::mcp_unsupported))
