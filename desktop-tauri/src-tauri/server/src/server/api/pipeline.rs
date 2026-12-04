@@ -34,7 +34,7 @@ use crate::server::core::providers::catalog::{
 use crate::server::core::upstream::usage::{RequestTelemetry, TelemetrySnapshot};
 use crate::server::errors::GatewayError;
 use crate::server::logging;
-use crate::server::request_stats::{RequestStats, RunningProgress};
+use crate::server::request_stats::{RequestStats, RunningProgress, MAX_MODEL_CHARS};
 use crate::server::ServerState;
 
 mod raw;
@@ -196,6 +196,12 @@ fn resolve_model_for(
         object.remove("_wb_route_continue");
     }
     let requested = model_field_text(payload);
+    if requested.chars().nth(MAX_MODEL_CHARS).is_some() {
+        // 文案不回显名字：这条摘要会原样进请求日志的 error 列，也会回给客户端
+        return Err(GatewayError::bad_request(format!(
+            "模型名过长：最多 {MAX_MODEL_CHARS} 个字符"
+        )));
+    }
     // 客户端是否**点名**了模型：默认值注入后这个事实就丢了，先记下来
     let client_named = !requested.is_empty();
     if !client_named {

@@ -168,6 +168,9 @@ pub(super) fn source_totals(
         for client in day_clients { merge_client(&mut clients, &client.client, &client.label, &client.usage); }
         for key in day_keys { merge_key(&mut keys, &key); }
     }
+    for key in &mut keys {
+        super::record::bound_model_accum(&mut key.models);
+    }
     (clients, keys)
 }
 

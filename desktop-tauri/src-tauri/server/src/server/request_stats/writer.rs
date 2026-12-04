@@ -1,5 +1,6 @@
 use crate::server::core::limiter;
 
+use super::record::{clamp_model_cow, MAX_MODEL_CHARS};
 use super::{daily, lifecycle, now_ms, retention, sql, stale_cutoff, NewRequestEntry, RequestSource, RequestStats, RunningProgress, MAX_RAW_ROWS};
 
 pub(crate) struct LimiterEvent<'a> {
@@ -143,12 +144,14 @@ impl RequestStats {
         if id.is_empty() {
             return;
         }
+        let model = clamp_model_cow(model);
+        let client_model = clamp_model_cow(client_model);
         let bounds = self.retention_bounds();
         let maintain = self.should_maintain();
         let guard = self.guard();
         let ok = self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction()?;
-            sql::insert_started_request(&tx, id, ts, model, client_model, client_reasoning, source, is_test)?;
+            sql::insert_started_request(&tx, id, ts, &model, &client_model, client_reasoning, source, is_test)?;
             if !super::orphan_sweep_disabled() {
                 lifecycle::finish_stale(&tx, stale_cutoff(), now_ms())?;
             }
@@ -160,7 +163,7 @@ impl RequestStats {
         }).is_some();
         if ok {
             self.filters_cache.note_written(
-                model,
+                &model,
                 "",
                 "",
                 &source.client,
@@ -184,22 +187,24 @@ impl RequestStats {
         if id.is_empty() {
             return;
         }
-        let pending_len = self.push_pending_started(super::PendingStarted {
-            id: id.to_string(),
-            ts,
-            model: model.to_string(),
-            client_model: client_model.to_string(),
-            client_reasoning: client_reasoning.to_string(),
-            source: source.clone(),
-            is_test,
-        });
+        let model = clamp_model_cow(model);
+        let client_model = clamp_model_cow(client_model);
         self.filters_cache.note_written(
-            model,
+            &model,
             "",
             "",
             &source.client,
             &source.api_key.filter_value(),
         );
+        let pending_len = self.push_pending_started(super::PendingStarted {
+            id: id.to_string(),
+            ts,
+            model: model.into_owned(),
+            client_model: client_model.into_owned(),
+            client_reasoning: client_reasoning.to_string(),
+            source: source.clone(),
+            is_test,
+        });
         if self
             .started_flush_scheduled
             .compare_exchange(
@@ -280,6 +285,12 @@ impl RequestStats {
         if id.is_empty() {
             return;
         }
+        let clamped_progress = (progress.upstream_model.chars().nth(MAX_MODEL_CHARS).is_some()).then(|| {
+            let mut copy = progress.clone();
+            copy.upstream_model = clamp_model_cow(&progress.upstream_model).into_owned();
+            copy
+        });
+        let progress = clamped_progress.as_ref().unwrap_or(progress);
         let guard = self.guard();
         let pending = self.take_pending_started(&guard, id);
         let outcome = self.with_conn_mut(&guard, |conn| {

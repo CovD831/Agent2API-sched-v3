@@ -256,4 +256,6 @@ pub(super) fn fold_into_daily(day: &mut DailyEntry, item: &RequestEntry) {
         i64::from(success),
         item.total_tokens,
     );
+    // 模型维度有界：条目数或序列化字节数超限时，用量最小的条目并入「其他」桶。
+    day.bound_model_lists();
 }
