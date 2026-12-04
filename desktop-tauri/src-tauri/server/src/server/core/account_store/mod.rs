@@ -126,6 +126,7 @@ pub(crate) mod policy_cooldown_view;
 mod read_rows;
 mod read_state;
 mod catalog_cache;
+pub(crate) use catalog_cache::AccountCatalog;
 pub mod sql;
 mod snapshot;
 pub(crate) use snapshot::RoutingSnapshot;

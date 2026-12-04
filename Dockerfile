@@ -148,11 +148,16 @@ COPY licenses/ /app/licenses/
 # 容器以 root 运行、可写层可写，这条路才成立；裸机 / systemd 部署不要设这个
 # 变量（那里退出进程等于把服务停掉，见 core/update/selfupdate.rs 的模块头）。
 # 想关掉容器内的更新入口（例如自行管理镜像版本），把它设成 0 即可。
+# 限制 glibc malloc arena 数并缩短回收阈值：Rust 侧由前缀版 jemalloc 接管，
+# 但内置 SQLite（C 库）在数十个 tokio/blocking 线程上仍走 glibc malloc；默认 8*CPU
+# 个 64 MiB arena 会持续膨胀到 1–2 GiB 且长期不归还宿主机。
 ENV AGENT2API_HOST=0.0.0.0 \
     AGENT2API_PROXY_HOME=/data \
     AGENT2API_UI_DIR=/app/ui \
     AGENT2API_CAPTCHA_ENABLED=1 \
-    AGENT2API_SELF_UPDATE=1
+    AGENT2API_SELF_UPDATE=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072
 VOLUME ["/data"]
 EXPOSE 3065
 WORKDIR /app

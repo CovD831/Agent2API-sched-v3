@@ -5,10 +5,12 @@
 //! 仅在启用且有凭证账号的 `host.catalog.v1` 实际变化时增量更新受影响的提供商并递增 `catalog_revision`。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::io::{self, Write};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use agent2api_provider_protocol as proto;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{read_rows, state::StoredAccount, AccountStore};
 use crate::server::core::plugin_host::wasm::catalog::{
@@ -17,8 +19,14 @@ use crate::server::core::plugin_host::wasm::catalog::{
 
 const CATALOG_STATE_KEY: &str = "host.catalog.v1";
 
+#[derive(Clone)]
+pub(crate) struct AccountCatalog {
+    pub models: Arc<Vec<Value>>,
+    pub refreshed_at: i64,
+}
+
 pub(crate) struct ProviderCatalogSnapshot {
-    pub accounts: BTreeMap<String, Arc<proto::ModelList>>,
+    pub accounts: BTreeMap<String, AccountCatalog>,
     pub aggregated: Arc<proto::ModelList>,
 }
 
@@ -26,7 +34,92 @@ struct AccountCatalogEntry {
     provider: String,
     account_id: String,
     state_revision: u64,
-    parsed: Arc<proto::ModelList>,
+    remote: bool,
+    refreshed_at: i64,
+    models: Arc<Vec<Value>>,
+}
+
+struct DecodedCatalogEntry {
+    provider: String,
+    account_id: String,
+    state_revision: u64,
+    remote: bool,
+    refreshed_at: i64,
+    models: Vec<Value>,
+}
+
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn models_digest(models: &[Value]) -> Option<[u8; 32]> {
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, models).ok()?;
+    let bytes = writer.0.finalize();
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&bytes);
+    Some(digest)
+}
+
+#[derive(Default)]
+struct ModelInterner {
+    /// 以 `models` 序列化 SHA-256 为桶索引保存弱引用，命中时做精确等值校验。
+    /// 同提供商数千账号的相同模型清单共享同一份 `Arc<Vec<Value>>`，不再重复常驻数百 MiB JSON 树。
+    buckets: HashMap<[u8; 32], Vec<Weak<Vec<Value>>>>,
+    ops_since_prune: usize,
+}
+
+impl ModelInterner {
+    fn intern(&mut self, models: Vec<Value>) -> Arc<Vec<Value>> {
+        let Some(digest) = models_digest(&models) else {
+            return Arc::new(models);
+        };
+        let bucket = self.buckets.entry(digest).or_default();
+        let mut found = None;
+        bucket.retain(|weak| match weak.upgrade() {
+            Some(existing) => {
+                if found.is_none() && *existing == models {
+                    found = Some(existing);
+                }
+                true
+            }
+            None => false,
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+        let shared = Arc::new(models);
+        bucket.push(Arc::downgrade(&shared));
+        self.ops_since_prune = self.ops_since_prune.saturating_add(1);
+        if self.ops_since_prune >= 128 {
+            self.prune_dead();
+        }
+        shared
+    }
+
+    fn note_removal(&mut self) {
+        self.ops_since_prune = self.ops_since_prune.saturating_add(1);
+        if self.ops_since_prune >= 128 {
+            self.prune_dead();
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.ops_since_prune = 0;
+        self.buckets.retain(|_, list| {
+            list.retain(|weak| weak.strong_count() > 0);
+            !list.is_empty()
+        });
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +135,7 @@ struct CatalogCacheState {
     catalog_revision: u64,
     by_rowid: HashMap<i64, AccountCatalogEntry>,
     by_provider: HashMap<String, Arc<ProviderCatalogSnapshot>>,
+    interner: ModelInterner,
 }
 
 fn empty_provider_snapshot() -> Arc<ProviderCatalogSnapshot> {
@@ -62,12 +156,6 @@ fn empty_provider_snapshot() -> Arc<ProviderCatalogSnapshot> {
         .clone()
 }
 
-fn model_list_eq(left: &proto::ModelList, right: &proto::ModelList) -> bool {
-    left.meta.remote == right.meta.remote
-        && left.meta.refreshed_at == right.meta.refreshed_at
-        && left.models == right.models
-}
-
 fn entry_eq(left: Option<&AccountCatalogEntry>, right: Option<&AccountCatalogEntry>) -> bool {
     match (left, right) {
         (None, None) => true,
@@ -75,25 +163,41 @@ fn entry_eq(left: Option<&AccountCatalogEntry>, right: Option<&AccountCatalogEnt
             a.provider == b.provider
                 && a.account_id == b.account_id
                 && a.state_revision == b.state_revision
-                && (Arc::ptr_eq(&a.parsed, &b.parsed) || model_list_eq(&a.parsed, &b.parsed))
+                && a.remote == b.remote
+                && a.refreshed_at == b.refreshed_at
+                && (Arc::ptr_eq(&a.models, &b.models) || *a.models == *b.models)
         }
         _ => false,
     }
 }
 
-fn extract_entry(record: &StoredAccount) -> Option<AccountCatalogEntry> {
+fn decode_entry(record: &StoredAccount) -> Option<DecodedCatalogEntry> {
     if !record.enabled() || !record.has_credentials() {
         return None;
     }
     let state = record.get("pluginState")?.get(CATALOG_STATE_KEY)?;
     let state_revision = state.get("revision").and_then(Value::as_u64).unwrap_or(0);
     let parsed = parse_account_catalog(state.get("value")?)?;
-    Some(AccountCatalogEntry {
+    Some(DecodedCatalogEntry {
         provider: record.provider(),
         account_id: record.id().to_string(),
         state_revision,
-        parsed: Arc::new(parsed),
+        remote: parsed.meta.remote,
+        refreshed_at: parsed.meta.refreshed_at,
+        models: parsed.models,
     })
+}
+
+fn intern_entry(decoded: DecodedCatalogEntry, interner: &mut ModelInterner) -> AccountCatalogEntry {
+    let models = interner.intern(decoded.models);
+    AccountCatalogEntry {
+        provider: decoded.provider,
+        account_id: decoded.account_id,
+        state_revision: decoded.state_revision,
+        remote: decoded.remote,
+        refreshed_at: decoded.refreshed_at,
+        models,
+    }
 }
 
 fn build_provider_snapshot(
@@ -103,7 +207,13 @@ fn build_provider_snapshot(
     let mut accounts = BTreeMap::new();
     for entry in by_rowid.values() {
         if entry.provider == provider {
-            accounts.insert(entry.account_id.clone(), entry.parsed.clone());
+            accounts.insert(
+                entry.account_id.clone(),
+                AccountCatalog {
+                    models: entry.models.clone(),
+                    refreshed_at: entry.refreshed_at,
+                },
+            );
         }
     }
     if accounts.is_empty() {
@@ -188,25 +298,27 @@ impl AccountStore {
             return fallback_revision;
         };
 
-        let decoded: Vec<(i64, Option<AccountCatalogEntry>)> = raw_rows
-            .into_iter()
-            .map(|(rowid, raw)| {
-                let entry = raw
-                    .and_then(|row| read_rows::decode(row).ok())
-                    .and_then(|(_, record)| extract_entry(&record));
-                (rowid, entry)
-            })
-            .collect();
-
-        let Ok(mut state) = cache.state.write() else {
-            return fallback_revision;
-        };
-
         if replace {
-            let next_by_rowid: HashMap<i64, AccountCatalogEntry> = decoded
-                .into_iter()
-                .filter_map(|(rowid, entry)| entry.map(|value| (rowid, value)))
-                .collect();
+            // 全量扫描在锁外边解码边驻留去重，避免冷启动瞬间把数千份重复 JSON 树同时留在堆上。
+            let mut next_interner = ModelInterner::default();
+            let mut next_by_rowid = HashMap::new();
+            for (rowid, raw) in raw_rows {
+                let Some(row) = raw else {
+                    continue;
+                };
+                let Ok((_, record)) = read_rows::decode(row) else {
+                    continue;
+                };
+                if let Some(decoded) = decode_entry(&record) {
+                    let entry = intern_entry(decoded, &mut next_interner);
+                    next_by_rowid.insert(rowid, entry);
+                }
+            }
+            next_interner.prune_dead();
+
+            let Ok(mut state) = cache.state.write() else {
+                return fallback_revision;
+            };
             let changed_any = !state.initialized
                 || next_by_rowid.len() != state.by_rowid.len()
                 || next_by_rowid
@@ -225,6 +337,7 @@ impl AccountStore {
                 }
                 state.by_rowid = next_by_rowid;
                 state.by_provider = next_by_provider;
+                state.interner = next_interner;
                 state.catalog_revision = state.catalog_revision.saturating_add(1);
             }
             state.initialized = true;
@@ -232,15 +345,31 @@ impl AccountStore {
             return state.catalog_revision;
         }
 
+        let decoded: Vec<(i64, Option<DecodedCatalogEntry>)> = raw_rows
+            .into_iter()
+            .map(|(rowid, raw)| {
+                let entry = raw
+                    .and_then(|row| read_rows::decode(row).ok())
+                    .and_then(|(_, record)| decode_entry(&record));
+                (rowid, entry)
+            })
+            .collect();
+
+        let Ok(mut state) = cache.state.write() else {
+            return fallback_revision;
+        };
+
         let mut dirty_providers = HashSet::<String>::new();
         let mut changed_any = false;
-        for (rowid, next_entry) in decoded {
+        for (rowid, next_decoded) in decoded {
+            let next_entry = next_decoded.map(|entry| intern_entry(entry, &mut state.interner));
             if entry_eq(state.by_rowid.get(&rowid), next_entry.as_ref()) {
                 continue;
             }
             changed_any = true;
             if let Some(previous) = state.by_rowid.remove(&rowid) {
                 dirty_providers.insert(previous.provider);
+                state.interner.note_removal();
             }
             if let Some(entry) = next_entry {
                 dirty_providers.insert(entry.provider.clone());
@@ -459,5 +588,92 @@ mod tests {
                 .models
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn identical_account_catalogs_share_interned_model_list_despite_different_refreshed_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("accounts-intern.db")).unwrap();
+        let store = AccountStore::with_db(Some(db));
+
+        let mut ids = Vec::new();
+        for idx in 1..=3 {
+            let acc = store
+                .plugin_upsert_account(
+                    &format!("officeace-acc-{idx}"),
+                    "officeace",
+                    &format!("O{idx}"),
+                    &json!({ "uid": format!("o{idx}"), "accessToken": format!("tok-{idx}") }),
+                    &json!({}),
+                    false,
+                )
+                .unwrap();
+            ids.push(acc["id"].as_str().unwrap().to_string());
+        }
+
+        let shared_models_a = json!({
+            "models": [
+                { "id": "claude-4.5", "supportsToolCall": true, "maxInputTokens": 200000 },
+                { "id": "gpt-5", "supportsReasoning": true }
+            ],
+            "meta": { "remote": true, "refreshed_at": 1000 }
+        });
+        let shared_models_b = json!({
+            "models": [
+                { "id": "claude-4.5", "supportsToolCall": true, "maxInputTokens": 200000 },
+                { "id": "gpt-5", "supportsReasoning": true }
+            ],
+            "meta": { "remote": true, "refreshed_at": 2500 }
+        });
+        let distinct_models = json!({
+            "models": [
+                { "id": "claude-4.5", "supportsToolCall": true, "maxInputTokens": 256000 },
+                { "id": "deepseek-v4", "supportsToolCall": true }
+            ],
+            "meta": { "remote": true, "refreshed_at": 1800 }
+        });
+
+        store
+            .plugin_state_compare_exchange("officeace", &ids[0], CATALOG_STATE_KEY, 0, 1, shared_models_a)
+            .unwrap();
+        store
+            .plugin_state_compare_exchange("officeace", &ids[1], CATALOG_STATE_KEY, 0, 1, shared_models_b)
+            .unwrap();
+        store
+            .plugin_state_compare_exchange("officeace", &ids[2], CATALOG_STATE_KEY, 0, 1, distinct_models)
+            .unwrap();
+
+        let snap = store.provider_catalog("officeace").unwrap();
+        let c0 = snap.accounts.get(&ids[0]).unwrap();
+        let c1 = snap.accounts.get(&ids[1]).unwrap();
+        let c2 = snap.accounts.get(&ids[2]).unwrap();
+
+        // 账号 0 与账号 1 模型列表相同但 refreshed_at 不同，必须共享同一份 Arc<Vec<Value>>
+        assert!(Arc::ptr_eq(&c0.models, &c1.models));
+        assert_eq!(c0.refreshed_at, 1000);
+        assert_eq!(c1.refreshed_at, 2500);
+        // 账号 2 模型列表不同，不能错误复用
+        assert!(!Arc::ptr_eq(&c0.models, &c2.models));
+        // 聚合结果必须保留最大 refreshed_at 与全部合并后的模型能力
+        assert_eq!(snap.aggregated.meta.refreshed_at, 2500);
+        assert_eq!(snap.aggregated.models.len(), 3);
+        let claude = snap
+            .aggregated
+            .models
+            .iter()
+            .find(|m| m["id"] == "claude-4.5")
+            .unwrap();
+        assert_eq!(claude["maxInputTokens"], 256000);
+
+        // 全部移除后，ModelInterner 清理死弱引用不会残留泄漏
+        for id in &ids {
+            store.remove_account(id).unwrap();
+        }
+        let empty = store.provider_catalog("officeace").unwrap();
+        assert!(empty.accounts.is_empty());
+        drop(snap);
+        let mut state = store.catalog_cache().state.write().unwrap();
+        state.interner.prune_dead();
+        assert!(state.interner.buckets.is_empty());
     }
 }

@@ -12,6 +12,37 @@ mod private;
 static ALLOCATION: AtomicU8 = AtomicU8::new(0);
 pub(super) const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 const MAX_WASM_MEMORY_BYTES: usize = super::manifest::MAX_MEMORY_MIB * 1024 * 1024;
+const ENV_WASM_POOL_SLOTS: &str = "AGENT2API_WASM_POOL_SLOTS";
+const MIN_WASM_POOL_SLOTS: usize = 64;
+const MIN_DEFAULT_WASM_POOL_SLOTS: usize = 256;
+const POOL_SLOT_HEADROOM: usize = 64;
+
+fn resolve_wasm_pool_slots(
+    env_override: Option<&str>,
+    settings: &crate::server::config::runtime_capacity::CapacitySettings,
+) -> u32 {
+    let max_slots = crate::server::config::runtime_capacity::POOL_EXECUTIONS;
+    if let Some(parsed) = env_override
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<usize>().ok())
+    {
+        return parsed.clamp(MIN_WASM_POOL_SLOTS, max_slots) as u32;
+    }
+    let configured = settings
+        .max_conversations
+        .saturating_add(settings.max_interactive)
+        .saturating_add(settings.max_background)
+        .saturating_add(settings.max_images)
+        .saturating_add(POOL_SLOT_HEADROOM);
+    configured.clamp(MIN_DEFAULT_WASM_POOL_SLOTS, max_slots) as u32
+}
+
+fn wasm_pool_slots() -> u32 {
+    let env_override = std::env::var(ENV_WASM_POOL_SLOTS).ok();
+    let capacity = crate::server::config::runtime_capacity::current();
+    resolve_wasm_pool_slots(env_override.as_deref(), &capacity.settings)
+}
 
 pub(super) fn allocation() -> &'static str {
     match ALLOCATION.load(Ordering::Acquire) {
@@ -29,14 +60,16 @@ fn engine() -> Result<Engine, String> {
             .memory_reservation(MAX_WASM_MEMORY_BYTES as u64).memory_guard_size(64 * 1024);
         let mut fallback = config.clone();
         let pooling = cfg!(all(target_pointer_width = "64", target_os = "linux"));
-        // Windows 表池会提前提交全部表空间；仅 Linux 使用大型底层池。
+        // Windows 表池会提前提交全部表空间；仅 Linux 使用底层池。
+        // 槽位释放时将线性内存/表/异步栈的常驻保留全部归零，并以 batch=1 立即 madvise(MADV_DONTNEED)
+        // 归还物理页，同时按实际并发上限（或 AGENT2API_WASM_POOL_SLOTS）收敛槽位数以降低 VMA/PTE 开销。
         if pooling {
-            let count = crate::server::config::runtime_capacity::POOL_EXECUTIONS as u32;
+            let count = wasm_pool_slots();
             let mut pool = PoolingAllocationConfig::default();
             pool.total_core_instances(count).total_memories(count).total_tables(count * 2).total_stacks(count)
                 .max_memory_size(MAX_WASM_MEMORY_BYTES).max_tables_per_module(2).table_elements(100_000)
-                .max_unused_warm_slots(32).linear_memory_keep_resident(4 * 1024 * 1024)
-                .table_keep_resident(0).async_stack_keep_resident(64 * 1024).decommit_batch_size(32);
+                .max_unused_warm_slots(8).linear_memory_keep_resident(0)
+                .table_keep_resident(0).async_stack_keep_resident(0).decommit_batch_size(1);
             config.memory_reservation(MAX_WASM_MEMORY_BYTES as u64).memory_guard_size(64 * 1024)
                 .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         }
@@ -102,4 +135,41 @@ pub(super) async fn load(path: PathBuf, cancel: &CancellationToken) -> Result<(M
         if cancel.is_cancelled() { return Err("Wasm 插件已关闭".into()); }
         Ok((module, digest))
     }).await.map_err(|_| "Wasm 编译任务中断".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::config::runtime_capacity::{CapacitySettings, POOL_EXECUTIONS};
+
+    #[test]
+    fn wasm_pool_slots_tracks_capacity_settings_and_respects_env_override() {
+        let default_settings = CapacitySettings::default();
+        assert_eq!(
+            resolve_wasm_pool_slots(None, &default_settings),
+            (default_settings.max_conversations
+                + default_settings.max_interactive
+                + default_settings.max_background
+                + default_settings.max_images
+                + POOL_SLOT_HEADROOM) as u32
+        );
+        // 默认配置应明显小于上限 4736，减少无效 VMA/PTE 占用。
+        assert!(resolve_wasm_pool_slots(None, &default_settings) < POOL_EXECUTIONS as u32);
+        // 非法或空环境变量回退到容量配置推导。
+        assert_eq!(
+            resolve_wasm_pool_slots(Some("  "), &default_settings),
+            resolve_wasm_pool_slots(None, &default_settings)
+        );
+        assert_eq!(
+            resolve_wasm_pool_slots(Some("not-a-number"), &default_settings),
+            resolve_wasm_pool_slots(None, &default_settings)
+        );
+        // 显式覆盖受上下限约束。
+        assert_eq!(resolve_wasm_pool_slots(Some("512"), &default_settings), 512);
+        assert_eq!(resolve_wasm_pool_slots(Some("8"), &default_settings), MIN_WASM_POOL_SLOTS as u32);
+        assert_eq!(
+            resolve_wasm_pool_slots(Some("999999"), &default_settings),
+            POOL_EXECUTIONS as u32
+        );
+    }
 }

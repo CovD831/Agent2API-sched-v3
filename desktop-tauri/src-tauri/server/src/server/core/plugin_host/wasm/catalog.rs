@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use agent2api_provider_protocol as proto;
+use serde::Deserialize;
 use serde_json::Value;
 
-use crate::server::core::account_store::plugin_accounts;
+use crate::server::core::account_store::{plugin_accounts, AccountCatalog};
 use crate::server::core::providers::adapter::ProviderAdapter;
 
 const KEY: &str = "host.catalog.v1";
@@ -49,9 +50,7 @@ fn within_catalog_limit(value: &Value) -> bool {
     serde_json::to_writer(Budget { used: 0, limit: MAX_ACCOUNT_CATALOG_BYTES }, value).is_ok()
 }
 
-fn list(value: Value) -> Result<proto::ModelList, proto::WireError> {
-    if !within_catalog_limit(&value) { return Err(super::error("账号目录超过大小限制")); }
-    let list: proto::ModelList = serde_json::from_value(value).map_err(|_| super::errors::protocol())?;
+fn validate_model_list(list: proto::ModelList) -> Result<proto::ModelList, proto::WireError> {
     if !list.meta.remote || list.meta.refreshed_at < 0 || list.models.len() > 4096
         || list.models.iter().any(|model| model["id"].as_str().is_none_or(|id| id.trim().is_empty() || id.len() > 512)) {
         return Err(super::errors::protocol());
@@ -59,9 +58,21 @@ fn list(value: Value) -> Result<proto::ModelList, proto::WireError> {
     Ok(list)
 }
 
+fn list(value: Value) -> Result<proto::ModelList, proto::WireError> {
+    if !within_catalog_limit(&value) { return Err(super::error("账号目录超过大小限制")); }
+    let list: proto::ModelList = serde_json::from_value(value).map_err(|_| super::errors::protocol())?;
+    validate_model_list(list)
+}
+
+fn list_ref(value: &Value) -> Result<proto::ModelList, proto::WireError> {
+    if !within_catalog_limit(value) { return Err(super::error("账号目录超过大小限制")); }
+    let list = proto::ModelList::deserialize(value).map_err(|_| super::errors::protocol())?;
+    validate_model_list(list)
+}
+
 /// 校验并解析单条账号的 `host.catalog.v1` 值（供 `AccountStore::catalog_cache` 增量缓存复用）。
 pub(crate) fn parse_account_catalog(value: &Value) -> Option<proto::ModelList> {
-    list(value.clone()).ok()
+    list_ref(value).ok()
 }
 
 pub(crate) fn save(provider: &str, account: &str, value: Value) -> Result<usize, proto::WireError> {
@@ -98,13 +109,18 @@ fn merge(target: &mut Value, source: &Value) {
 }
 
 pub(crate) fn aggregate_account_catalogs(
-    accounts: &BTreeMap<String, Arc<proto::ModelList>>,
+    accounts: &BTreeMap<String, AccountCatalog>,
 ) -> proto::ModelList {
     let mut models = BTreeMap::new();
+    let mut seen_lists = HashSet::new();
     let mut at = 0;
-    for list in accounts.values() {
-        at = at.max(list.meta.refreshed_at);
-        for model in &list.models {
+    for catalog in accounts.values() {
+        at = at.max(catalog.refreshed_at);
+        // 相同内容的模型列表已在 CatalogCache 中驻留为同一个 Arc<Vec<Value>>，跳过重复归并。
+        if !seen_lists.insert(Arc::as_ptr(&catalog.models) as usize) {
+            continue;
+        }
+        for model in catalog.models.iter() {
             if let Some(id) = model["id"].as_str() {
                 let entry = models.entry(id.to_ascii_lowercase()).or_insert_with(|| model.clone());
                 merge(entry, model);
