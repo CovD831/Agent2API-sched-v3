@@ -95,7 +95,8 @@ async fn collect_body(
     }
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
-    let mut lines = SseLineBuffer::new();
+    // 生图的 Gemini SSE 单行可承载整张 base64 图，按本路径 96 MiB 预算设单行上限。
+    let mut lines = SseLineBuffer::with_limit(MAX_RESPONSE_BYTES);
     let mut total = 0usize;
     let mut images = Vec::new();
     let mut usage = None;

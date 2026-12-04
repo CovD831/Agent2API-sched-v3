@@ -97,6 +97,7 @@ use axum::http::HeaderMap;
 
 use crate::server::core::account_store::AccountStore;
 use crate::server::core::auth::AuthService;
+use crate::server::core::protocol::LINE_TOO_LONG_MESSAGE;
 use crate::server::core::proxies::ResolvedProxy;
 use crate::server::errors::GatewayError;
 use crate::server::logging;
@@ -961,6 +962,16 @@ impl Stream for ForwardStream {
                     for frame in self.coalescer.push(&bytes[..]) {
                         self.pending.push_back(frame);
                     }
+                    if self.coalescer.overflowed() {
+                        drop(self.inner.take());
+                        let failure: futures::stream::BoxStream<
+                            'static,
+                            Result<Bytes, std::io::Error>,
+                        > = Box::pin(futures::stream::iter([Err(std::io::Error::other(
+                            LINE_TOO_LONG_MESSAGE,
+                        ))]));
+                        self.inner = Some(failure);
+                    }
                     if self.coalescer.has_buffered_reasoning() {
                         if self.reasoning_flush.is_none() {
                             self.reasoning_flush =
@@ -987,6 +998,7 @@ impl Stream for ForwardStream {
                     let text = error.to_string();
                     let message = if text == cancellation::MANUAL_TERMINATED
                         || stall::is_hung_verdict(&text)
+                        || text == LINE_TOO_LONG_MESSAGE
                     {
                         text
                     } else {

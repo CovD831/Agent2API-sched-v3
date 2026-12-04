@@ -198,6 +198,13 @@ pub fn json_number_of(value: &Value, keys: &[&str]) -> i64 {
     }
     0
 }
+
+/// 单行字节上限：跨 chunk 滞留的半行累计到这个长度还没见到换行，就判定上游异常。
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 单行超过 [`MAX_LINE_BYTES`] 时的错误文案（流式路径的错误帧与非流式聚合器的 502 共用）。
+pub const LINE_TOO_LONG_MESSAGE: &str = "上游返回的单行数据过大，已中断";
+
 /// 把一段文本按 SSE 规范拆成一个个 `data:` 载荷。
 ///
 /// ── 为什么需要它（不能直接按 `\n` 切）────────────────────────
@@ -209,14 +216,25 @@ pub fn json_number_of(value: &Value, keys: &[&str]) -> i64 {
 ///
 /// 缓冲按**字节**而不是 String：思考内容里中文占大头，而分片完全可能把一个
 /// 3 字节的汉字切成两半，按 String 缓冲会把那一半解码成 U+FFFD（内容损坏）。
-#[derive(Default)]
 pub struct SseLineBuffer {
     tail: Vec<u8>,
+    max_line_bytes: usize,
+    overflowed: bool,
+}
+
+impl Default for SseLineBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SseLineBuffer {
     pub fn new() -> Self {
-        Self { tail: Vec::new() }
+        Self { tail: Vec::new(), max_line_bytes: MAX_LINE_BYTES, overflowed: false }
+    }
+
+    pub fn with_limit(max_line_bytes: usize) -> Self {
+        Self { max_line_bytes, ..Self::new() }
     }
 
     /// 吃一段字节，吐出其中**完整**的 `data:` 载荷（0..n 个）。
@@ -227,6 +245,9 @@ impl SseLineBuffer {
     /// 这也是参考实现 `event.type || frame.event` 的取值顺序）。
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Option<String>> {
         let mut out: Vec<Option<String>> = Vec::new();
+        if self.overflowed {
+            return out;
+        }
         self.tail.extend_from_slice(chunk);
         let mut start = 0usize;
         while let Some(offset) = self.tail[start..].iter().position(|byte| *byte == b'\n') {
@@ -236,6 +257,10 @@ impl SseLineBuffer {
             start = end + 1;
         }
         self.tail.drain(..start);
+        if self.tail.len() > self.max_line_bytes {
+            self.tail = Vec::new();
+            self.overflowed = true;
+        }
         out
     }
 
@@ -249,13 +274,17 @@ impl SseLineBuffer {
     /// 流的最后一个内容分片会凭空消失。
     pub fn finish(&mut self) -> Vec<Option<String>> {
         let mut out: Vec<Option<String>> = Vec::new();
-        if self.tail.is_empty() {
+        if self.overflowed || self.tail.is_empty() {
             return out;
         }
         let line = String::from_utf8_lossy(&self.tail).to_string();
         self.tail.clear();
         Self::take_line(&line, &mut out);
         out
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// 处理一行：只取 `data:` 行，跳过事件名/注释/空行
@@ -362,5 +391,32 @@ fn has_internal_fields(value: &Value) -> bool {
 fn strip_on_object(value: &mut Value) {
     if let Some(object) = value.as_object_mut() {
         object.retain(|key, _| !key.starts_with(INTERNAL_FIELD_PREFIX));
+    }
+}
+
+#[cfg(test)]
+mod sse_line_buffer_tests {
+    use super::SseLineBuffer;
+
+    #[test]
+    fn buffer_caps_unterminated_line_and_marks_overflow() {
+        let mut buf = SseLineBuffer::with_limit(16);
+        assert!(!buf.overflowed());
+        let first = buf.push(b"0123456789");
+        assert!(first.is_empty());
+        assert!(!buf.overflowed());
+        let second = buf.push(b"abcdefghij");
+        assert!(second.is_empty());
+        assert!(buf.overflowed());
+        assert!(buf.finish().is_empty());
+    }
+
+    #[test]
+    fn buffer_preserves_lines_before_overflowing_tail() {
+        let mut buf = SseLineBuffer::with_limit(16);
+        let lines = buf.push(b"data: ok\n0123456789abcdefX");
+        assert_eq!(lines, vec![Some("ok".to_string())]);
+        assert!(buf.overflowed());
+        assert!(buf.push(b"more\n").is_empty());
     }
 }

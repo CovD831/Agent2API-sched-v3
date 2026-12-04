@@ -66,6 +66,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use serde_json::Value;
 
+use crate::server::core::protocol::MAX_LINE_BYTES;
 use crate::server::logging;
 
 use super::usage::RequestTelemetry;
@@ -225,6 +226,8 @@ pub struct ReasoningCoalescer {
     /// 内容损坏。这里按字节缓冲、只在完整行上解码，行为上更正确；
     /// 对「正常分片」的输出与 Node 完全一致。
     tail: Vec<u8>,
+    /// 滞留的半行已超过单行上限（见 [`Self::overflowed`]）
+    overflowed: bool,
     /// usage 旁路槽（可选）：见 `report_usage` 与 `usage.rs` 的模块说明。
     /// 放在这里是因为**本状态机就是 SSE 逐行解析的唯一入口** —— 上游每个
     /// `data:` 帧都会经过 `handle_line`，顺手读一眼 `usage` 不需要再插一层
@@ -258,6 +261,7 @@ impl ReasoningCoalescer {
             meta: FrameMeta::default(),
             emitted_first_reasoning: false,
             tail: Vec::new(),
+            overflowed: false,
             telemetry: None,
             rewrite: None,
             strip_newline_chunks: false,
@@ -298,6 +302,9 @@ impl ReasoningCoalescer {
     /// 吃一段上游字节，吐出要下发给客户端的帧（0..n 个）
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
         let mut out: Vec<Frame> = Vec::new();
+        if self.overflowed {
+            return out;
+        }
         self.tail.extend_from_slice(chunk);
         // 逐行消费：只处理到最后一个 '\n' 为止，剩下的（半行）留在 tail 里
         let mut start = 0usize;
@@ -308,6 +315,10 @@ impl ReasoningCoalescer {
             start = end + 1;
         }
         self.tail.drain(..start);
+        if self.tail.len() > MAX_LINE_BYTES {
+            self.tail = Vec::new();
+            self.overflowed = true;
+        }
         // 本批有任何帧产出 = 内容已下发（`push` 的返回值才会被送出，
         // 批内处理期间客户端还什么都没收到 —— 门控拦截正是利用这一点，
         // 见 `handle_line` 的拦截分支）。
@@ -315,6 +326,10 @@ impl ReasoningCoalescer {
             self.content_emitted = true;
         }
         out
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// 流结束：冲刷累积的 reasoning。
@@ -1047,5 +1062,16 @@ mod tests {
             feed(&mut coalescer, "data: [DONE]\n\n").trim() == "data: [DONE]",
             "acc 已清空，[DONE] 处不该再补一帧空的思考"
         );
+    }
+
+    #[test]
+    fn coalescer_marks_overflow_on_oversized_unterminated_line() {
+        let mut coalescer = ReasoningCoalescer::new();
+        assert!(!coalescer.overflowed());
+        let oversized = vec![b'a'; super::MAX_LINE_BYTES + 1];
+        let frames = coalescer.push(&oversized);
+        assert!(frames.is_empty());
+        assert!(coalescer.overflowed());
+        assert!(coalescer.finish().is_empty());
     }
 }
