@@ -351,6 +351,10 @@ pub async fn responses_endpoint(
                 if let Some(seconds) = error.retry_after_secs {
                     mapped = mapped.with_retry_after_seconds(seconds);
                 }
+                // 归一化呈现随重建一起带过去：这条回落路径是照着原错误
+                // 重新拼一个 GatewayError 再渲染的，不带上呈现覆盖，
+                // Responses 面就会绕过出口归一化把上游原文吐出去。
+                mapped.client_presentation = error.client_presentation;
                 mapped.payload_response()
             });
             // 记账已完成（含手动终止的 408）：解除兜底并注销令牌
@@ -593,12 +597,22 @@ fn anthropic_error_response_with_status(status: u16, error: &GatewayError) -> Re
     let kind = anthropic::error_kind_for_status(status);
     let mut detail = serde_json::Map::new();
     detail.insert("type".to_string(), json!(kind));
-    detail.insert("message".to_string(), json!(error.message));
+    // 归一化呈现优先：挂了 `client_presentation` 的上游错误只给固定文案，
+    // 不把上游原文（error.message）与内部 reason 漏到 Anthropic 面。
+    // type 由状态码推导，而 status 已是呈现状态码，两边天然一致。
+    let presentation = error.client_presentation.as_ref();
+    let message = match presentation {
+        Some(presentation) => presentation.message,
+        None => error.message.as_str(),
+    };
+    detail.insert("message".to_string(), json!(message));
     let retry_after = error.retry_after_secs.filter(|seconds| *seconds > 0);
-    if let Some(reason) = &error.reason {
-        detail.insert("reason".to_string(), json!(reason));
-        if let Some(seconds) = retry_after {
-            detail.insert("retry_after".to_string(), json!(seconds));
+    if presentation.is_none() {
+        if let Some(reason) = &error.reason {
+            detail.insert("reason".to_string(), json!(reason));
+            if let Some(seconds) = retry_after {
+                detail.insert("retry_after".to_string(), json!(seconds));
+            }
         }
     }
     let body = json!({

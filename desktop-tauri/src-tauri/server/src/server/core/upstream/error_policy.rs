@@ -7,7 +7,7 @@ use crate::server::logging;
 
 #[path = "error_policy_evidence.rs"]
 mod evidence;
-pub(super) use evidence::{detail, gateway_class, is_gateway_payload_too_large};
+pub(super) use evidence::{detail, gateway_class, is_gateway_payload_too_large, kind, machine_code};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ErrorDecision {

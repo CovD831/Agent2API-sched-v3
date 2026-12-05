@@ -4,7 +4,7 @@ use crate::server::config::error_policy::{CooldownScope, ErrorKind};
 use crate::server::core::providers::adapter::UpstreamErrorClass;
 use crate::server::errors::GatewayError;
 
-pub(super) fn machine_code(body: &Value) -> String {
+pub(in crate::server::core::upstream) fn machine_code(body: &Value) -> String {
     for key in ["providerCode", "provider_code", "code", "upstreamCode", "upstream_code", "type"] {
         for value in [body, &body["error"], &body["detail"]] {
             if let Some(text) = value.get(key).and_then(Value::as_str).filter(|text| !text.is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)) { return text.to_string(); }
@@ -90,7 +90,7 @@ pub(super) fn is_account_auth_refresh_failure(status: u16, code: &str, body: &Va
     })
 }
 
-pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code: &str, body: &Value) -> ErrorKind {
+pub(in crate::server::core::upstream) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code: &str, body: &Value) -> ErrorKind {
     if matches!(class, UpstreamErrorClass::ContentBlocked { .. }) { return ErrorKind::Content; }
     if matches!(class, UpstreamErrorClass::TokenExpired { .. }) { return ErrorKind::Auth; }
     let upstream = match class {

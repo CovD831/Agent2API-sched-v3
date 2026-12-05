@@ -80,6 +80,7 @@ mod usage_normalize;
 pub(crate) mod error_policy;
 mod error_policy_finish;
 mod error_policy_send;
+mod client_presentation;
 pub(crate) mod scheduler_bridge;
 pub(crate) mod vision_compat;
 pub(crate) mod web_tools;
@@ -672,8 +673,13 @@ impl UpstreamService {
         // 出口收敛（0023，重植）：候选耗尽后的最终错误在这里统一过一遍——上游凭据类
         // 401 改写成 502（见 `converge_upstream_credential_error`），其余原样。
         // beta.7 的 error_policy 负责转发链内部的重试/换号/冷却，此处只收最终出口，互补不重叠。
+        // 其后再过一遍客户端错误归一化（见 `client_presentation`）：给上游来源的
+        // 最终错误挂上固定档位的呈现覆盖，客户端不再看到上游原文 / 业务码 / 上游名；
+        // 内部字段与请求日志保持原文，归一化只发生在呈现层。
         let outcome = match vision_compat::forward(self, context, &mut slot, &mut connections).await {
-            Err(error) => return Err(converge_upstream_credential_error(error)),
+            Err(error) => return Err(client_presentation::normalize_client_presentation(
+                converge_upstream_credential_error(error),
+            )),
             Ok(outcome) => outcome,
         };
         let outcome = if let Some(resumed) = resumed_vision {
@@ -985,9 +991,11 @@ impl Stream for ForwardStream {
                     // 空闲守卫给的也是自带前缀的原文（见 stall::IDLE_TIMEOUT_PREFIX）
                     // —— 两者都不加「上游流式传输中断」前缀：那不是上游的不正常中断
                     let text = error.to_string();
-                    let message = if text == cancellation::MANUAL_TERMINATED
-                        || stall::is_hung_verdict(&text)
-                    {
+                    // 本地语义帧（手动终止 / 空闲守卫判决）先判好，下面 message
+                    // 会把 text move 走，再用这个标记选帧形态。
+                    let local_frame = text == cancellation::MANUAL_TERMINATED
+                        || stall::is_hung_verdict(&text);
+                    let message = if local_frame {
                         text
                     } else {
                         format!("上游流式传输中断: {error}")
@@ -999,12 +1007,30 @@ impl Stream for ForwardStream {
                     // 旁路记账：断流原因要进请求日志（客户端此时已收到部分内容，
                     // HTTP 状态早就是 200，只有这里能解释「为什么这条是失败的」）
                     self.telemetry.note_error(&message);
-                    self.pending.push_back(self::sse::sse_frame(&json!({
-                        "error": {
-                            "message": message,
-                            "type": "proxy_error",
-                        }
-                    })));
+                    // 客户端帧走错误归一化（见 `client_presentation`）：中途断裂
+                    // 属「上游 5xx / 超时 / 传输中断」档，只给固定文案与机器码，
+                    // 断流原文（可能含上游细节）只留在上面的 console 与
+                    // note_error 内部记录里。手动终止与空闲守卫的文案是网关
+                    // 自拟的本地语义，不在归一化范围内，保持原帧。
+                    let frame = if local_frame {
+                        json!({
+                            "error": {
+                                "message": message,
+                                "type": "proxy_error",
+                            }
+                        })
+                    } else {
+                        let presentation =
+                            crate::server::errors::ClientPresentation::UPSTREAM_ERROR;
+                        json!({
+                            "error": {
+                                "message": presentation.message,
+                                "type": presentation.error_type,
+                                "code": presentation.code,
+                            }
+                        })
+                    };
+                    self.pending.push_back(self::sse::sse_frame(&frame));
                     self.pending.push_back(Bytes::from_static(b"data: [DONE]\n\n"));
                 }
             }

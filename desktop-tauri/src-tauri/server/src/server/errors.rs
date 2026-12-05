@@ -55,6 +55,55 @@ pub struct GatewayError {
     pub(crate) native_response: Option<(crate::server::core::protocol::native::WireProtocol, Value, axum::http::HeaderMap)>,
     /// 只随受保护的登录任务返回，不进入模型 API 的错误响应。
     pub(crate) login_diagnostic: Option<crate::server::core::login::LoginDiagnostic>,
+    /// 客户端错误归一化的呈现覆盖（见 `core::upstream::client_presentation`）。
+    ///
+    /// 上游来源的错误在转发出口被判定出对外形态后挂上这一份；`payload()` /
+    /// `http_status()` 渲染时优先读它，客户端只会看到固定的状态码 / type /
+    /// code / 文案。**内部字段一律不动**：`message` / `status_code` /
+    /// `upstream_code` 等仍是上游原文与原始细节，请求日志、面板模型测试、
+    /// 账号排障都读它们 —— 归一化只发生在呈现层，不许反向污染内部记录。
+    pub(crate) client_presentation: Option<ClientPresentation>,
+}
+
+/// 归一化后的客户端错误形态：四个固定档位（内容拒绝 / 服务暂不可用 /
+/// 限流 / 上游错误），文案与机器码都是网关自拟常量，不含任何上游信息。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClientPresentation {
+    pub status: i32,
+    pub error_type: &'static str,
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl ClientPresentation {
+    /// 内容策略拒绝（上游 81011 / 内容敏感 400 / content_filter 等）。
+    pub(crate) const CONTENT: Self = Self {
+        status: 400,
+        error_type: "invalid_request_error",
+        code: "content_policy_violation",
+        message: "The request was rejected by the upstream content policy. Please modify the input and try again.",
+    };
+    /// 账号侧失败耗尽重试后的对外形态（封号 / 权限未取得 / 凭据失效 / 余额配额不足）。
+    pub(crate) const UNAVAILABLE: Self = Self {
+        status: 503,
+        error_type: "api_error",
+        code: "upstream_unavailable",
+        message: "The service is temporarily unavailable. Please retry later.",
+    };
+    /// 上游限流（HTTP 429）。
+    pub(crate) const RATE_LIMIT: Self = Self {
+        status: 429,
+        error_type: "rate_limit_error",
+        code: "rate_limit_exceeded",
+        message: "Rate limit exceeded. Please retry later.",
+    };
+    /// 上游 5xx / 超时 / 传输中断，以及一切未分类上游错误的兜底。
+    pub(crate) const UPSTREAM_ERROR: Self = Self {
+        status: 502,
+        error_type: "api_error",
+        code: "upstream_error",
+        message: "The upstream service returned an error. Please retry later.",
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +129,7 @@ impl GatewayError {
             routing_error: None,
             native_response: None,
             login_diagnostic: None,
+            client_presentation: None,
         }
     }
 
@@ -97,6 +147,7 @@ impl GatewayError {
             routing_error: None,
             native_response: None,
             login_diagnostic: None,
+            client_presentation: None,
         }
     }
 
@@ -186,6 +237,16 @@ impl GatewayError {
     /// `code`（可选，手写 body 用）→ reset_at（可选）。
     /// `reset_at` / `reset_at_text` 只在成功解析出恢复时间时出现（Node 版同理）。
     pub fn payload(&self) -> Value {
+        // 归一化呈现：挂了 `client_presentation` 的错误只吐固定四字段，
+        // 上游名 / 上游业务码 / 上游原文 / 内部字段一律不进 body。
+        // 内部记录不受影响（日志与面板读的是 `message` 等原字段）。
+        if let Some(presentation) = &self.client_presentation {
+            let mut error = Map::new();
+            error.insert("message".to_string(), Value::String(presentation.message.to_string()));
+            error.insert("type".to_string(), Value::String(presentation.error_type.to_string()));
+            error.insert("code".to_string(), Value::String(presentation.code.to_string()));
+            return json!({ "error": Value::Object(error) });
+        }
         let mut error = Map::new();
         error.insert("message".to_string(), Value::String(self.message.clone()));
         error.insert("type".to_string(), Value::String(self.error_type().to_string()));
@@ -265,7 +326,16 @@ impl GatewayError {
     }
 
     /// HTTP 状态码
+    ///
+    /// 挂了归一化呈现时以呈现状态码为准：记账层（`pipeline::error_response` /
+    /// `api::chat`）记的正是这个值，保证「日志里的状态码与客户端看到的一致」
+    /// 这条既有不变量在归一化后继续成立（被改写的只是状态码的取值来源，
+    /// 内部 `status_code` 字段本身保持上游原始状态不动）。
     pub fn http_status(&self) -> StatusCode {
+        if let Some(presentation) = &self.client_presentation {
+            return StatusCode::from_u16(presentation.status as u16)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        }
         StatusCode::from_u16(self.safe_status() as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
