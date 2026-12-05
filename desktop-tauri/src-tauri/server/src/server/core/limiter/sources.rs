@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{json, Value};
@@ -17,9 +18,15 @@ pub struct SourceFacts {
 pub type Facts = HashMap<String, SourceFacts>;
 pub type ArcFacts = HashMap<String, Arc<SourceFacts>>;
 
+static SOURCES_GEN: AtomicU64 = AtomicU64::new(1);
+
 fn slot() -> &'static RwLock<ArcFacts> {
     static FACTS: OnceLock<RwLock<ArcFacts>> = OnceLock::new();
     FACTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn generation() -> u64 {
+    SOURCES_GEN.load(Ordering::Acquire)
 }
 
 pub fn facts() -> Facts {
@@ -62,6 +69,7 @@ pub fn note(id: &str, usage: &Value, query_config: &str) {
         let mut facts = slot().write().unwrap_or_else(|e| e.into_inner());
         facts.insert(id.to_string(), Arc::new(value));
     }
+    SOURCES_GEN.fetch_add(1, Ordering::Release);
     crate::server::core::upstream::scheduler_bridge::notify_global_quota_update(id, rem, unlimited);
 }
 
@@ -84,6 +92,7 @@ pub fn reload() {
         .collect();
     let mut facts = slot().write().unwrap_or_else(|e| e.into_inner());
     *facts = fresh;
+    SOURCES_GEN.fetch_add(1, Ordering::Release);
 }
 
 pub fn rows_for(account: &Value, facts: &Facts) -> Value {

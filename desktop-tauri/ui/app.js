@@ -139,7 +139,7 @@ function applyZoom(percent) {
 // ─── 页面导航 ────────────────────────────────
 
 const PAGE_KEY = 'workbuddy-desktop-page';
-const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'tasks', 'requests', 'plugins', 'settings'];
+const PAGES = ['assistant', 'overview', 'accounts', 'checkin', 'routing', 'publish', 'gateway', 'agent', 'tools', 'proxies', 'keys', 'docs', 'logs', 'tasks', 'requests', 'plugins', 'settings'];
 /** 页签中文名：顶栏面包屑用。overview 的用户可见名是「报表」、gateway 的是「模型管理」
  *  （内部标识保持不变：localStorage 记忆、showPage 与 CSS 的 [data-page] 选择器都依赖它）
  *
@@ -150,6 +150,7 @@ const PAGE_LABELS = {
   accounts: wbI18n.t('账号'),
   checkin: wbI18n.t('签到中心'),
   routing: wbI18n.t('路由'),
+  publish: wbI18n.t('对外发布'),
   gateway: wbI18n.t('模型管理'),
   agent: wbI18n.t('Agent 配置'),
   tools: wbI18n.t('MCP & Skills'),
@@ -508,11 +509,27 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
   // 升级后那条申报被内置页接管、不再注册，于是 localStorage 里存的这个键会
   // 认不出来 —— 用户停在签到页升级完，重启会掉到「报表」。这里把它接上。
   let target = name;
+  if (target === 'channels') {
+    target = 'routing';
+  }
   if (typeof target === 'string' && target.startsWith(PLUGIN_PAGE_PREFIX) && target.endsWith(':checkin')) {
     target = 'checkin';
   }
+  const prevPage = currentPage;
   const page = PAGES.includes(target) ? target : 'overview';
   currentPage = page;
+  if (prevPage === 'routing' && page !== 'routing') {
+    window.wbChannelRoutingPanel?.leave?.();
+  }
+  if (prevPage === 'publish' && page !== 'publish') {
+    window.wbPublishPanel?.leave?.();
+  }
+  if (page === 'routing') {
+    window.wbChannelRoutingPanel?.ensureHost?.();
+  }
+  if (page === 'publish') {
+    window.wbPublishPanel?.ensureHost?.();
+  }
   // 离开插件页时把宿主容器清空：iframe 里的页面会一直跑着定时器，
   // 留着等于在后台持续打网关
   clearPluginPage();
@@ -577,6 +594,10 @@ function showPage(name, { persist = true, checkUpdate = false } = {}) {
   // 这里只转发 —— 它自己保证「切页这次刷新一定落地」。
   if (page === 'routing') {
     void window.wbRoutingPanel?.load?.();
+    void window.wbChannelRoutingPanel?.load?.();
+  }
+  if (page === 'publish') {
+    void window.wbPublishPanel?.load?.();
   }
   if (page === 'gateway') {
     void window.wbModelsPanel?.refreshAll?.();
@@ -635,6 +656,14 @@ function renderTopbarStatus() {
   const gateway = optional => chip(ready ? wbI18n.t("网关运行中") : wbI18n.t("未就绪"), ready ? "ok" : "bad", optional);
   const views = {
     accounts: () => [chip(wbI18n.t("{n} 个启用", { n: enabled }), enabled ? "ok" : ""), ...(limited ? [chip(wbI18n.t("{n} 个已限流", { n: limited }), "warn")] : [])],
+    routing: () => {
+      const custom = window.wbChannelRoutingPanel?.topbarChips?.();
+      return Array.isArray(custom) && custom.length ? custom : [gateway()];
+    },
+    publish: () => {
+      const custom = window.wbPublishPanel?.topbarChips?.();
+      return Array.isArray(custom) && custom.length ? custom : [gateway()];
+    },
     gateway: () => [chip(ready ? isWebPanel() ? wbI18n.t("网关运行中") : wbI18n.t("监听 127.0.0.1") : wbI18n.t("未就绪"), ready ? "ok" : "bad"), chip(port, "", true)],
     keys: () => mirror("keys-status"),
     docs: () => [gateway(), chip(port, "", true)],

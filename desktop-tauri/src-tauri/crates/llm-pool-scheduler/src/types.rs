@@ -109,6 +109,27 @@ pub struct ProviderRuntimeView {
     pub proxy_total_recent_dispatches: f64,
 }
 
+/// Per-request channel routing directive overriding static [`NodeDescriptor::priority_tier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRouteSpec<'a> {
+    pub provider: &'a str,
+    /// Request-scoped priority tier (lower = higher priority; strict waterfall across tiers).
+    pub priority_tier: i32,
+    /// Intra-tier load-distribution weight (`>= 1`; `0` treated as `1`) for Smooth WRR.
+    pub weight: u32,
+    /// When `true`, `LowCache` soft-demote is ignored for this provider on this request.
+    pub ignore_low_cache: bool,
+}
+
+/// Deferred Smooth-WRR commit payload attached to [`ScheduleDecision`] when `commit_rr == false`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwrrCommit {
+    pub model: String,
+    pub tier: i32,
+    pub picked_provider: String,
+    pub eligible_weights: Vec<(String, u32)>,
+}
+
 /// Per-request scheduling query.
 #[derive(Clone, Debug)]
 pub struct ScheduleRequest<'a> {
@@ -146,6 +167,8 @@ pub struct DecisionTelemetry {
     pub picked_slot: u32,
     pub picked_provider: String,
     pub priority_tier: i32,
+    #[serde(default)]
+    pub channel_weight: u32,
     pub sticky_requested: bool,
     pub sticky_hit: bool,
     pub sticky_migrated: bool,
@@ -173,6 +196,7 @@ pub struct ScheduleDecision {
     pub attempt_ttft_deadline_ms: u64,
     pub sticky_hit: bool,
     pub telemetry: DecisionTelemetry,
+    pub swrr_commit: Option<SwrrCommit>,
 }
 
 /// Why no account could be scheduled right now.
@@ -322,6 +346,8 @@ pub struct ChannelHealthProbeSummary {
     pub slow_15s_pct: f64,
     pub sticky_cache_samples_10m: usize,
     pub sticky_cache_pct_10m: f64,
+    #[serde(default)]
+    pub cache_telemetry_observed: bool,
 }
 
 /// Global scheduler pool snapshot returned by `GET /api/routing/scheduler`.

@@ -181,6 +181,10 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
             let status = if error.starts_with("路由配置已在其他位置修改") { 409 } else { 400 };
             return errors::management_error(status, error);
         }
+        if !model.is_empty() {
+            state.upstream().clear_route_sticky(None, Some(&model));
+            state.upstream().clear_channel_swrr(Some(&model));
+        }
         return ok_json(workspace_json(&state, (!model.is_empty()).then_some(model)));
     }
     if model.is_empty() {
@@ -211,6 +215,10 @@ fn put_profile_blocking(state: ServerState, payload: Value) -> Response {
     }
     if let Err(error) = config::save_routing_profile(&model, profile) {
         return errors::management_error(500, error);
+    }
+    if !model.is_empty() {
+        state.upstream().clear_route_sticky(None, Some(&model));
+        state.upstream().clear_channel_swrr(Some(&model));
     }
     let model = (!model.is_empty()).then_some(model);
     ok_json(workspace_json(&state, model))

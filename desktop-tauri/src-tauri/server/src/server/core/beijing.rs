@@ -36,6 +36,11 @@ pub fn day_index(now_ms: i64) -> i64 {
     now_ms.saturating_add(OFFSET_MS).div_euclid(DAY_MS)
 }
 
+/// 毫秒时间戳对应的北京时间小时数（`0..=23`）。
+pub fn hour_of_day(now_ms: i64) -> u32 {
+    (now_ms.saturating_add(OFFSET_MS).rem_euclid(DAY_MS) / 3_600_000) as u32
+}
+
 /// 指定北京时间自然日序号对应的 `[start_ms, end_ms)` 闭开区间（Unix 毫秒）。
 pub fn day_bounds_ms(day: i64) -> (i64, i64) {
     let start = day.saturating_mul(DAY_MS).saturating_sub(OFFSET_MS);

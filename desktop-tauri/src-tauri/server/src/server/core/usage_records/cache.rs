@@ -1,6 +1,13 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn generation() -> u64 {
+    CACHE_GEN.load(Ordering::Acquire)
+}
 
 use super::{database, row_to_record, UsageRecord, RECORD_COLUMNS};
 
@@ -59,6 +66,7 @@ impl Cache {
             if let Ok(mut state) = self.state.write() {
                 *state = Some(CachedRecords { revision, database, external, checked_at: Instant::now(), records: records.clone() });
             }
+            CACHE_GEN.fetch_add(1, Ordering::Release);
         }
         records
     }
@@ -81,8 +89,10 @@ impl Cache {
             apply(Arc::make_mut(&mut cached.records));
             cached.revision = rev_after;
             cached.checked_at = Instant::now();
+            CACHE_GEN.fetch_add(1, Ordering::Release);
         } else if cached.revision != rev_after {
             *state = None;
+            CACHE_GEN.fetch_add(1, Ordering::Release);
         }
     }
 

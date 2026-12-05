@@ -784,6 +784,43 @@ impl DailyCapController {
         self.kv.get(now_ms)
     }
 
+    pub fn invalidate(&self) {
+        self.kv.invalidate();
+    }
+
+    pub fn db(&self) -> Option<&Db> {
+        self.kv.db()
+    }
+
+    pub fn config_probe_json(&self, now_ms: i64) -> Value {
+        let cfg = self.current_config(now_ms);
+        let mut map = serde_json::Map::new();
+        for (prov, cap) in &cfg.providers {
+            map.insert(
+                prov.clone(),
+                serde_json::json!({
+                    "softDrain": cap.soft_drain,
+                    "default": cap.default_requests,
+                    "unsubscribed": cap.unsubscribed_requests,
+                    "maxDailyTokens": cap.default_tokens,
+                    "unsubscribedMaxDailyTokens": cap.unsubscribed_tokens,
+                    "maxDailyEffectiveTokens": cap.default_effective_tokens,
+                    "unsubscribedMaxDailyEffectiveTokens": cap.unsubscribed_effective_tokens,
+                    "defaultHard": cap.default_hard_requests,
+                    "unsubscribedHard": cap.unsubscribed_hard_requests,
+                    "hardMaxDailyTokens": cap.default_hard_tokens,
+                    "unsubscribedHardMaxDailyTokens": cap.unsubscribed_hard_tokens,
+                    "hardMaxDailyEffectiveTokens": cap.default_hard_effective_tokens,
+                    "unsubscribedHardMaxDailyEffectiveTokens": cap.unsubscribed_hard_effective_tokens,
+                }),
+            );
+        }
+        serde_json::json!({
+            "enabled": cfg.is_active(),
+            "providers": map,
+        })
+    }
+
     pub fn ensure_seeded_for_providers<'a>(
         &self,
         cfg: &DailyCapConfig,

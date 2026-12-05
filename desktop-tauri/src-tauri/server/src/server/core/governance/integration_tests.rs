@@ -2010,3 +2010,432 @@ fn governance_single_authority_delegates_rate_rhythm_and_share_without_double_ga
         },
     );
 }
+
+#[test]
+fn min_active_floor_excludes_limiter_blocked_and_cooldown_accounts_for_sleep_and_rhythm() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::min_active_floor_excludes_limiter_blocked_and_cooldown_accounts_for_sleep_and_rhythm"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["codearts"]);
+            // BJ 02:00: inside every cohort's [00:00, 12:00) night sleep window.
+            let now = bj_ms(2026, 12, 5, 2, 0, 0, 0);
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("phantom-denom.db")).unwrap();
+            db.with(|conn| {
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        KEY_ACCOUNT_SLEEP_SHIFT,
+                        json!({
+                            "enabled": true,
+                            "providers": {
+                                "codearts": {
+                                    "enabled": true,
+                                    "sleepHours": 12,
+                                    "windowStartBjHour": 0,
+                                    "windowSpanHours": 12,
+                                    "minActiveAccounts": 3
+                                }
+                            }
+                        })
+                        .to_string()
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        KEY_ACCOUNT_USAGE_RHYTHM,
+                        json!({
+                            "enabled": true,
+                            "providers": {
+                                "codearts": {
+                                    "enabled": true,
+                                    "maxPerHour": 1,
+                                    "hardMaxPerHour": 2,
+                                    "minActiveAccounts": 3
+                                }
+                            }
+                        })
+                        .to_string()
+                    ],
+                )
+                .unwrap();
+            });
+
+            usage_records::install(Some(db.clone()));
+            let gov = Arc::new(GovernanceEngine::new_at(Some(db.clone()), now));
+            let spec: Vec<(String, &str, i64, bool)> = (0..12)
+                .map(|i| (format!("ca-pd-{i}"), "codearts", (i + 1) as i64, true))
+                .collect();
+            let spec_refs: Vec<(&str, &str, i64, bool)> = spec
+                .iter()
+                .map(|(id, p, pr, en)| (id.as_str(), *p, *pr, *en))
+                .collect();
+            let (_dir2, service, ids) = setup_store_and_service(Some(db), gov.clone(), &spec_refs);
+
+            let limiter_groups = json!([{
+                "enabled": true,
+                "action": "skip",
+                "target": "models",
+                "conditions": [{
+                    "join": "or",
+                    "sourceId": "account",
+                    "source": null,
+                    "models": [],
+                    "metric": "remaining",
+                    "comparison": "lt",
+                    "threshold": 100
+                }]
+            }]);
+            for id in &ids {
+                service
+                    .store_for_test()
+                    .update_account(id, &json!({ "limiterGroups": limiter_groups }))
+                    .unwrap();
+            }
+            // 7 accounts are empty (remaining=10 < 100), 1 account has dead 401 usage_record,
+            // 1 account is in upstream account cooldown, and only 3 accounts are truly routable.
+            for id in &ids[0..7] {
+                crate::server::core::limiter::sources::note(id, &json!({ "totalLeft": 10.0 }), "");
+            }
+            crate::server::core::limiter::sources::note(&ids[7], &json!({ "totalLeft": 250.0 }), "");
+            assert!(usage_records::write_result(
+                &ids[7],
+                &usage_records::UsageOutcome {
+                    usage: None,
+                    error: Some("上游返回 401：[redacted]；自动续期也失败：小浣熊 IAM 登录方式".to_string()),
+                    code: Some("http_401".to_string()),
+                    diagnostics: None,
+                },
+                "",
+                "test-dead-401",
+            ));
+            let cooldown_until = now.max(logging::now_ms()) + 600_000;
+            service
+                .store_for_test()
+                .cooldown_upstream_account(&ids[8], cooldown_until, "test-cooldown")
+                .unwrap();
+            crate::server::core::limiter::sources::note(&ids[8], &json!({ "totalLeft": 250.0 }), "");
+            for id in &ids[9..12] {
+                crate::server::core::limiter::sources::note(id, &json!({ "totalLeft": 250.0 }), "");
+                // Exhaust hourly hardMaxPerHour=2 on all 3 real accounts.
+                gov.note_dispatch("codearts", id, now - 10_000);
+                gov.note_dispatch("codearts", id, now - 5_000);
+            }
+
+            let snap = service.store_for_test().routing_snapshot_fresh();
+            let empty = HashSet::new();
+            let (sleep_hard, sleep_soft) =
+                gov.partition_sleep_for_providers(&snap, &["codearts"], &empty, now);
+            assert!(
+                sleep_hard.is_empty() && sleep_soft.is_empty(),
+                "sleep minActiveAccounts=3 must protect all 3 truly routable accounts (not be diluted by 9 dead/empty accounts); got hard={sleep_hard:?} soft={sleep_soft:?}"
+            );
+
+            let (rhythm_hard, rhythm_soft) =
+                gov.partition_rhythm_for_providers(&snap, &["codearts"], &empty, now);
+            assert!(
+                rhythm_hard.is_empty() && rhythm_soft.is_empty(),
+                "rhythm minActiveAccounts=3 must protect all 3 truly routable accounts (not be diluted by 9 dead/empty accounts); got hard={rhythm_hard:?} soft={rhythm_soft:?}"
+            );
+
+            let probe = gov.probe_summary(&snap, now);
+            let ca = &probe["providers"]["codearts"];
+            assert_eq!(ca["eligible"].as_u64(), Some(3));
+            assert_eq!(ca["ineligibleExcluded"].as_u64(), Some(9));
+            assert_eq!(ca["awakeActive"].as_u64(), Some(3));
+            assert_eq!(ca["sleepHard"].as_u64(), Some(0));
+            assert_eq!(ca["rhythmHard"].as_u64(), Some(0));
+
+            // Once 2 empty accounts recover balance >= 100, cache invalidates immediately via SOURCES_GEN,
+            // eligible rises to 5, and sleep_shift can sleep exactly 5 - 3 = 2 accounts while preserving >= 3 awake.
+            for id in &ids[0..2] {
+                crate::server::core::limiter::sources::note(id, &json!({ "totalLeft": 250.0 }), "");
+            }
+            let (sleep_hard_after, sleep_soft_after) =
+                gov.partition_sleep_for_providers(&snap, &["codearts"], &empty, now);
+            assert_eq!(
+                sleep_hard_after.len() + sleep_soft_after.len(),
+                2,
+                "with 5 real routable accounts and minActiveAccounts=3, exactly 2 should sleep"
+            );
+            let probe_after = gov.probe_summary(&snap, now);
+            assert_eq!(probe_after["providers"]["codearts"]["eligible"].as_u64(), Some(5));
+            assert_eq!(probe_after["providers"]["codearts"]["ineligibleExcluded"].as_u64(), Some(7));
+            assert_eq!(probe_after["providers"]["codearts"]["awakeActive"].as_u64(), Some(3));
+        },
+    );
+}
+
+#[test]
+fn per_model_routing_profile_overrides_global_provider_rank_in_fast_scheduler() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::per_model_routing_profile_overrides_global_provider_rank_in_fast_scheduler"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["codearts", "autoclaw"]);
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("model-profile-order.db")).unwrap();
+            crate::server::config::init(Some(db.clone()));
+
+            let gov = Arc::new(GovernanceEngine::new(Some(db.clone())));
+            // Global priorities intentionally put codearts (1..=6) BEFORE autoclaw (21..=22).
+            let (_dir, service, _ids) = setup_store_and_service(
+                Some(db),
+                gov,
+                &[
+                    ("ca-1", "codearts", 1, true),
+                    ("ca-2", "codearts", 2, true),
+                    ("ca-3", "codearts", 3, true),
+                    ("ca-4", "codearts", 4, true),
+                    ("ca-5", "codearts", 5, true),
+                    ("ca-6", "codearts", 6, true),
+                    ("ac-1", "autoclaw", 21, true),
+                    ("ac-2", "autoclaw", 22, true),
+                ],
+            );
+
+            // 1) Without per-model profile, global priority picks codearts.
+            let global_routing = RequestRouting::capture_request(
+                "glm-5.3",
+                service.store_for_test(),
+                &json!({}),
+                None,
+                false,
+            )
+            .unwrap();
+            assert!(global_routing.scope.is_empty());
+            let keys = routing::CooldownKeys::new("glm-5.3");
+            let global_target = service
+                .try_select_fast_for_test(
+                    &["codearts", "autoclaw"],
+                    &keys,
+                    &[],
+                    None,
+                    "",
+                    &global_routing,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(global_target.provider, "codearts");
+
+            // 2) Configure per-model RoutingProfile for glm-5.3 putting autoclaw #1, codearts #2.
+            crate::server::config::save_routing_profile(
+                "glm-5.3",
+                Some(crate::server::config::RoutingProfile {
+                    provider_scope: Some(crate::server::config::RoutingProviderScope::Selected),
+                    providers: vec!["autoclaw".into(), "codearts".into()],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+
+            let model_routing = RequestRouting::capture_request(
+                "glm-5.3",
+                service.store_for_test(),
+                &json!({}),
+                None,
+                false,
+            )
+            .unwrap();
+            assert_eq!(model_routing.scope, "glm-5.3");
+            let ordered = model_routing.providers(vec!["codearts".into(), "autoclaw".into()]);
+            assert_eq!(ordered, vec!["autoclaw", "codearts"]);
+            let prov_refs: Vec<&str> = ordered.iter().map(String::as_str).collect();
+
+            for _ in 0..10 {
+                let target = service
+                    .try_select_fast_for_test(&prov_refs, &keys, &[], None, "", &model_routing)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    target.provider, "autoclaw",
+                    "per-model profile putting autoclaw #1 must override global codearts priority"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn channel_routing_prefix_weighted_split_failover_and_upstream_model_override() {
+    use crate::server::core::governance::channel_routing::{
+        validate_for_save, ChannelRoutingConfig, KEY_CHANNEL_ROUTING,
+    };
+
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::channel_routing_prefix_weighted_split_failover_and_upstream_model_override"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["codearts", "autoclaw", "officeace"]);
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("channel-routing.db")).unwrap();
+            crate::server::config::init(Some(db.clone()));
+
+            assert!(
+                schema::is_reserved(KEY_CHANNEL_ROUTING),
+                "channelRouting must be registered in RESERVED_KV_KEYS"
+            );
+
+            let gov = Arc::new(GovernanceEngine::new(Some(db.clone())));
+            // Asymmetric pool sizes + inverted global priority (codearts 10 accts at prio 1..10, autoclaw 2 accts at prio 51..52).
+            let (_dir, service, _ids) = setup_store_and_service(
+                Some(db),
+                gov.clone(),
+                &[
+                    ("ca-1", "codearts", 1, true),
+                    ("ca-2", "codearts", 2, true),
+                    ("ca-3", "codearts", 3, true),
+                    ("ca-4", "codearts", 4, true),
+                    ("ca-5", "codearts", 5, true),
+                    ("ca-6", "codearts", 6, true),
+                    ("ca-7", "codearts", 7, true),
+                    ("ca-8", "codearts", 8, true),
+                    ("ca-9", "codearts", 9, true),
+                    ("ca-10", "codearts", 10, true),
+                    ("oa-1", "officeace", 21, true),
+                    ("oa-2", "officeace", 22, true),
+                    ("ac-1", "autoclaw", 51, true),
+                    ("ac-2", "autoclaw", 52, true),
+                ],
+            );
+
+            let cfg = validate_for_save(
+                serde_json::from_value::<ChannelRoutingConfig>(json!({
+                    "enabled": true,
+                    "rules": [
+                        {
+                            "id": "glm-5-family",
+                            "name": "GLM-5 系列 7:3 分流 + OfficeAce 兜底",
+                            "matchType": "prefix",
+                            "pattern": "glm-5",
+                            "priority": 10,
+                            "channels": [
+                                { "provider": "autoclaw", "priority": 0, "weight": 70, "enabled": true },
+                                { "provider": "codearts", "priority": 0, "weight": 30, "enabled": true },
+                                { "provider": "officeace", "priority": 1, "weight": 100, "enabled": true }
+                            ]
+                        },
+                        {
+                            "id": "glm-5.4-exact",
+                            "name": "GLM-5.4 优先 AutoClaw，兜底重写至 CodeArts glm-5.3",
+                            "matchType": "exact",
+                            "pattern": "glm-5.4",
+                            "priority": 0,
+                            "channels": [
+                                { "provider": "autoclaw", "priority": 0, "weight": 100, "enabled": true },
+                                { "provider": "codearts", "priority": 1, "weight": 100, "enabled": true, "upstreamModel": "glm-5.3" }
+                            ]
+                        }
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            gov.save_channel_routing(&cfg).unwrap();
+
+            let now = logging::now_ms();
+            let matched_53 = gov.match_channel_route("glm-5.3", now).unwrap();
+            assert_eq!(matched_53.rule_id, "glm-5-family");
+
+            // Prefix rule WITHOUT upstreamModel must drop providers not in catalog_available.
+            let mut r_prefix_check = RequestRouting::capture_request(
+                "glm-5.3",
+                service.store_for_test(),
+                &json!({}),
+                None,
+                false,
+            )
+            .unwrap();
+            r_prefix_check.set_channel_rule(Some(matched_53.clone()));
+            assert_eq!(
+                r_prefix_check.channel_providers(&["autoclaw".to_string()]),
+                vec!["autoclaw".to_string()]
+            );
+
+            // Read-only peeks must NOT skew Smooth-WRR weights before real traffic arrives.
+            let keys_53 = routing::CooldownKeys::with_overrides(
+                "glm-5.3",
+                r_prefix_check.channel_upstream_overrides(),
+            );
+            for _ in 0..5 {
+                let peeked = service
+                    .try_peek_next_fast_for_test(
+                        &["autoclaw", "codearts", "officeace"],
+                        &keys_53,
+                        &[],
+                        None,
+                        &r_prefix_check,
+                    )
+                    .unwrap();
+                assert!(peeked.is_some());
+            }
+
+            // Weighted split for glm-5.3 across 20 picks -> exact 14 autoclaw / 6 codearts (70:30), 0 officeace!
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for _ in 0..20 {
+                let target = service
+                    .try_select_fast_for_test(
+                        &["autoclaw", "codearts", "officeace"],
+                        &keys_53,
+                        &[],
+                        None,
+                        "",
+                        &r_prefix_check,
+                    )
+                    .unwrap()
+                    .unwrap();
+                *counts.entry(target.provider.clone()).or_insert(0) += 1;
+            }
+            assert_eq!(counts.get("autoclaw").copied().unwrap_or(0), 14, "counts={counts:?}");
+            assert_eq!(counts.get("codearts").copied().unwrap_or(0), 6, "counts={counts:?}");
+            assert_eq!(counts.get("officeace").copied().unwrap_or(0), 0, "counts={counts:?}");
+
+            // Exact rule for glm-5.4 beats prefix rule & provides upstreamModel override for codearts.
+            let matched_54 = gov.match_channel_route("glm-5.4", now).unwrap();
+            assert_eq!(matched_54.rule_id, "glm-5.4-exact");
+            assert!(gov.has_explicit_channel_alias("glm-5.4", now));
+            let mut r_54 = RequestRouting::capture_request(
+                "glm-5.4",
+                service.store_for_test(),
+                &json!({}),
+                None,
+                false,
+            )
+            .unwrap();
+            r_54.set_channel_rule(Some(matched_54));
+            assert_eq!(r_54.channel_upstream_model("codearts"), Some("glm-5.3"));
+            assert_eq!(r_54.channel_upstream_model("autoclaw"), None);
+
+            let keys_54 =
+                routing::CooldownKeys::with_overrides("glm-5.4", r_54.channel_upstream_overrides());
+            assert_eq!(keys_54.for_provider("codearts"), "glm-5.3");
+
+            let t54 = service
+                .try_select_fast_for_test(
+                    &["autoclaw", "codearts"],
+                    &keys_54,
+                    &[],
+                    None,
+                    "",
+                    &r_54,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(t54.provider, "autoclaw");
+
+            // Probe summary exposes channelRouting state cleanly.
+            let probe = gov.probe_summary(&service.store_for_test().routing_snapshot_fresh(), now);
+            assert_eq!(probe["channelRouting"]["enabled"].as_bool(), Some(true));
+            assert_eq!(probe["channelRouting"]["ruleCount"].as_u64(), Some(2));
+        },
+    );
+}

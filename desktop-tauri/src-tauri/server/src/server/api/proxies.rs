@@ -254,3 +254,280 @@ pub async fn settings_save(body: &Bytes) -> Response {
         Err(message) => management_error(400, message),
     }
 }
+
+/// POST /api/proxies/pool/distribute
+///
+/// 一键将指定提供商（或全部可见提供商）的账号均匀绑定到代理池 / 仅修复直连或失效代理账号 / 切轮询 / 恢复直连。
+/// 支持 `dryRun: true` 先预演各 IP 分配前后负载，再确认落盘。
+pub async fn pool_distribute(state: &ServerState, body: &Bytes) -> Response {
+    let payload = match parse_body(body) {
+        Ok(value) => value,
+        Err(_) => return management_error(400, "请求内容不是有效 JSON"),
+    };
+    let Some(obj) = payload.as_object() else {
+        return management_error(400, "请求体必须是 JSON 对象");
+    };
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("even")
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "even" | "fill_unassigned" | "rotate" | "direct") {
+        return management_error(
+            400,
+            "mode 仅支持 even（固定均摊）/ fill_unassigned（仅补齐直连与失效号）/ rotate（池轮询）/ direct（恢复直连）",
+        );
+    }
+    let provider_filter = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let only_enabled_accounts = obj
+        .get("onlyEnabledAccounts")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let dry_run = obj
+        .get("dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let requested_proxy_ids: Vec<String> = obj
+        .get("proxyIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let all_pool_items = proxy_pool::raw_items();
+    let enabled_proxies: Vec<(String, String)> = all_pool_items
+        .iter()
+        .filter(|item| proxy_pool::is_enabled(item))
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            if !requested_proxy_ids.is_empty()
+                && !requested_proxy_ids.iter().any(|req| req == &id)
+            {
+                return None;
+            }
+            let label = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            Some((id, label))
+        })
+        .collect();
+
+    if matches!(mode.as_str(), "even" | "fill_unassigned" | "rotate") && enabled_proxies.is_empty() {
+        return management_error(
+            400,
+            "代理池中没有可用的已启用代理，请先添加并启用至少一条代理",
+        );
+    }
+
+    let enabled_proxy_set: std::collections::HashSet<&str> =
+        enabled_proxies.iter().map(|(id, _)| id.as_str()).collect();
+
+    let snapshot = state.store().list_accounts();
+    let mut target_accounts: Vec<(String, Option<String>, bool, bool)> = Vec::new();
+    if let Some(items) = snapshot.get("accounts").and_then(Value::as_array) {
+        for acc in items {
+            let prov = crate::server::core::routing::provider_of(acc);
+            if !crate::server::core::account_store::store_view::account_visible(prov) {
+                continue;
+            }
+            if let Some(filter) = provider_filter.as_deref() {
+                if !prov.eq_ignore_ascii_case(filter) {
+                    continue;
+                }
+            }
+            let acc_enabled = acc.get("enabled") != Some(&Value::Bool(false));
+            if only_enabled_accounts && !acc_enabled {
+                continue;
+            }
+            let Some(acc_id) = acc.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let cfg = acc.get("proxy").and_then(|p| p.get("config"));
+            let source = cfg
+                .and_then(|c| c.get("source"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let current_pool_id = cfg
+                .and_then(proxy_pool::usage::pool_reference_id)
+                .map(str::to_string);
+            let has_proxy_error = acc
+                .get("proxy")
+                .and_then(|p| p.get("error"))
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.trim().is_empty());
+            let is_direct_or_broken = cfg.is_none()
+                || source == "direct"
+                || has_proxy_error
+                || (source == "pool"
+                    && current_pool_id
+                        .as_deref()
+                        .is_none_or(|pid| !enabled_proxy_set.contains(pid)));
+            let is_valid_selected_pool = source == "pool"
+                && !has_proxy_error
+                && current_pool_id
+                    .as_deref()
+                    .is_some_and(|pid| enabled_proxy_set.contains(pid));
+            target_accounts.push((
+                acc_id.to_string(),
+                current_pool_id,
+                is_direct_or_broken,
+                is_valid_selected_pool,
+            ));
+        }
+    }
+    target_accounts.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut before_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (_, current_pool_id, _, is_valid) in &target_accounts {
+        if *is_valid {
+            if let Some(pid) = current_pool_id {
+                *before_counts.entry(pid.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut after_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut added_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut assignments: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut updated_accounts = 0usize;
+    let mut skipped_accounts = 0usize;
+
+    match mode.as_str() {
+        "even" => {
+            let n = enabled_proxies.len();
+            for (idx, (acc_id, current_pool_id, _, is_valid)) in target_accounts.iter().enumerate() {
+                let (pid, _) = &enabled_proxies[idx % n];
+                *after_counts.entry(pid.clone()).or_insert(0) += 1;
+                if *is_valid && current_pool_id.as_deref() == Some(pid.as_str()) {
+                    skipped_accounts += 1;
+                    continue;
+                }
+                *added_counts.entry(pid.clone()).or_insert(0) += 1;
+                assignments.entry(pid.clone()).or_default().push(acc_id.clone());
+                updated_accounts += 1;
+            }
+        }
+        "fill_unassigned" => {
+            after_counts = before_counts.clone();
+            for (acc_id, _, is_direct_or_broken, _) in &target_accounts {
+                if !*is_direct_or_broken {
+                    skipped_accounts += 1;
+                    continue;
+                }
+                let best_pid = enabled_proxies
+                    .iter()
+                    .min_by_key(|(pid, _)| after_counts.get(pid).copied().unwrap_or(0))
+                    .map(|(pid, _)| pid.clone());
+                if let Some(pid) = best_pid {
+                    *after_counts.entry(pid.clone()).or_insert(0) += 1;
+                    *added_counts.entry(pid.clone()).or_insert(0) += 1;
+                    assignments.entry(pid).or_default().push(acc_id.clone());
+                    updated_accounts += 1;
+                }
+            }
+        }
+        "rotate" | "direct" => {
+            let ids: Vec<String> = target_accounts.iter().map(|(id, _, _, _)| id.clone()).collect();
+            updated_accounts = ids.len();
+            if !ids.is_empty() {
+                assignments.insert(mode.clone(), ids);
+            }
+        }
+        _ => {}
+    }
+
+    if !dry_run && updated_accounts > 0 {
+        match mode.as_str() {
+            "even" | "fill_unassigned" => {
+                for (pid, ids) in &assignments {
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    let target = json!({ "source": "pool", "proxyId": pid });
+                    if let Err(err) = state.store().batch_update(ids, &json!({ "proxy": target })) {
+                        return super::accounts::store_error(err);
+                    }
+                }
+            }
+            "rotate" => {
+                if let Some(ids) = assignments.get("rotate") {
+                    let target = if requested_proxy_ids.is_empty() {
+                        json!({ "source": "rotate", "all": true })
+                    } else {
+                        let pids: Vec<&str> = enabled_proxies.iter().map(|(id, _)| id.as_str()).collect();
+                        json!({ "source": "rotate", "all": false, "proxyIds": pids })
+                    };
+                    if let Err(err) = state.store().batch_update(ids, &json!({ "proxy": target })) {
+                        return super::accounts::store_error(err);
+                    }
+                }
+            }
+            "direct" => {
+                if let Some(ids) = assignments.get("direct") {
+                    if let Err(err) = state.store().batch_update(ids, &json!({ "proxy": Value::Null })) {
+                        return super::accounts::store_error(err);
+                    }
+                }
+            }
+            _ => {}
+        }
+        logging::log(
+            "[Proxies]",
+            &format!(
+                "🔀 代理池一键分配（mode={mode}, provider={}）: 已更新 {updated_accounts} 个账号，保留 {skipped_accounts} 个账号",
+                provider_filter.as_deref().unwrap_or("all")
+            ),
+        );
+    }
+
+    let distribution: Vec<Value> = enabled_proxies
+        .iter()
+        .map(|(pid, label)| {
+            json!({
+                "proxyId": pid,
+                "label": label,
+                "beforeCount": before_counts.get(pid).copied().unwrap_or(0),
+                "afterCount": after_counts.get(pid).copied().unwrap_or(0),
+                "addedCount": added_counts.get(pid).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+
+    let mut out = json!({
+        "dryRun": dry_run,
+        "mode": mode,
+        "provider": provider_filter.unwrap_or_else(|| "all".to_string()),
+        "matchedAccounts": target_accounts.len(),
+        "updatedAccounts": updated_accounts,
+        "skippedAccounts": skipped_accounts,
+        "proxyPoolEnabledCount": enabled_proxies.len(),
+        "distribution": distribution,
+    });
+    if !dry_run {
+        out["items"] = pool_payload(state)["items"].clone();
+    }
+    ok_json(out)
+}

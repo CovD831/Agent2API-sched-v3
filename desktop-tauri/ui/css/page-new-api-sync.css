@@ -1,0 +1,863 @@
+/* Agent2API · 对外发布中心（New API 分层与模型同步 —— Sub2API 风格「品牌 × 分组」） */
+
+.nap-host {
+  display: none;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: var(--pad);
+  gap: 12px;
+}
+
+.nap-host.is-active {
+  display: flex;
+}
+
+.nap-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/* ─── 顶栏导航条（与路由中心同形） ─── */
+
+.nap-top-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.nap-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  padding: 3px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  gap: 2px;
+}
+
+.nap-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.nap-tab:hover {
+  color: var(--text);
+  background: var(--surface-hover, rgba(127, 127, 127, 0.08));
+}
+
+.nap-tab.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.nap-tab-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-3);
+}
+
+.nap-tab.active .nap-tab-count {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.nap-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn, #d97706);
+}
+
+.nap-tab-dot.is-ok {
+  background: var(--ok, #16a34a);
+}
+
+.nap-top-actions {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ─── 通用卡片 / 按钮 / 胶囊 ─── */
+
+.nap-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.nap-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  min-width: 0;
+}
+
+.nap-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 15px;
+  border-bottom: 1px solid var(--border);
+}
+
+.nap-card-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.nap-card-body {
+  padding: 14px 15px;
+}
+
+.nap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.nap-spacer {
+  flex: 1;
+}
+
+.nap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.nap-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.nap-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.nap-btn-primary {
+  background: var(--accent, #007aff);
+  border-color: var(--accent, #007aff);
+  color: #fff;
+}
+
+.nap-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--accent, #007aff);
+}
+
+.nap-btn-danger {
+  color: var(--danger, #dc2626);
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 35%, var(--border));
+  background: color-mix(in srgb, var(--danger, #dc2626) 7%, var(--surface));
+}
+
+.nap-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger, #dc2626) 14%, var(--surface));
+}
+
+.nap-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+}
+
+.nap-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.nap-btn-xs {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.nap-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+
+.nap-pill.is-ok {
+  background: color-mix(in srgb, var(--ok, #16a34a) 13%, transparent);
+  color: var(--ok, #15803d);
+}
+
+.nap-pill.is-warn {
+  background: color-mix(in srgb, var(--warn, #d97706) 14%, transparent);
+  color: var(--warn, #b45309);
+}
+
+.nap-pill.is-danger {
+  background: color-mix(in srgb, var(--danger, #dc2626) 13%, transparent);
+  color: var(--danger, #b91c1c);
+}
+
+.nap-pill.is-primary {
+  background: color-mix(in srgb, var(--accent, #007aff) 13%, transparent);
+  color: var(--accent, #007aff);
+}
+
+.nap-pill.is-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ─── 提示横幅 ─── */
+
+.nap-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  font-size: 12.5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+
+.nap-banner.is-info {
+  background: color-mix(in srgb, var(--accent, #007aff) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent, #007aff) 24%, var(--border));
+  color: var(--text);
+}
+
+.nap-banner.is-warn {
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--warn, #d97706) 30%, var(--border));
+  color: var(--text);
+}
+
+.nap-banner.is-ok {
+  background: color-mix(in srgb, var(--ok, #16a34a) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 30%, var(--border));
+  color: var(--text);
+}
+
+.nap-banner.is-error {
+  background: color-mix(in srgb, var(--danger, #dc2626) 10%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 30%, var(--border));
+  color: var(--danger, #b91c1c);
+}
+
+/* ─── 快捷模板条 ─── */
+
+.nap-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--accent, #007aff) 24%, var(--border));
+  background: color-mix(in srgb, var(--accent, #007aff) 6%, var(--surface));
+}
+
+.nap-preset-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent, #007aff);
+  margin-right: 4px;
+}
+
+/* ─── 主从布局（左：Sub2API 品牌→分组树；右：档位编辑） ─── */
+
+.nap-master-detail {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .nap-master-detail {
+    grid-template-columns: 1fr;
+  }
+}
+
+.nap-brand-group {
+  border-bottom: 1px solid var(--border);
+  padding: 8px 10px;
+}
+
+.nap-brand-group:last-child {
+  border-bottom: 0;
+}
+
+.nap-brand-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 4px 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-2);
+  letter-spacing: 0.02em;
+}
+
+.nap-tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.nap-tier-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.nap-tier-item:hover {
+  border-color: color-mix(in srgb, var(--accent, #007aff) 42%, var(--border));
+}
+
+.nap-tier-item.is-selected {
+  border-color: var(--accent, #007aff);
+  background: color-mix(in srgb, var(--accent, #007aff) 8%, var(--surface));
+}
+
+.nap-tier-item.is-disabled {
+  opacity: 0.65;
+}
+
+.nap-tier-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nap-tier-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nap-tier-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.nap-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ─── 表单控件与供应商多选网格 ─── */
+
+.nap-form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.nap-form-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 780px) {
+  .nap-form-grid-2,
+  .nap-form-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.nap-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.nap-field > label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.nap-hint {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.45;
+}
+
+.nap-input,
+.nap-select,
+.nap-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  padding: 0 10px;
+  height: 32px;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.nap-textarea {
+  height: auto;
+  min-height: 62px;
+  padding: 8px 10px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.nap-input:focus,
+.nap-select:focus,
+.nap-textarea:focus {
+  border-color: var(--accent, #007aff);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #007aff) 18%, transparent);
+}
+
+/* iOS-style switch */
+.nap-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.nap-switch input {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 32px;
+  height: 18px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-3) 32%, transparent);
+  position: relative;
+  cursor: pointer;
+  transition: background 140ms ease;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.nap-switch input::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 140ms ease;
+}
+
+.nap-switch input:checked {
+  background: var(--accent, #007aff);
+}
+
+.nap-switch input:checked::after {
+  transform: translateX(14px);
+}
+
+.nap-ratio-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.nap-ratio-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.nap-ratio-chip:hover,
+.nap-ratio-chip.is-active {
+  border-color: var(--accent, #007aff);
+  color: var(--accent, #007aff);
+  background: color-mix(in srgb, var(--accent, #007aff) 10%, var(--surface));
+}
+
+.nap-provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 8px;
+}
+
+.nap-provider-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.nap-provider-chip:hover {
+  border-color: color-mix(in srgb, var(--accent, #007aff) 45%, var(--border));
+}
+
+.nap-provider-chip.is-selected {
+  border-color: var(--accent, #007aff);
+  background: color-mix(in srgb, var(--accent, #007aff) 9%, var(--surface));
+}
+
+.nap-provider-chip-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.nap-provider-chip-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.nap-models-box {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.nap-model-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.nap-model-tag.is-add {
+  background: color-mix(in srgb, var(--ok, #16a34a) 13%, var(--surface));
+  border-color: color-mix(in srgb, var(--ok, #16a34a) 35%, var(--border));
+  color: var(--ok, #15803d);
+}
+
+.nap-model-tag.is-remove {
+  background: color-mix(in srgb, var(--danger, #dc2626) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger, #dc2626) 35%, var(--border));
+  color: var(--danger, #b91c1c);
+  text-decoration: line-through;
+}
+
+/* ─── KPI 行 & 表格 ─── */
+
+.nap-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 820px) {
+  .nap-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.nap-kpi {
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nap-kpi-label {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.nap-kpi-val {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.nap-kpi-sub {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.nap-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.nap-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.nap-table th,
+.nap-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.nap-table th {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.nap-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.nap-diff-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.nap-diff-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.nap-diff-card-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.nap-empty {
+  padding: 28px 16px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+/* ─── 路线 A：供给模式分段 / 外站多上游卡片 / VIP 与峰谷 / 导出弹窗 ─── */
+
+.nap-seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  padding: 3px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  gap: 3px;
+  width: fit-content;
+}
+
+.nap-seg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.nap-seg-btn:hover {
+  color: var(--text);
+}
+
+.nap-seg-btn.is-active {
+  background: var(--surface);
+  color: var(--accent, #007aff);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.nap-select-compact {
+  width: auto;
+  max-width: 240px;
+  height: 26px;
+  font-size: 12px;
+  padding: 0 8px;
+}
+
+.nap-ext-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.nap-ext-card.is-disabled {
+  opacity: 0.68;
+}
+
+.nap-ext-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.nap-ext-body {
+  padding: 12px;
+}
+
+.nap-vip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.nap-vip-input {
+  width: 96px;
+  height: 28px;
+}
+
+.nap-vip-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr) auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.nap-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.nap-modal {
+  width: min(820px, 92vw);
+  max-height: 84vh;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.nap-export-area {
+  min-height: 360px;
+  max-height: 60vh;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--surface-2);
+}

@@ -331,6 +331,36 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/routing/errors", get(api::routing_errors::get).put(api::routing_errors::put))
         .route("/api/routing/queue", get(api::routing_api::get_routing_queue))
         .route("/api/routing/scheduler", get(api::routing_api::get_scheduler_probe))
+        .route(
+            "/api/routing/channels",
+            get(api::routing_channels::get_channels).put(api::routing_channels::put_channels),
+        )
+        .route(
+            "/api/routing/channels/resolve",
+            get(api::routing_channels::resolve_channel),
+        )
+        .route("/api/governance", get(api::governance_api::get_governance))
+        .route("/api/governance/{key}", axum::routing::put(api::governance_api::put_governance))
+        // ── New API 对外发布与分层同步（第二阶段）──
+        .route(
+            "/api/new-api/config",
+            get(api::new_api_sync::get_config).put(api::new_api_sync::put_config),
+        )
+        .route("/api/new-api/test", post(api::new_api_sync::test_connection))
+        .route("/api/new-api/diff", post(api::new_api_sync::diff_sync))
+        .route("/api/new-api/apply", post(api::new_api_sync::apply_sync))
+        .route(
+            "/api/new-api/channels/toggle",
+            post(api::new_api_sync::toggle_remote_channel),
+        )
+        .route(
+            "/api/new-api/peak/reconcile",
+            post(api::new_api_sync::reconcile_peak),
+        )
+        .route(
+            "/api/new-api/catalog-export",
+            get(api::new_api_sync::export_catalog),
+        )
         .route("/api/routing/workspace", get(api::routing_workspace::get_workspace))
         .route("/api/routing/groups", get(api::routing_groups::get_groups).put(api::routing_groups::put_group))
         .route("/api/routing/preview", post(api::routing_groups::preview))
@@ -504,6 +534,7 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/proxies/pool/enable", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/remove", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/test", any(api::accounts::proxies_entry))
+        .route("/api/proxies/pool/distribute", any(api::accounts::proxies_entry))
         .route("/api/proxies/pool/sync-clash", any(api::accounts::proxies_entry))
         .route("/api/proxies/settings", any(api::accounts::proxies_entry))
         // ── 已下线的订阅入口只返回状态，不再读取请求体或执行内核操作 ──

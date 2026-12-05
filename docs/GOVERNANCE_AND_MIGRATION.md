@@ -6,6 +6,7 @@
 
 | 模块 | 控制器 | 职责概述 | 数据源 / 触发方式 |
 | --- | --- | --- | --- |
+| `channel_routing.rs` | `ChannelRoutingController` | 规则化多渠道路由（`exact`/`prefix`/`glob`/`default` 模型匹配 + Priority Tier 严格主备 + 同 Tier Smooth WRR 加权两级选路 + 可选 `upstreamModel` 重写与 `LowCache` 豁免） | KV 热配置 (`channelRouting`) + `GET/PUT /api/routing/channels` |
 | `daily_cap.rs` | `DailyCapController` | 按 UTC+8 自然日（北京时间零点）限制单账号请求次数、总 Token 及净有效 Token，支持软排水与硬刹车 | KV 热配置 + 启动对账 + `SettledUsageObserver` |
 | `share_regulator.rs` | `ShareRegulatorController` | 限制目标提供商在滚动时间窗内的全局转发占比（支持多提供商并行窗口与 Sticky 粘性保留） | KV 热配置 + 调度派发窗口计数 |
 | `sleep_shift.rs` | `SleepShiftController` | 按 UTC+8 自然日为账号分配确定性夜间/跨时段轮休及日内周期休眠窗口（保证最少在线保留数） | KV 热配置 + 确定性 `fnv1a_64` 哈希排班 |
@@ -29,6 +30,7 @@
 
 | 治理策略 | 推荐主键（Primary Key） | 兼容旧键（Legacy Alias） | 触发全拦截时的 HTTP 状态 / 错误码 |
 | --- | --- | --- | --- |
+| 规则化多渠道路由 | `channelRouting` | 无 | `503` / `channel_route_empty`（仅当命中规则内无任何可用提供商时） |
 | 自然日配额上限 | `accountDailyCap` | `officeaceDailyCap` | `503` / `daily_cap_reached` |
 | 滚动窗口份额调控 | `providerShareTarget` | `officeaceShareTarget` | `503` / `"officeace"` 返回 `officeace_share_capped`；其他提供商返回 `provider_share_capped` |
 | 账号队列作息轮班 | `accountSleepShift` | 无 | `503` / `sleep_shift_active` |
@@ -87,6 +89,7 @@
 
 - 时间窗口支持 `windowMinutes` 或 `windowSeconds`（各自截断约束在内部最小/最大范围之内）。
 - `preserveSticky`（兼容别名 `softDrain`）开启后，当触发封顶时仅拦截新会话冷启动，已存在 Sticky 粘性的老会话继续放行直至过期或切换。
+- 支持可选的按北京时间（UTC+8）分时段份额覆盖数组 `schedule`（别名 `bjHourWindows`），每项含 `startBjHour`（`0..=23`）、`endBjHour`（`0..=24`，支持跨零点如 `22..6`）以及 `default` / `models`；匹配时优先覆盖基础份额（`>= 100` 表示该时段临时不封顶），典型用途为凌晨压低主力渠道占比留存日上限、白天/晚高峰放开承接主力。
 - 旧键 `officeaceShareTarget` 默认映射至单提供商 `"officeace"` 的扁平结构。
 
 ### 3.3 睡眠轮班：`accountSleepShift`
@@ -147,7 +150,55 @@
 
 - **疲劳长休眠**：配置 `maxActiveSpanMinutes` 与 `fatigueRestMinutes` 后，单号连续活跃跨度达标即进入长休眠（±20% 抖动），并在 `kv.accountUsageRhythmState`（保留键）中每 60 秒节流持久化，发版重启不丢失休息/疲劳态。
 - **有界休息窗**：`hardCut: false` 时，`Resting` / `FatigueResting` 在 `softDrainGraceMinutes`（默认 `5` 分钟，上限不超过本轮休息时长的一半；设为 `0` 回退旧版）之后自动升格为硬切，防止长 Sticky 击穿休息窗。
-- **实时可观测性**：`GET /api/routing/scheduler` 返回体新增 `governance` 字段，展示各提供商当前 `eligible / awakeActive / dailyCap* / sleepHard / sleepSoft / sleepBreakdown / rhythmHard / rhythmSoft / rhythmBreakdown` 实时人数。
+- **实时可观测性**：`GET /api/routing/scheduler` 返回体新增 `governance` 字段，展示各提供商当前真实可转发母池 `eligible`（已剔除被限制器拦截、凭证失效与账号级冷却的空壳号，另在 `ineligibleExcluded` 单独展示剔除数）及 `awakeActive / dailyCap* / sleepHard / sleepSoft / sleepBreakdown / rhythmHard / rhythmSoft / rhythmBreakdown` 实时人数。
+
+### 3.5 规则化多渠道路由：`channelRouting`（与管理 API）
+
+支持按请求模型进行 `exact` > `prefix` > `glob`（`*`/`?`）> `default` 优先级匹配（同级按字面长度降序 → `priority` 升序 → 声明顺序决胜），并在 `llm-pool-scheduler` 内原生执行 **Tier 间严格主备 + 同 Tier 内两级 Smooth WRR 加权选路**（比例严格按配置 `weight` 分配，与各渠道账号数量解耦，且保留粘性会话直通）：
+
+```json
+{
+  "enabled": true,
+  "rules": [
+    {
+      "id": "glm-5-family",
+      "name": "GLM-5 系列优先 AutoClaw 与 CodeArts 7:3，OfficeAce 兜底",
+      "enabled": true,
+      "matchType": "prefix",
+      "pattern": "glm-5",
+      "priority": 10,
+      "ignoreLowCache": false,
+      "channels": [
+        { "provider": "autoclaw", "priority": 0, "weight": 70, "enabled": true },
+        { "provider": "codearts", "priority": 0, "weight": 30, "enabled": true },
+        { "provider": "officeace", "priority": 1, "weight": 100, "enabled": true }
+      ]
+    },
+    {
+      "id": "glm-5.4-exact",
+      "name": "GLM-5.4 优先 AutoClaw，兜底映射至 CodeArts glm-5.3",
+      "enabled": true,
+      "matchType": "exact",
+      "pattern": "glm-5.4",
+      "priority": 0,
+      "channels": [
+        { "provider": "autoclaw", "priority": 0, "weight": 100, "enabled": true },
+        { "provider": "codearts", "priority": 1, "weight": 100, "enabled": true, "upstreamModel": "glm-5.3" }
+      ]
+    }
+  ]
+}
+```
+
+- **未显式设置 `upstreamModel` 的渠道**会自动与目录可用集求交（例如前缀规则 `glm-5` 命中 `glm-5.4` 时会自动剔除不提供 `glm-5.4` 的 `codearts`，不会打空）。
+- **显式设置 `upstreamModel` 的渠道**允许跨目录改写模型名，且冷却键（`CooldownKeys`）与出站发送体（`SendBody::wire_model`）保持同源。
+- **管理与排障 API**：
+  - `GET /api/routing/channels`：查看当前生效配置、`revision` 与可用提供商清单。
+  - `PUT /api/routing/channels`：强校验并落盘 `kv.channelRouting`，立即刷新热缓存、重置 Smooth WRR 游标并默认清理受影响模型的旧粘性（可传 `"clearSticky": false` 保留）。
+  - `GET /api/routing/channels/resolve?model=glm-5.3`：无副作用预演某模型的命中来源（`channelRouting` / `routingProfile` / `global`）、生效 Tier/Weight、可用账号数与 `ChannelHealth` 状态。
+- **内置运维界面与管理 API**：
+  - 侧边栏统一入口「转发链路 → 路由」（原生模块 `desktop-tauri/ui/channel-routing.js` + `css/page-channel-routing.css`，零修改压缩包 `islands/ui.js`）按「配什么 → 靠谁扛 → 出了什么事」整合为三个互不重叠的视图：**路由编排**（一键按模型自动建规、主力/备用/兜底档位胶囊与权重滑块、每条承接渠道就地内嵌实时账号/IP/熔断态并可直达该供应商治理、以及「全局策略与默认兜底」直连 `GET/PUT /api/routing`，低频的错误处理/视觉/标题/压缩/虚拟组收敛在左下角按需链接）、**供给与 IP 池**（共享出口代理池批量粘贴导入/测速/Clash 同步与全局分摊 `POST /api/proxies/pool/distribute`，以及按供应商聚合的单页治理视图：该渠道 `providers[].proxy_groups` 出口分布 + 锁定该渠道的一键分摊 + 折叠四件套防封治理 `GET /api/governance` / `PUT /api/governance/{key}` 0ms 热生效）、**排障 & 回放**（实时 Dry-Run 试算、`Provider × Model` 熔断与缓存遥测探针、以及无缝内嵌的历史请求回放）。
+- **未命中规则时的回退**：自动按模型独立配置 `routingProfiles.models[model].providers` 的顺序在调度器内赋值 `priority_tier`（不再退回账号表全局优先级）；仅继承全局路由时沿用账号表全局顺序。
 
 ## 4. 生产库零停机迁移步骤
 
@@ -168,3 +219,15 @@
    ```sql
    DELETE FROM kv WHERE key IN ('officeaceDailyCap', 'officeaceShareTarget');
    ```
+
+## 5. New API 对外发布与分层同步（`kv.newApiSync`）
+
+- **定位**：零魔改 New API 官方镜像，通过标准管理 API（`/api/channel/`、`/api/option/`、`/api/status`）把 Agent2API 内部的号池/中转渠道按 Sub2API 风格的「品牌 × 分组」对外上架到 New API。
+- **凭据安全**：配置持久化在保留键 `kv.newApiSync`（不参与普通配置全量覆写、不进入云同步快照），`adminToken` 落库采用 `crypto::seal(..., SecretScope::Accounts)`（AES-256-GCM）加密，管理接口永不回传明文。
+- **同模型多定价分组隔离**：
+  - 每个发布档位自动绑定或创建一把仅放行该档位 `providers` 的专属受限网关 Key（`allowed_providers`），因此 New API 侧的 `claude-official` 与 `claude-budget` 均可暴露标准模型名而无需模型前缀改写，且受限 Key 天然无法访问 Agent2API 管理接口。
+  - `provider_loop.rs` 已修正 `KeyScope` 与全局 `channelRouting` 的交集语义：有交集时保留 `channelRouting` 的 Tier/SWRR 权重；无交集时回退至 `available ∩ KeyScope` 而不误报 404。
+- **非破坏式同步与旧渠道收敛**：
+  - 管理端点：`GET/PUT /api/new-api/config`、`POST /api/new-api/test`、`POST /api/new-api/diff`、`POST /api/new-api/apply`、`POST /api/new-api/channels/toggle`。
+  - `GroupRatio` 与 `UserUsableGroups` 仅对托管分组键做增量合并，自动保留 New API 既有外部渠道分组（例如视频/绘图专线）。
+  - 侧边栏入口「转发链路 → 对外发布」（`desktop-tauri/ui/new-api-sync.js` + `css/page-new-api-sync.css`）提供「品牌与分组 / 差异预览 & 同步 / 连接与旧渠道」三视图，支持对指向同一 Agent2API 的未托管旧渠道一键停用/恢复（不删除）。

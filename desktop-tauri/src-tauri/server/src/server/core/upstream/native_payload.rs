@@ -137,11 +137,15 @@ pub(super) fn prepare(
                 .and_then(crate::server::core::routing_groups::candidate_model)
                 .map(str::to_string)
         })
+        .or_else(|| ctx.routing.channel_upstream_model(provider).map(str::to_string))
         .unwrap_or_else(|| requested.to_string());
     if !wire_model.is_empty() {
         body["model"] = wire_model.clone().into();
     }
-    let actual_model = if ctx.routing.group.is_some() || ctx.direct_model.is_some() {
+    let actual_model = if ctx.routing.group.is_some()
+        || ctx.direct_model.is_some()
+        || ctx.routing.channel_upstream_model(provider).is_some()
+    {
         wire_model.clone()
     } else {
         crate::server::core::providers::custom::forward::cooldown_model(provider, &wire_model)

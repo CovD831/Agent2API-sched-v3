@@ -969,7 +969,8 @@ impl ServerState {
             return;
         }
         if let Some(db) = self.db().cloned() {
-            core::cloud_sync::auto_sync::spawn_worker(db);
+            core::cloud_sync::auto_sync::spawn_worker(db.clone());
+            core::new_api_sync::spawn_peak_scheduler(db);
         }
         // swap 保证重复调用（桌面壳重启后端时 start 可能被再次调用）只跑一轮。
         if self.startup_maintenance.swap(true, Ordering::SeqCst) {

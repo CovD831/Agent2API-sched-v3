@@ -111,6 +111,7 @@ pub mod maintenance;
 pub mod model_meta;
 pub mod model_rules;
 pub mod models;
+pub mod new_api_sync;
 /// 提供商插件宿主：子进程监管 + RPC 客户端 + 包安装。
 ///
 /// 这是「提供商实现外置到用户安装的插件包」那条路在网关侧的入口，见模块头。

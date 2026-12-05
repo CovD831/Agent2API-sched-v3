@@ -301,6 +301,10 @@ fn resolve_model_for(
         //（后者会让人去查模型管理页的启停，而真正要改的是 Key 的可用提供商）。
         if has_available_providers(state.store())
             && !advertised_manifest_contains(state.store(), &requested_model)
+            && !(!image_generation
+                && state
+                    .governance()
+                    .has_explicit_channel_alias(&requested_model, crate::server::logging::now_ms()))
         {
             let hint = suggest_advertised(state.store(), &requested_model, 5);
             let message = format!(

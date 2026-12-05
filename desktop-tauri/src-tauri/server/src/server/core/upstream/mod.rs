@@ -477,6 +477,10 @@ impl UpstreamService {
         sched_cleared.max(legacy_cleared)
     }
 
+    pub fn clear_channel_swrr(&self, model: Option<&str>) {
+        self.scheduler.inner.clear_swrr(model);
+    }
+
     /// 账号级活跃连接计数句柄（`api::accounts` 的 `/api/accounts/connections` 读它）。
     ///
     /// 返回克隆（内部 `Arc`）而不是引用：`ServerState` 的 handler 各持一份克隆，
@@ -566,6 +570,12 @@ impl UpstreamService {
                 )
             }).await??
         };
+        if routing.group.is_none() && !ignore_route && images.is_none() && !prompt_model.is_empty() {
+            routing.set_channel_rule(
+                self.governance
+                    .match_channel_route(&prompt_model, logging::now_ms()),
+            );
+        }
         let mut slot = self.begin_slot(&request.dedupe_key, cancel.as_ref()).await;
         // 账号级活跃连接计数：**本请求**的凭证，随选路改绑到实际使用的账号。
         // 建在这里（而不是选路处）是因为它必须活到响应体发完 —— 流式路径由

@@ -197,6 +197,7 @@ struct ChannelEntry {
     slow_demote_until_ms: i64,
 
     cache_samples: VecDeque<CacheSample>,
+    ever_observed_cached: bool,
     cache_abs_demoted: bool,
     cache_abs_demote_until_ms: i64,
     cache_rel_demoted: bool,
@@ -216,6 +217,7 @@ impl Default for ChannelEntry {
             slow_level: SlowDemoteLevel::None,
             slow_demote_until_ms: 0,
             cache_samples: VecDeque::new(),
+            ever_observed_cached: false,
             cache_abs_demoted: false,
             cache_abs_demote_until_ms: 0,
             cache_rel_demoted: false,
@@ -471,10 +473,19 @@ fn evict_if_full(map: &mut HashMap<(String, String), ChannelEntry>, now_ms: i64)
     }
 }
 
+#[derive(Default)]
+struct ChannelHealthState {
+    channels: HashMap<(String, String), ChannelEntry>,
+    /// Providers that have reported `cached_tokens > 0` at least once on any model.
+    /// Prevents permanent false-positive `LowCache` demotion on providers that never emit
+    /// cache-read telemetry in their upstream usage payload.
+    cache_telemetry_providers: HashSet<String>,
+}
+
 /// Thread-safe controller maintaining per-`(provider, model)` health, tail latency, and sticky cache.
 pub struct ChannelHealthController {
     config: Mutex<ChannelHealthConfig>,
-    channels: Mutex<HashMap<(String, String), ChannelEntry>>,
+    state: Mutex<ChannelHealthState>,
 }
 
 impl Default for ChannelHealthController {
@@ -487,7 +498,7 @@ impl ChannelHealthController {
     pub fn new(config: ChannelHealthConfig) -> Self {
         Self {
             config: Mutex::new(config),
-            channels: Mutex::new(HashMap::new()),
+            state: Mutex::new(ChannelHealthState::default()),
         }
     }
 
@@ -511,11 +522,16 @@ impl ChannelHealthController {
             return out;
         }
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ChannelHealthState {
+            channels: ref mut map,
+            cache_telemetry_providers: ref telemetry_provs,
+        } = *state;
 
         #[derive(Clone, Copy)]
         struct CacheEval {
             eligible: bool,
+            cache_capable: bool,
             samples: usize,
             sum_prompt: u64,
             pct: f64,
@@ -539,6 +555,7 @@ impl ChannelHealthController {
                     prov,
                     CacheEval {
                         eligible: false,
+                        cache_capable: false,
                         samples: 0,
                         sum_prompt: 0,
                         pct: 0.0,
@@ -551,8 +568,11 @@ impl ChannelHealthController {
             entry.refresh_idle_slow_and_cache(now_ms);
 
             let (samples, sum_prompt, pct) = entry.cache_stats();
+            let cache_capable =
+                entry.ever_observed_cached || telemetry_provs.contains(prov);
             let breaker_closed = matches!(entry.circuit, CircuitState::Closed);
             let is_healthy_sibling = breaker_closed
+                && cache_capable
                 && !matches!(entry.slow_level, SlowDemoteLevel::SevereSlow)
                 && samples >= cfg.cache_min_samples
                 && sum_prompt >= cfg.cache_min_prompt_sum
@@ -564,6 +584,7 @@ impl ChannelHealthController {
                 prov,
                 CacheEval {
                     eligible: breaker_closed,
+                    cache_capable,
                     samples,
                     sum_prompt,
                     pct,
@@ -609,7 +630,7 @@ impl ChannelHealthController {
                 out.insert(prov.to_string(), ChannelDisposition::Healthy);
                 continue;
             };
-            if !ce.eligible {
+            if !ce.eligible || !ce.cache_capable {
                 out.insert(prov.to_string(), ChannelDisposition::Healthy);
                 continue;
             }
@@ -661,8 +682,8 @@ impl ChannelHealthController {
             return false;
         };
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&key) else {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.channels.get_mut(&key) else {
             return false;
         };
         let lease_until = now_ms.saturating_add(cfg.half_open_probe_lease_ms.max(5_000));
@@ -692,8 +713,8 @@ impl ChannelHealthController {
         let Some(key) = normalize_key(provider, model) else {
             return;
         };
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(&key) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.channels.get_mut(&key) {
             if let CircuitState::HalfOpen {
                 ref mut probe_inflight_until_ms,
                 ..
@@ -709,8 +730,8 @@ impl ChannelHealthController {
         let Some(key) = normalize_key(provider, model) else {
             return false;
         };
-        let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get(&key) else {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.channels.get(&key) else {
             return false;
         };
         match entry.circuit {
@@ -725,8 +746,10 @@ impl ChannelHealthController {
     /// Returns per-`(provider, model)` EWMA TTFT in ms, if any samples were observed.
     pub fn model_ewma_ttft(&self, provider: &str, model: &str) -> Option<f64> {
         let key = normalize_key(provider, model)?;
-        let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&key)
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .channels
+            .get(&key)
             .map(|e| e.ewma_ttft_ms)
             .filter(|&ms| ms > 0.0 && ms.is_finite())
     }
@@ -738,8 +761,8 @@ impl ChannelHealthController {
             return (0, 0.0);
         };
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get(&key) else {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = state.channels.get(&key) else {
             return (0, 0.0);
         };
         let (_, fail_pct_60s, _, _, _, _) = entry.outage_stats(now_ms, &cfg);
@@ -757,11 +780,11 @@ impl ChannelHealthController {
     ) -> Option<ChannelTransition> {
         let key = normalize_key(provider, model)?;
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) {
-            evict_if_full(&mut map, now_ms);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.channels.contains_key(&key) {
+            evict_if_full(&mut state.channels, now_ms);
         }
-        let entry = map.entry(key.clone()).or_default();
+        let entry = state.channels.entry(key.clone()).or_default();
         entry.push_outcome(now_ms, false, node_id, &cfg);
 
         match entry.circuit {
@@ -852,16 +875,24 @@ impl ChannelHealthController {
     ) -> Option<ChannelTransition> {
         let key = normalize_key(provider, model)?;
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) {
-            evict_if_full(&mut map, now_ms);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cached_tokens > 0 {
+            state.cache_telemetry_providers.insert(key.0.clone());
         }
-        let entry = map.entry(key.clone()).or_default();
+        let provider_cache_capable = state.cache_telemetry_providers.contains(&key.0);
+        if !state.channels.contains_key(&key) {
+            evict_if_full(&mut state.channels, now_ms);
+        }
+        let entry = state.channels.entry(key.clone()).or_default();
+        if cached_tokens > 0 {
+            entry.ever_observed_cached = true;
+        }
+        let cache_capable = entry.ever_observed_cached || provider_cache_capable;
         entry.push_outcome(now_ms, true, node_id, &cfg);
         if let Some(ms) = ttft_ms.filter(|&v| v > 0) {
             entry.push_ttft(now_ms, ms, &cfg);
         }
-        if was_sticky_hit {
+        if was_sticky_hit && cache_capable {
             entry.push_cache(now_ms, prompt_tokens, cached_tokens, &cfg);
         }
 
@@ -984,13 +1015,18 @@ impl ChannelHealthController {
         };
 
         // 3. Evaluate absolute sticky-cache hysteresis (< 70% triggers LowCache, >= 80% recovers).
+        // Only armed when the provider has actually reported `cached_tokens > 0` at least once.
         let prev_abs_cache = entry.cache_abs_demoted;
-        let sample_is_low_cache = was_sticky_hit
+        let sample_is_low_cache = cache_capable
+            && was_sticky_hit
             && prompt_tokens >= cfg.cache_min_prompt_tokens
             && ((cached_tokens.min(prompt_tokens) as f64) * 100.0 / (prompt_tokens as f64))
                 < cfg.cache_demote_pct;
         let (cache_n, cache_prompt_sum, cache_pct) = entry.cache_stats();
-        if cache_n >= cfg.cache_min_samples && cache_prompt_sum >= cfg.cache_min_prompt_sum {
+        if cache_capable
+            && cache_n >= cfg.cache_min_samples
+            && cache_prompt_sum >= cfg.cache_min_prompt_sum
+        {
             if cache_pct < cfg.cache_demote_pct {
                 entry.cache_abs_demoted = true;
                 if !prev_abs_cache || sample_is_low_cache {
@@ -1047,22 +1083,27 @@ impl ChannelHealthController {
     /// Returns sorted live probe summaries across all tracked `(provider, model)` channels.
     pub fn probe_summaries(&self, now_ms: i64) -> Vec<ChannelHealthProbeSummary> {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut map = self.channels.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ChannelHealthState {
+            channels: ref mut map,
+            cache_telemetry_providers: ref telemetry_provs,
+        } = *state;
         let mut out = Vec::new();
         for ((provider, model), entry) in map.iter_mut() {
             entry.prune(now_ms, &cfg);
             entry.refresh_idle_slow_and_cache(now_ms);
-            let (state, open_until_ms, demote_until_ms) = entry.current_state_label(now_ms);
+            let (state_label, open_until_ms, demote_until_ms) = entry.current_state_label(now_ms);
             let (outage_n, outage_fail_pct, _, _, _, _) = entry.outage_stats(now_ms, &cfg);
             let (ttft_n, p90_ms, slow_15s_pct) = entry.ttft_stats(&cfg);
             let (cache_n, _, cache_pct) = entry.cache_stats();
-            if state == "healthy" && outage_n == 0 && ttft_n == 0 && cache_n == 0 {
+            let cache_observed = entry.ever_observed_cached || telemetry_provs.contains(provider);
+            if state_label == "healthy" && outage_n == 0 && ttft_n == 0 && cache_n == 0 {
                 continue;
             }
             out.push(ChannelHealthProbeSummary {
                 provider: provider.clone(),
                 model: model.clone(),
-                state: state.to_string(),
+                state: state_label.to_string(),
                 reason: entry.last_reason.clone(),
                 open_until_ms,
                 demote_until_ms,
@@ -1075,6 +1116,7 @@ impl ChannelHealthController {
                 slow_15s_pct: (slow_15s_pct * 10.0).round() / 10.0,
                 sticky_cache_samples_10m: cache_n,
                 sticky_cache_pct_10m: (cache_pct * 10.0).round() / 10.0,
+                cache_telemetry_observed: cache_observed,
             });
         }
         out.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.provider.cmp(&b.provider)));

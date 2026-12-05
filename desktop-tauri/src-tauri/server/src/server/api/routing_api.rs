@@ -192,33 +192,104 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
     if let Some(group) = model.as_deref().and_then(|model| config::routing_profiles().group_for_model(model).cloned()) {
         return super::routing_groups::group_queue(state, group);
     }
-    // 候选收窄：点名了模型 → 只留「清单里有它的家」（与转发同一张家清单，
-    // `route_for_forward`）；没点名 → 全部账号。与 session.rs 的 ★ 推算同一取材。
-    let providers: Vec<String> = match &model {
+    let now = crate::server::logging::now_ms();
+    let matched_channel_rule = model
+        .as_deref()
+        .and_then(|m| state.governance().match_channel_route(m, now));
+    // 候选收窄：点名了模型 → 若命中渠道路由规则则按规则展开（允许显式 upstreamModel 跨目录），
+    // 否则只留「清单里有它的家」（与转发同一张家清单，`route_for_forward`）；没点名 → 全部账号。
+    let catalog_providers: Vec<String> = match &model {
         Some(model) => router::route_for_forward(model),
         None => Vec::new(),
     };
-    let scoped: Vec<Value> = match model.as_deref() {
-        Some(_) => accounts.iter()
-            .filter(|account| providers.contains(&routing::provider_of(account).to_string()))
-            .cloned().collect(),
-        None => accounts.to_vec(),
+    let providers: Vec<String> = if let Some(rule) = matched_channel_rule.as_ref() {
+        let mut out = Vec::with_capacity(rule.channels.len());
+        for ch in &rule.channels {
+            let eligible = if ch.upstream_model.is_some() {
+                crate::server::core::account_store::store_view::account_visible(&ch.provider)
+                    && crate::server::core::custom_providers::get(&ch.provider).map_or_else(
+                        || crate::server::core::providers::adapter::adapter_by_id(&ch.provider).is_some(),
+                        |owner| owner.get("enabled") != Some(&Value::Bool(false)),
+                    )
+            } else {
+                catalog_providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&ch.provider))
+            };
+            if eligible && !out.iter().any(|p: &String| p.eq_ignore_ascii_case(&ch.provider)) {
+                out.push(ch.provider.clone());
+            }
+        }
+        out
+    } else {
+        catalog_providers
     };
-    let scoped = crate::server::core::routing_scope::apply_accounts(
-        &scoped, model.as_deref().unwrap_or(""),
-    );
+    let scoped: Vec<Value> = if let Some(rule) = matched_channel_rule.as_ref() {
+        let channel_rank: HashMap<&str, (i32, usize)> = rule
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| (ch.provider.as_str(), (ch.priority, idx)))
+            .collect();
+        let mut filtered: Vec<Value> = accounts
+            .iter()
+            .filter(|account| {
+                providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(routing::provider_of(account)))
+            })
+            .cloned()
+            .collect();
+        filtered.sort_by_key(|account| {
+            let prov = routing::provider_of(account);
+            let (tier, ch_idx) = channel_rank
+                .get(prov)
+                .copied()
+                .unwrap_or((i32::MAX, usize::MAX));
+            let prio = account
+                .get("priority")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MAX);
+            let added = account
+                .get("addedAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            (tier, ch_idx, prio, added)
+        });
+        for (index, account) in filtered.iter_mut().enumerate() {
+            if let Some(object) = account.as_object_mut() {
+                object.insert("routingPriority".to_string(), Value::from(index));
+            }
+        }
+        filtered
+    } else {
+        let base: Vec<Value> = match model.as_deref() {
+            Some(_) => accounts
+                .iter()
+                .filter(|account| providers.contains(&routing::provider_of(account).to_string()))
+                .cloned()
+                .collect(),
+            None => accounts.to_vec(),
+        };
+        crate::server::core::routing_scope::apply_accounts(&base, model.as_deref().unwrap_or(""))
+    };
     let routable: Vec<Value> = scoped.iter()
         .filter(|account| !crate::server::core::providers::readiness::gated(routing::provider_of(account)))
         .cloned().collect();
     let scoped = if routable.is_empty() { scoped } else { routable };
-    let now = crate::server::logging::now_ms();
     let counts: HashMap<String, usize> = state
         .upstream()
         .connections()
         .snapshot()
         .into_iter()
         .collect();
-    let keys = routing::CooldownKeys::new(model.as_deref().unwrap_or(""));
+    let keys = routing::CooldownKeys::with_overrides(
+        model.as_deref().unwrap_or(""),
+        matched_channel_rule
+            .as_ref()
+            .map(crate::server::core::governance::channel_routing::MatchedChannelRule::upstream_models_map)
+            .unwrap_or_default(),
+    );
     // 限制器软跳过与转发的选路同一判据（被拦的账号在面板上也是「跳过」，
     // 原因写明是限制器而不是限流 —— 两回事）
     let facts = crate::server::core::limiter::sources::facts();
@@ -273,6 +344,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         "model": model.clone().map(Value::String).unwrap_or(Value::Null),
         "modelKnown": model.as_ref().map(|_| !providers.is_empty()),
         "lastRequestModel": config::last_request_model_live(),
+        "channelRouting": matched_channel_rule,
         "pickedId": plan.ordered.first().map(|entry| entry.id.clone()).unwrap_or_default(),
         "ordered": plan.ordered.iter().map(entry_json).collect::<Vec<_>>(),
         "blocked": plan.blocked.iter().map(entry_json).collect::<Vec<_>>(),

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use llm_pool_scheduler::{
     AttemptFeedback, AttemptFeedbackKind, ConcurrencyLease, HostAction,
-    HysteresisLoadBalancePolicy, NodeDescriptor, QuotaBand, QuotaHysteresisConfig, RejectReason,
-    ScheduleRequest, Scheduler, SchedulerConfig,
+    HysteresisLoadBalancePolicy, NodeDescriptor, ProviderRouteSpec, QuotaBand,
+    QuotaHysteresisConfig, RejectReason, ScheduleRequest, Scheduler, SchedulerConfig,
 };
 use serde_json::{json, Value};
 
@@ -36,16 +36,38 @@ pub(crate) fn notify_global_quota_update(account_id: &str, remaining: Option<f64
     let Some(rem) = (if unlimited { Some(1_000_000.0) } else { remaining }) else {
         return;
     };
-    let Ok(mut list) = active_schedulers().lock() else {
-        return;
-    };
-    list.retain(|weak| {
-        let Some(sched) = weak.upgrade() else {
-            return false;
+    let live: Vec<Arc<GatewayScheduler>> = {
+        let Ok(mut list) = active_schedulers().lock() else {
+            return;
         };
-        sched.inner.update_quota(account_id, rem, None);
-        true
-    });
+        let mut out = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            let Some(sched) = weak.upgrade() else {
+                return false;
+            };
+            out.push(sched);
+            true
+        });
+        out
+    };
+    let now_ms = logging::now_ms();
+    for sched in live {
+        let acc = sched
+            .latest_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|snap| snap.by_id.get(account_id).cloned());
+        let effective_rem = if acc
+            .as_deref()
+            .is_some_and(|a| limiter::evaluate::blocked_single_detail(a, "", now_ms).is_some())
+        {
+            0.0
+        } else {
+            rem
+        };
+        sched.inner.update_quota(account_id, effective_rem, None);
+    }
 }
 
 pub(crate) fn notify_global_cooldown_cleared(account_id: &str, model: Option<&str>) {
@@ -114,6 +136,7 @@ pub(crate) struct GatewayScheduler {
     synced_catalog_gen: AtomicU64,
     last_sync_ms: AtomicI64,
     sync_lock: Mutex<()>,
+    latest_snapshot: Mutex<Option<Arc<crate::server::core::account_store::RoutingSnapshot>>>,
 }
 
 impl GatewayScheduler {
@@ -127,6 +150,7 @@ impl GatewayScheduler {
             synced_catalog_gen: AtomicU64::new(u64::MAX),
             last_sync_ms: AtomicI64::new(0),
             sync_lock: Mutex::new(()),
+            latest_snapshot: Mutex::new(None),
         });
         if let Ok(mut list) = active_schedulers().lock() {
             list.retain(|w| w.strong_count() > 0);
@@ -160,8 +184,14 @@ impl GatewayScheduler {
 
     fn rebuild_descriptors(&self, store: &AccountStore, rev: u64, gen: u64, now_ms: i64) {
         let snapshot = store.routing_snapshot();
+        *self
+            .latest_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&snapshot));
         let balance_facts = limiter::sources::snapshot_arcs();
         let usage_records_map = crate::server::core::usage_records::cached_snapshot();
+        let empty_counts = limiter::counter::Facts::new();
+        let mut lazy_counts: Option<limiter::counter::Facts> = None;
 
         // Derive provider priority tiers in O(N) without cloning JSON Values, matching `account_order::manual_groups`:
         // each provider's queue position is determined by the minimum `(priority, addedAt)` among its accounts.
@@ -239,7 +269,20 @@ impl GatewayScheduler {
             let proxy_group = extract_proxy_group(proxy_acc);
             let priority_tier = provider_rank.get(provider).copied().unwrap_or(0);
 
-            let (rem_quota, total_quota, quota_cfg) = extract_quota_params(provider, id, acc, &balance_facts);
+            let (mut rem_quota, total_quota, quota_cfg) = extract_quota_params(provider, id, acc, &balance_facts);
+            if enabled
+                && has_creds
+                && limiter::evaluate::blocked_with_lazy_counts(
+                    acc,
+                    "",
+                    &balance_facts,
+                    &empty_counts,
+                    &mut lazy_counts,
+                    now_ms,
+                )
+            {
+                rem_quota = Some(0.0);
+            }
 
             descriptors.push(NodeDescriptor {
                 id: id.to_string(),
@@ -455,13 +498,16 @@ fn try_select_fast_inner(
     service.scheduler.ensure_synced(&service.store, now);
     let snapshot = service.store.routing_snapshot();
 
-    // Filter providers by profile scope + local readiness gate (unless all providers are gated)
+    // Filter providers by profile scope + local readiness gate (unless all providers are gated).
+    // When a `channelRouting` rule matched, the rule's enabled channels already define the
+    // authoritative provider scope (do not let a stale `RoutingProfile` silently strip them).
     let profile = request_routing.profile.as_deref();
+    let has_channel_rule = request_routing.channel_rule.is_some();
     let scoped_providers: Vec<&str> = providers
         .iter()
         .copied()
         .filter(|p| snapshot.by_provider.get(*p).is_some_and(|list| !list.is_empty()))
-        .filter(|p| profile.is_none_or(|prof| prof.includes_provider(p)))
+        .filter(|p| has_channel_rule || profile.is_none_or(|prof| prof.includes_provider(p)))
         .collect();
 
     if scoped_providers.is_empty() {
@@ -534,14 +580,27 @@ fn try_select_fast_inner(
     let mut daily_all = daily_hard.clone();
     daily_all.extend(daily_soft.iter().cloned());
 
+    let (raccoon_hard, raccoon_soft) = service
+        .governance
+        .partition_restriction_account_ids(&snapshot, &active_providers, now);
+
+    // Match legacy `rotate.rs` scoping: exclude daily-capped, hard-restricted, and per-model
+    // excluded accounts from `SleepShift` / `UsageRhythm` eligible denominators (alongside the
+    // globally unroutable limiter/dead/cooldown set merged inside `GovernanceEngine`).
+    let mut gov_base_excluded = daily_all.clone();
+    gov_base_excluded.extend(raccoon_hard.iter().cloned());
+    if let Some(model_excluded) = request_routing.excluded_set.as_deref() {
+        gov_base_excluded.extend(model_excluded.iter().cloned());
+    }
+
     let (sleep_hard, sleep_soft) = service.governance.partition_sleep_for_providers(
         &snapshot,
         &active_providers,
-        &daily_all,
+        &gov_base_excluded,
         now,
     );
     let (rhythm_hard, rhythm_soft) = if service.governance.is_rhythm_active(now) {
-        let mut rhythm_base = daily_all.clone();
+        let mut rhythm_base = gov_base_excluded;
         rhythm_base.extend(sleep_hard.iter().cloned());
         rhythm_base.extend(sleep_soft.iter().cloned());
         service.governance.partition_rhythm_for_providers(
@@ -556,9 +615,6 @@ fn try_select_fast_inner(
             std::collections::HashSet::new(),
         )
     };
-    let (raccoon_hard, raccoon_soft) = service
-        .governance
-        .partition_restriction_account_ids(&snapshot, &active_providers, now);
     let rate_capped = service
         .governance
         .rate_capped_account_ids_for_providers(&snapshot, &active_providers, now);
@@ -616,6 +672,45 @@ fn try_select_fast_inner(
         Some(soft)
     };
 
+    // Build per-request `(provider, priority_tier, weight)` directives so `llm-pool-scheduler`
+    // honors either:
+    //   1) matched `channelRouting` rule (priority tier waterfall + intra-tier Smooth WRR), or
+    //   2) per-model `RoutingProfile.providers` ordering (fixes per-model priority being ignored
+    //      by static global `NodeDescriptor.priority_tier`).
+    // Global inherited routes (`channel_rule.is_none() && scope.is_empty()`) pass `None` and keep
+    // exact global `provider_rank` ordering.
+    let route_specs: Option<Vec<ProviderRouteSpec<'_>>> =
+        if let Some(rule) = request_routing.channel_rule.as_deref() {
+            let specs: Vec<ProviderRouteSpec<'_>> = active_providers
+                .iter()
+                .filter_map(|&prov| {
+                    let ch = rule.channel_for(prov)?;
+                    Some(ProviderRouteSpec {
+                        provider: prov,
+                        priority_tier: ch.priority,
+                        weight: ch.weight,
+                        ignore_low_cache: ch.ignore_low_cache,
+                    })
+                })
+                .collect();
+            (!specs.is_empty()).then_some(specs)
+        } else if !request_routing.scope.is_empty() {
+            Some(
+                active_providers
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &prov)| ProviderRouteSpec {
+                        provider: prov,
+                        priority_tier: idx as i32,
+                        weight: 100,
+                        ignore_low_cache: false,
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
     let mut local_excluded: Vec<String> = tried_ids.to_vec();
 
     // Up to 32 microsecond re-picks if a sampled candidate hits a custom user limiter rule or persistent rateLimits JSON
@@ -635,7 +730,13 @@ fn try_select_fast_inner(
             now_ms: now,
         };
 
-        match service.scheduler.inner.schedule(&req) {
+        // Pass `commit_rr = false` inside the validation loop so rejected accounts or read-only
+        // failover peeks never skew Smooth-WRR weights; commit once below after all checks pass.
+        match service
+            .scheduler
+            .inner
+            .schedule_with_routes(&req, route_specs.as_deref(), false)
+        {
             Ok((decision, mut lease)) => {
                 let Some(pub_acc) = snapshot.by_id.get(&decision.node_id) else {
                     lease.release();
@@ -736,6 +837,9 @@ fn try_select_fast_inner(
                     continue;
                 };
 
+                if let Some(swrr_commit) = decision.swrr_commit.as_ref() {
+                    service.scheduler.inner.commit_swrr(swrr_commit);
+                }
                 service
                     .governance
                     .note_dispatch(&decision.provider, &decision.node_id, now);
@@ -754,6 +858,9 @@ fn try_select_fast_inner(
                         "engine": "llm-pool-scheduler",
                         "slot": decision.telemetry.picked_slot,
                         "priorityTier": decision.telemetry.priority_tier,
+                        "channelWeight": decision.telemetry.channel_weight,
+                        "channelRuleId": request_routing.channel_rule.as_deref().map(|r| r.rule_id.as_str()),
+                        "channelRuleName": request_routing.channel_rule.as_deref().map(|r| r.rule_name.as_str()),
                         "stickyRequested": decision.telemetry.sticky_requested,
                         "stickyHit": decision.telemetry.sticky_hit,
                         "stickyMigrated": decision.telemetry.sticky_migrated,
@@ -1224,54 +1331,11 @@ pub(crate) fn quota_error_scope(status: i32, msg: &str) -> Option<QuotaScope> {
 }
 
 pub(super) fn is_dead_account_error(status: i32, msg: &str) -> bool {
-    if status == 418
-        || msg.contains("CloudWAF")
-        || msg.contains("cloudwaf")
-        || msg.contains("HTTP 418")
-    {
-        return false;
-    }
-    if msg.contains("\"credentialScope\":\"model\"") || msg.contains("\"credentialScope\": \"model\"") {
-        return false;
-    }
-    const DEAD_MARKERS: &[&str] = &[
-        "账号已被停用",
-        "账户已被封禁",
-        "账号已注销",
-        "登录已失效",
-        "登录态已失效",
-        "临时凭据已到期",
-        "需重新登录",
-        "codearts_access_expired",
-        "缺少原授权材料",
-        "缺少 public_key_jwk",
-        "refresh token has been used",
-        "STS5.1806",
-        "refresh token is invalid",
-        "invalid_grant",
-        "authorization_verify_error",
-        "TM.00001005",
-        "Account banned",
-    ];
-    if DEAD_MARKERS.iter().any(|m| msg.contains(m)) {
-        return true;
-    }
-    status == 401
-        && (msg.contains("请重新登录")
-            || msg.contains("需重新登录")
-            || msg.contains("临时凭据已到期")
-            || msg.contains("Token 无效")
-            || msg.contains("续期失败"))
+    crate::server::core::usage_records::is_dead_account_error(status, msg)
 }
 
 fn usage_record_is_dead(rec: &crate::server::core::usage_records::UsageRecord) -> bool {
-    if rec.code.as_deref() == Some("officeace_refresh_uncertain") {
-        return false;
-    }
-    if rec.code.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("codearts_access_expired")) {
-        return true;
-    }
-    rec.error.as_deref().is_some_and(|err| is_dead_account_error(401, err))
+    crate::server::core::usage_records::record_is_dead(rec)
 }
 
 /// Callback invoked from `record_persist::persist` when an entire request (including SSE stream) finishes.
@@ -1671,6 +1735,18 @@ mod tests {
             401,
             "CodeArts 续期失败（HTTP 418）：<html>CloudWAF</html>"
         ));
+        assert!(is_dead_account_error(
+            401,
+            "上游返回 401：[redacted]；自动续期也失败：小浣熊 IAM 登录方式"
+        ));
+        assert!(is_dead_account_error(
+            401,
+            "小浣熊 IAM 登录态无效或已过期，请重新网页登录；不能使用旧刷新接口续期"
+        ));
+        assert!(!is_dead_account_error(
+            401,
+            "{\"code\":1009,\"credentialScope\":\"model\",\"message\":\"APIG.1009\"}"
+        ));
     }
 
     #[test]
@@ -1800,6 +1876,99 @@ mod tests {
                 assert!(!matches!(act_waf, HostAction::QuarantineAccount { .. }));
                 assert!(!store.needs_relogin(id_waf));
                 assert_eq!(codearts_counts(), (0, 2, 1));
+            },
+        );
+    }
+
+    #[test]
+    fn limiter_blocked_accounts_sync_to_exhausted_and_recover_on_balance_refresh() {
+        use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+        use crate::server::core::account_store::AccountStore;
+        use crate::server::core::auth::AuthService;
+        use crate::server::core::limiter;
+        use crate::server::core::upstream::UpstreamService;
+        use crate::server::db::Db;
+        use serde_json::json;
+
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::limiter_blocked_accounts_sync_to_exhausted_and_recover_on_balance_refresh"
+            ),
+            || {
+                let _vis = TestVisibleProvidersGuard::allow(&["raccoon"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("sched-limiter-exhausted.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+
+                let mut ids = Vec::new();
+                for name in ["rc-low", "rc-high"] {
+                    let id = store
+                        .plugin_upsert_account(
+                            name,
+                            "raccoon",
+                            name,
+                            &json!({ "uid": name, "accessToken": format!("at-{name}") }),
+                            &json!({}),
+                            false,
+                        )
+                        .unwrap()["id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    store
+                        .update_account(
+                            &id,
+                            &json!({
+                                "limiterGroups": [{
+                                    "enabled": true,
+                                    "action": "skip",
+                                    "target": "account",
+                                    "conditions": [{
+                                        "join": "or",
+                                        "sourceId": "account",
+                                        "source": null,
+                                        "models": [],
+                                        "metric": "remaining",
+                                        "comparison": "lt",
+                                        "threshold": 150.0
+                                    }]
+                                }]
+                            }),
+                        )
+                        .unwrap();
+                    ids.push(id);
+                }
+                let (id_low, id_high) = (&ids[0], &ids[1]);
+                limiter::sources::note(id_low, &json!({ "totalLeft": 99.0 }), "");
+                limiter::sources::note(id_high, &json!({ "totalLeft": 500.0 }), "");
+
+                let service =
+                    UpstreamService::new(store.clone(), AuthService::for_store(store.clone()));
+                let bands = || {
+                    let sum = service
+                        .scheduler
+                        .inner
+                        .probe_summary(crate::server::logging::now_ms());
+                    let prov = sum
+                        .providers
+                        .iter()
+                        .find(|p| p.provider == "raccoon")
+                        .unwrap();
+                    (prov.band_full, prov.band_exhausted)
+                };
+
+                // Initial sync: 99 < 150 limiter threshold must land in Exhausted, 500 in Full.
+                let _ = service.scheduler_probe(crate::server::logging::now_ms());
+                assert_eq!(bands(), (1, 1));
+
+                // Subsequent balance refresh still below threshold (95 < 150) must NOT bounce out of Exhausted.
+                limiter::sources::note(id_low, &json!({ "totalLeft": 95.0 }), "");
+                assert_eq!(bands(), (1, 1));
+
+                // Once balance recovers above threshold (250 >= 150), node recovers immediately without waiting for resync.
+                limiter::sources::note(id_low, &json!({ "totalLeft": 250.0 }), "");
+                assert_eq!(bands(), (2, 0));
             },
         );
     }

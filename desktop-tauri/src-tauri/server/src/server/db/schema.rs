@@ -215,6 +215,9 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 由治理引擎按短 TTL 从 kv 表热读取；配置全量写回不得清掉。
     "providerShareTarget",
     "officeaceShareTarget",
+    // 规则化多渠道路由（core::governance::channel_routing）：按模型 exact/prefix/glob/default
+    // 匹配优先级档位、同级权重与可选上游模型重写；由治理引擎热读取，配置全量写回不得清掉。
+    "channelRouting",
     // 确定性队列作息轮班门控（core::governance::sleep_shift）：按短 TTL 热读取，
     // 配置全量写回不得清掉。
     "accountSleepShift",
@@ -224,6 +227,9 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 使用节律控制器运行态快照（core::governance::usage_rhythm）：重启恢复疲劳/休息窗状态，
     // 属于内部运行态，配置全量写回不得清掉。
     "accountUsageRhythmState",
+    // Agent2API → New API 对外发布与分层同步配置（core::new_api_sync）：
+    // 含远端管理令牌密文信封与绑定渠道状态，不得随普通配置保存被清空，也不得上传云同步。
+    "newApiSync",
     // 限流事件台账保留天数（core::limiter::counter 读取，默认 14 天）。
     "limiterEventRetentionDays",
     // 冷详情表独立保留小时数（request_stats 读取，默认 0 关闭）。

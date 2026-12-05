@@ -125,7 +125,10 @@ async fn attempt_custom(
         }
         None => send_body(ctx, &provider_id, target.account.as_ref(), degraded).await,
     };
-    let wire_model = if ctx.routing.group.is_some() || ctx.direct_model.is_some() {
+    let wire_model = if ctx.routing.group.is_some()
+        || ctx.direct_model.is_some()
+        || ctx.routing.channel_upstream_model(&provider_id).is_some()
+    {
         send.wire_model.clone()
     } else {
         custom_forward::cooldown_model(&provider_id, &model_of(ctx.body))

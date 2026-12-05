@@ -80,6 +80,16 @@ impl KeyScope {
         }
     }
 
+    /// 构造仅按提供商白名单限定的作用域（供发布档位计算实时模型目录复用）。
+    pub fn from_providers(providers: &[String]) -> Self {
+        Self {
+            allowed_providers: normalize(providers),
+            allowed_models: HashSet::new(),
+            account_id: None,
+            require_account: false,
+        }
+    }
+
     pub fn for_test_provider(&self, provider: &str) -> Option<Self> {
         if !self.allows_provider(provider) {
             return None;

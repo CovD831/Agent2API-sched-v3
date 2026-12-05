@@ -294,7 +294,7 @@ fn apply_account_health_cooldowns(service: &UpstreamService) {
 
 pub(super) async fn forward_with_providers(
     service: &UpstreamService,
-    ctx: ProviderContext<'_>,
+    mut ctx: ProviderContext<'_>,
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
@@ -328,6 +328,19 @@ pub(super) async fn forward_with_providers(
     } else if let Some(operation) = ctx.images {
         ctx.routing
             .providers(crate::server::core::providers::images::operation_providers(&model, operation))
+    } else if ctx.routing.channel_rule.is_some() {
+        let available = crate::server::core::providers::catalog::forwarding_providers(&model);
+        let rule_candidates = ctx.routing.channel_providers(&available);
+        let (resolved, bypassed_rule) = resolve_channel_rule_with_key_scope(
+            rule_candidates,
+            available,
+            ctx.key_scope,
+            |scoped| ctx.routing.providers(scoped),
+        );
+        if bypassed_rule {
+            ctx.routing.channel_rule = None;
+        }
+        resolved
     } else {
         let available = crate::server::core::providers::catalog::forwarding_providers(&model);
         let available = if !ctx.compact_routed
@@ -367,6 +380,16 @@ pub(super) async fn forward_with_providers(
                 "此路由组没有参与成员，请在路由页加入模型；未回退全局或默认提供商",
             )
             .with_code("route_empty"));
+        }
+        if let Some(rule) = ctx.routing.channel_rule.as_deref() {
+            return Err(GatewayError::with_status(
+                503,
+                format!(
+                    "模型 {model} 命中渠道路由规则「{}」，但规则内没有当前可承载该模型的提供商；请检查规则配置或模型映射",
+                    if rule.rule_name.is_empty() { &rule.rule_id } else { &rule.rule_name }
+                ),
+            )
+            .with_code("channel_route_empty"));
         }
         if crate::server::core::providers::catalog::model_blocked_everywhere(&model) {
             return Err(GatewayError::with_status(
@@ -414,6 +437,41 @@ pub(super) async fn forward_with_providers(
         attempt_queue(service, &ctx, &provider_ids, slot, connections),
     )
     .await
+}
+
+/// 当网关 Key 显式限定了 `allowed_providers`（例如 New API 不同定价分组各自绑定专属 Key）时：
+/// - 若命中的全局 `channelRouting` 规则与 Key 的白名单有交集，返回交集并保留规则的 Tier/SWRR 权重；
+/// - 若全局 `channelRouting` 规则完全不包含该 Key 指定的提供商，但这些提供商本身能承载当前模型，
+///   则绕过不重叠的全局规则并回退到 `available ∩ KeyScope`（同时返回 `bypassed_rule = true`
+///   让调用方清除 `channel_rule`），避免同一模型在不同定价分组下误报 404。
+fn resolve_channel_rule_with_key_scope<F>(
+    rule_candidates: Vec<String>,
+    available: Vec<String>,
+    scope: Option<&crate::server::core::key_scope::KeyScope>,
+    fallback_order: F,
+) -> (Vec<String>, bool)
+where
+    F: FnOnce(Vec<String>) -> Vec<String>,
+{
+    let Some(scope) = scope.filter(|scope| scope.restricts_providers()) else {
+        return (rule_candidates, false);
+    };
+    let overlap: Vec<String> = rule_candidates
+        .iter()
+        .filter(|id| scope.allows_provider(id))
+        .cloned()
+        .collect();
+    if !overlap.is_empty() {
+        return (overlap, false);
+    }
+    let scoped_available: Vec<String> = available
+        .into_iter()
+        .filter(|id| scope.allows_provider(id))
+        .collect();
+    if !scoped_available.is_empty() {
+        return (fallback_order(scoped_available), true);
+    }
+    (rule_candidates, false)
 }
 
 /// 按网关 Key 的**可用提供商**白名单过滤候选链。
@@ -502,7 +560,10 @@ async fn attempt_queue<'a>(
         model.clone()
     };
     let cooldown_model = model.clone();
-    let cooldown_keys = rotate::CooldownKeys::new(&cooldown_model);
+    let cooldown_keys = rotate::CooldownKeys::with_overrides(
+        &cooldown_model,
+        ctx.routing.channel_upstream_overrides(),
+    );
     let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, ctx.body);
     let sticky_generation = service.route.sticky_generation();
     let sticky_source = super::route_state::RouteState::conversation_source(ctx.client_headers, ctx.body);
@@ -869,4 +930,48 @@ pub(super) fn limit_model_label(requested: &str, wire: &str) -> String {
         return wire.to_string();
     }
     format!("{requested} → {wire}")
+}
+
+#[cfg(test)]
+mod key_scope_channel_rule_tests {
+    use super::resolve_channel_rule_with_key_scope;
+    use crate::server::core::key_scope::KeyScope;
+
+    #[test]
+    fn scoped_key_keeps_channel_rule_overlap() {
+        let scope = KeyScope::provider_only("custom-budget");
+        let (resolved, bypassed) = resolve_channel_rule_with_key_scope(
+            vec!["custom-official".into(), "custom-budget".into()],
+            vec!["custom-official".into(), "custom-budget".into()],
+            Some(&scope),
+            |v| v,
+        );
+        assert!(!bypassed);
+        assert_eq!(resolved, vec!["custom-budget"]);
+    }
+
+    #[test]
+    fn scoped_key_bypasses_disjoint_channel_rule_when_provider_supports_model() {
+        let scope = KeyScope::provider_only("custom-budget");
+        let (resolved, bypassed) = resolve_channel_rule_with_key_scope(
+            vec!["custom-official".into()],
+            vec!["custom-official".into(), "custom-budget".into()],
+            Some(&scope),
+            |v| v,
+        );
+        assert!(bypassed);
+        assert_eq!(resolved, vec!["custom-budget"]);
+    }
+
+    #[test]
+    fn unscoped_key_preserves_channel_rule_candidates() {
+        let (resolved, bypassed) = resolve_channel_rule_with_key_scope(
+            vec!["custom-official".into()],
+            vec!["custom-official".into(), "custom-budget".into()],
+            None,
+            |v| v,
+        );
+        assert!(!bypassed);
+        assert_eq!(resolved, vec!["custom-official"]);
+    }
 }

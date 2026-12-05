@@ -1,7 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use serde_json::{json, Value};
-use crate::server::{config, core::{account_order, routing, routing_groups::{self, GroupProjection, RequestNeeds}}};
+use crate::server::{
+    config,
+    core::{
+        account_order,
+        governance::channel_routing::MatchedChannelRule,
+        routing,
+        routing_groups::{self, GroupProjection, RequestNeeds},
+    },
+};
 
 pub(crate) struct ProjectedRoute {
     pub profile: Option<Arc<config::RoutingProfile>>,
@@ -29,6 +37,7 @@ pub(crate) struct RequestRouting {
     pub captured_at: i64,
     pub group: Option<config::RoutingGroup>,
     pub group_projection: GroupProjection,
+    pub channel_rule: Option<Arc<MatchedChannelRule>>,
     positions: Arc<HashMap<String, usize>>,
     account_id: Option<String>,
     require_account: bool,
@@ -68,6 +77,7 @@ impl RequestRouting {
             strict_vision: false,
             vision_model: None,
             group_projection: Default::default(),
+            channel_rule: None,
             positions: hit.positions.clone(),
             request_body_bytes: 0,
             payload_size_fallback: false,
@@ -203,6 +213,7 @@ impl RequestRouting {
             strict_vision: false,
             vision_model: None,
             group_projection: Default::default(),
+            channel_rule: None,
             positions,
             request_body_bytes: 0,
             payload_size_fallback: false,
@@ -277,6 +288,50 @@ impl RequestRouting {
         Ok(routing)
     }
 
+    pub fn set_channel_rule(&mut self, rule: Option<MatchedChannelRule>) {
+        self.channel_rule = rule.map(Arc::new);
+    }
+
+    pub fn channel_upstream_model(&self, provider: &str) -> Option<&str> {
+        self.channel_rule
+            .as_deref()
+            .and_then(|rule| rule.upstream_model_for(provider))
+    }
+
+    pub fn channel_upstream_overrides(&self) -> HashMap<String, String> {
+        self.channel_rule
+            .as_deref()
+            .map(MatchedChannelRule::upstream_models_map)
+            .unwrap_or_default()
+    }
+
+    /// Resolves candidate providers ordered by the matched `channelRouting` rule.
+    ///
+    /// - Channels WITHOUT an explicit `upstreamModel` only join if `catalog_available` confirms
+    ///   that provider serves the requested model (prevents prefix rules like `glm-5` from routing
+    ///   `glm-5.4` to providers that only carry `glm-5.3`).
+    /// - Channels WITH an explicit `upstreamModel` join whenever the provider is active (built-in /
+    ///   plugin adapter or enabled custom provider), allowing Sub2API-style model rewrites.
+    pub fn channel_providers(&self, catalog_available: &[String]) -> Vec<String> {
+        let Some(rule) = self.channel_rule.as_deref() else {
+            return self.providers(catalog_available.to_vec());
+        };
+        let mut ordered = Vec::with_capacity(rule.channels.len());
+        for ch in &rule.channels {
+            let eligible = if ch.upstream_model.is_some() {
+                provider_is_active(&ch.provider)
+            } else {
+                catalog_available
+                    .iter()
+                    .any(|avail| avail.eq_ignore_ascii_case(&ch.provider))
+            };
+            if eligible && !ordered.iter().any(|p: &String| p.eq_ignore_ascii_case(&ch.provider)) {
+                ordered.push(ch.provider.clone());
+            }
+        }
+        ordered
+    }
+
     pub fn providers(&self, available: Vec<String>) -> Vec<String> {
         if let Some(group) = &self.group { return group.profile().providers; }
         let Some(profile) = &self.profile else { return available };
@@ -306,6 +361,51 @@ impl RequestRouting {
                 for key in ["routingCandidateId", "routingMemberId", "routingModel", "routingPriority"] { current[key] = candidate[key].clone(); }
                 Some(current)
             }).collect();
+        }
+        if let Some(rule) = self.channel_rule.as_deref() {
+            let channel_rank: HashMap<&str, (i32, usize)> = rule
+                .channels
+                .iter()
+                .enumerate()
+                .map(|(idx, ch)| (ch.provider.as_str(), (ch.priority, idx)))
+                .collect();
+            let mut accounts: Vec<_> = accounts
+                .into_iter()
+                .filter(|account| {
+                    channel_rank.contains_key(routing::provider_of(account))
+                        && !self
+                            .excluded_set
+                            .as_deref()
+                            .is_some_and(|set| {
+                                routing::account_id(account).is_some_and(|id| set.contains(id))
+                            })
+                })
+                .collect();
+            accounts.sort_by_key(|account| {
+                let prov = routing::provider_of(account);
+                let (tier, ch_idx) = channel_rank
+                    .get(prov)
+                    .copied()
+                    .unwrap_or((i32::MAX, usize::MAX));
+                let pos = routing::account_id(account)
+                    .and_then(|id| self.positions.get(id))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let prio = account
+                    .get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX);
+                (tier, ch_idx, pos, prio)
+            });
+            for (index, account) in accounts.iter_mut().enumerate() {
+                if let Some(object) = account.as_object_mut() {
+                    object.insert("routingPriority".to_string(), index.into());
+                    if let Some(model) = &self.vision_model {
+                        object.insert("routingModel".into(), model.clone().into());
+                    }
+                }
+            }
+            return accounts;
         }
         let mut accounts: Vec<_> = accounts.into_iter().filter(|account| routing::account_id(account)
             .is_some_and(|id| self.positions.contains_key(id))).collect();
@@ -364,7 +464,7 @@ impl RequestRouting {
         let mut accounts: Vec<_> = self.positions.iter().map(|(id, position)| (id, position)).collect();
         accounts.sort_by_key(|(id, _)| *id);
         let candidates: Vec<_> = self.group_projection.accounts.iter().map(|account| routing_groups::attempt_key(account)).collect();
-        json!({ "scope": self.scope, "accounts": accounts, "group": self.group, "candidates": candidates,
+        json!({ "scope": self.scope, "accounts": accounts, "group": self.group, "channelRule": self.channel_rule.as_deref(), "candidates": candidates,
             "account": self.account_id, "requireAccount": self.require_account }).to_string()
     }
 
@@ -375,11 +475,20 @@ impl RequestRouting {
             "providerCount": self.profile.as_ref().map(|profile| profile.providers.len()),
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },
             "groupId": self.group.as_ref().map(|group| &group.id), "groupName": self.group.as_ref().map(|group| &group.name),
+            "channelRule": self.channel_rule.as_deref(),
             "members": self.group.as_ref().map(|group| group.members.iter().map(|member| json!({
                 "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,
                 "accountCount": member.accounts.len(),
             })).collect::<Vec<_>>()) })
     }
+}
+
+fn provider_is_active(provider: &str) -> bool {
+    crate::server::core::account_store::store_view::account_visible(provider)
+        && crate::server::core::custom_providers::get(provider).map_or_else(
+            || crate::server::core::providers::adapter::adapter_by_id(provider).is_some(),
+            |owner| owner.get("enabled") != Some(&Value::Bool(false)),
+        )
 }
 
 #[cfg(test)]

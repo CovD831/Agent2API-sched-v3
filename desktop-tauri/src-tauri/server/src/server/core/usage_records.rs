@@ -195,6 +195,74 @@ pub(crate) fn cached_snapshot() -> Arc<HashMap<String, Arc<UsageRecord>>> {
     cache::snapshot()
 }
 
+pub(crate) fn cache_generation() -> u64 {
+    let db_rev = database().map(|db| db.usage_revision()).unwrap_or(0);
+    let q_gen = crate::server::db::query_cache_generation();
+    cache::generation() ^ db_rev.rotate_left(17) ^ q_gen.rotate_left(33)
+}
+
+/// Shared dead-credential classifier used by both scheduler quarantine and governance pool eligibility.
+pub(crate) fn is_dead_account_error(status: i32, msg: &str) -> bool {
+    if status == 418
+        || msg.contains("CloudWAF")
+        || msg.contains("cloudwaf")
+        || msg.contains("HTTP 418")
+    {
+        return false;
+    }
+    if msg.contains("\"credentialScope\":\"model\"") || msg.contains("\"credentialScope\": \"model\"") {
+        return false;
+    }
+    const DEAD_MARKERS: &[&str] = &[
+        "账号已被停用",
+        "账户已被封禁",
+        "账号已注销",
+        "登录已失效",
+        "登录态已失效",
+        "登录态无效或已过期",
+        "临时凭据已到期",
+        "需重新登录",
+        "请重新网页登录",
+        "codearts_access_expired",
+        "缺少原授权材料",
+        "缺少 public_key_jwk",
+        "refresh token has been used",
+        "STS5.1806",
+        "refresh token is invalid",
+        "invalid_grant",
+        "authorization_verify_error",
+        "TM.00001005",
+        "Account banned",
+    ];
+    if DEAD_MARKERS.iter().any(|m| msg.contains(m)) {
+        return true;
+    }
+    status == 401
+        && (msg.contains("请重新登录")
+            || msg.contains("需重新登录")
+            || msg.contains("临时凭据已到期")
+            || msg.contains("Token 无效")
+            || msg.contains("续期失败")
+            || msg.contains("自动续期也失败"))
+}
+
+/// Whether the latest `account_usage_records` entry proves this account's credentials are dead.
+pub(crate) fn record_is_dead(rec: &UsageRecord) -> bool {
+    if rec.code.as_deref() == Some("officeace_refresh_uncertain") {
+        return false;
+    }
+    if rec
+        .code
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("codearts_access_expired"))
+    {
+        return true;
+    }
+    rec.error
+        .as_deref()
+        .is_some_and(|err| is_dead_account_error(401, err))
+}
+
 /// 选路用的余额事实快照（内存查表，调用方克隆一份小 Map）。
 pub fn balance_facts() -> HashMap<String, BalanceFact> {
     facts_slot()

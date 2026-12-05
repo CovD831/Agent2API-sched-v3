@@ -99,6 +99,8 @@ pub mod config_api;
 // WorkBuddy 成长任务（查询 / 执行 / 开学季 / 猫猫旅行）：从参考项目
 // workbuddy2api 的 task_runner.py 移植，见该文件模块头
 pub mod growth;
+pub mod governance_api;
+pub mod new_api_sync;
 // 猫猫旅行的**定时排程**管理接口（开关 / 时刻 / 立即巡检）：
 // 调度体在 `core::growth_scheduler`，这里只是管理面
 pub mod growth_schedule;
@@ -183,8 +185,9 @@ pub mod role_compat;
 // /api/developer-role-compat 同形的单开关端点，实施点在
 // `core::protocol::responses` 的 Responses 事件重建层，见该文件模块头
 pub mod reasoning_collapse;
-pub mod routing_errors;
 pub mod routing_api;
+pub mod routing_channels;
+pub mod routing_errors;
 pub mod routing_flow;
 pub mod routing_groups;
 pub mod routing_trace;

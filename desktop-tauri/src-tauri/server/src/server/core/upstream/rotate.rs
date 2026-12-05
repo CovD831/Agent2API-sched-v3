@@ -155,7 +155,10 @@ pub(super) async fn select_target_account_with_lease(
     let request_routing = request_routing.clone();
     crate::server::core::blocking::run(move || {
         let providers: Vec<&str> = providers.iter().map(String::as_str).collect();
-        let cooldown_keys = routing::CooldownKeys::new(&model);
+        let cooldown_keys = routing::CooldownKeys::with_overrides(
+            &model,
+            request_routing.channel_upstream_overrides(),
+        );
         if let Some(fast_result) = super::scheduler_bridge::try_select_fast(
             &service,
             &providers,
@@ -861,7 +864,12 @@ pub(super) fn scoped_accounts(
     } else {
         crate::server::core::routing_scope::apply_accounts(&accounts, model)
     };
-    let keys = routing::CooldownKeys::new(model);
+    let keys = routing::CooldownKeys::with_overrides(
+        model,
+        request_routing
+            .map(super::route_context::RequestRouting::channel_upstream_overrides)
+            .unwrap_or_default(),
+    );
     let accounts: Vec<Value> = accounts.into_iter().map(|mut account| {
         let provider = provider_of(&account).to_string();
         if let Some(entry) = service.store.policy_cooldown_for(&provider, &keys.for_account(&account)) {

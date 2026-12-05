@@ -1979,6 +1979,31 @@ pub fn shim_js() -> &'static str {
     getRoutingQueue: function (model) {
       return call('GET', '/api/routing/queue' + (model ? '?model=' + encodeURIComponent(model) : ''));
     },
+    getChannelRouting: function () { return call('GET', '/api/routing/channels'); },
+    saveChannelRouting: function (payload) { return call('PUT', '/api/routing/channels', payload || {}); },
+    resolveChannelRouting: function (model) {
+      return call('GET', '/api/routing/channels/resolve' + toQuery({ model: model }));
+    },
+    getSchedulerProbe: function () { return call('GET', '/api/routing/scheduler'); },
+    getGovernance: function () { return call('GET', '/api/governance'); },
+    saveGovernance: function (key, value) {
+      return call('PUT', '/api/governance/' + encodeURIComponent(String(key || '')), { value: value });
+    },
+    getNewApiConfig: function () { return call('GET', '/api/new-api/config'); },
+    saveNewApiConfig: function (payload) { return call('PUT', '/api/new-api/config', payload || {}); },
+    testNewApiConnection: function (payload) { return call('POST', '/api/new-api/test', payload || {}); },
+    diffNewApiSync: function (payload) { return call('POST', '/api/new-api/diff', payload || {}); },
+    applyNewApiSync: function (payload) {
+      return call('POST', '/api/new-api/apply', payload || {}).then(function (data) {
+        if (!apiKey && data && typeof data.bootstrapWebKey === 'string' && data.bootstrapWebKey) {
+          storeKey(data.bootstrapWebKey);
+        }
+        return data;
+      });
+    },
+    toggleNewApiRemoteChannel: function (payload) { return call('POST', '/api/new-api/channels/toggle', payload || {}); },
+    reconcileNewApiPeak: function () { return call('POST', '/api/new-api/peak/reconcile', {}); },
+    exportNewApiCatalog: function () { return call('GET', '/api/new-api/catalog-export'); },
 
     // ── 出网代理 ──
     getProxies: function () { return call('GET', '/api/proxies'); },
@@ -2009,6 +2034,7 @@ pub fn shim_js() -> &'static str {
     setProxyPoolItemEnabled: function (payload) { return call('POST', '/api/proxies/pool/enable', payload || {}); },
     removeProxyPoolItem: function (id) { return call('POST', '/api/proxies/pool/remove', { id: String(id || '') }); },
     testProxyPoolItem: function (id) { return call('POST', '/api/proxies/pool/test', { id: String(id || '') }); },
+    distributeProxyPool: function (payload) { return call('POST', '/api/proxies/pool/distribute', payload || {}); },
     syncClashToProxyPool: function () { return call('POST', '/api/proxies/pool/sync-clash', {}); },
     // 代理设置（「网络代理」页的设置弹窗；与桌面壳 bridge.rs 的同名方法
     // 成对存在，契约见 api::proxies 的模块头 settings 两条）

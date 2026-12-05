@@ -1000,6 +1000,7 @@ fn account_eligible_for_rhythm_pool(account: &Value) -> bool {
     !matches!(account.get("enabled"), Some(Value::Bool(false)))
         && !matches!(account.get("hasCredentials"), Some(Value::Bool(false)))
         && !matches!(account.get("needsRelogin"), Some(Value::Bool(true)))
+        && !matches!(account.get("banned"), Some(Value::Bool(true)))
 }
 
 /// Owned per-server usage rhythm controller (zero process-global singletons).
@@ -1060,6 +1061,10 @@ impl UsageRhythmController {
 
     pub fn current_config(&self, now_ms: i64) -> RhythmConfig {
         self.kv.get(now_ms)
+    }
+
+    pub fn invalidate(&self) {
+        self.kv.invalidate();
     }
 
     pub fn note_dispatch(&self, provider: &str, account_id: &str, now_ms: i64) {

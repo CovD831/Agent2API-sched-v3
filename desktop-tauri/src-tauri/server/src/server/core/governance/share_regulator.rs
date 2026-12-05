@@ -32,6 +32,90 @@ const MAX_WINDOW_MS: i64 = 24 * 3_600_000;
 const BLOCK_LOG_THROTTLE_MS: i64 = 10_000;
 const DECISION_LOG_THROTTLE_MS: i64 = 30_000;
 
+/// Optional Beijing-hour (`UTC+8`) override window `[start_bj_hour, end_bj_hour)`.
+/// Supports overnight wrap when `start_bj_hour > end_bj_hour` (e.g. `22..6`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareHourWindow {
+    start_bj_hour: u32,
+    end_bj_hour: u32,
+    default_target: Option<f64>,
+    models: HashMap<String, f64>,
+}
+
+impl ShareHourWindow {
+    fn from_json(value: &Value) -> Option<Self> {
+        let map = value.as_object()?;
+        let start = map
+            .get("startBjHour")
+            .or_else(|| map.get("startHour"))
+            .and_then(parse_hour_u32)?;
+        let end = map
+            .get("endBjHour")
+            .or_else(|| map.get("endHour"))
+            .and_then(parse_hour_u32)?;
+        if start > 23 || end > 24 || start == end {
+            return None;
+        }
+        let mut default_target: Option<f64> = None;
+        let mut models: HashMap<String, f64> = HashMap::new();
+        for (raw_key, raw_val) in map {
+            match raw_key.as_str() {
+                "startBjHour" | "startHour" | "endBjHour" | "endHour" | "models" => continue,
+                "default" | "*" => {
+                    if let Some(pct) = parse_target_pct(raw_val) {
+                        default_target = Some(pct);
+                    }
+                }
+                _ => {
+                    let key = raw_key.trim().to_ascii_lowercase();
+                    if !key.is_empty() {
+                        if let Some(pct) = parse_target_pct(raw_val) {
+                            models.insert(key, pct);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(models_map) = map.get("models").and_then(Value::as_object) {
+            for (raw_key, raw_val) in models_map {
+                let key = raw_key.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    continue;
+                }
+                if key == "default" || key == "*" {
+                    if let Some(pct) = parse_target_pct(raw_val) {
+                        default_target = Some(pct);
+                    }
+                } else if let Some(pct) = parse_target_pct(raw_val) {
+                    models.insert(key, pct);
+                }
+            }
+        }
+        if default_target.is_none() && models.is_empty() {
+            return None;
+        }
+        Some(Self {
+            start_bj_hour: start,
+            end_bj_hour: end,
+            default_target,
+            models,
+        })
+    }
+
+    fn matches_hour(&self, bj_hour: u32) -> bool {
+        if self.start_bj_hour < self.end_bj_hour {
+            bj_hour >= self.start_bj_hour && bj_hour < self.end_bj_hour
+        } else {
+            bj_hour >= self.start_bj_hour || bj_hour < self.end_bj_hour
+        }
+    }
+
+    fn has_restrictive_target(&self) -> bool {
+        self.default_target.is_some_and(|t| t < 100.0)
+            || self.models.values().any(|&t| t < 100.0)
+    }
+}
+
 /// Rolling share policy for a single upstream provider.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderShareConfig {
@@ -39,6 +123,8 @@ pub struct ProviderShareConfig {
     window_ms: i64,
     default_target: Option<f64>,
     models: HashMap<String, f64>,
+    /// Optional Beijing-hour schedule overriding base `default`/`models` targets by time of day.
+    schedule: Vec<ShareHourWindow>,
     /// Keep existing sticky sessions on this provider while blocking new sessions once capped.
     preserve_sticky: bool,
 }
@@ -50,6 +136,7 @@ impl Default for ProviderShareConfig {
             window_ms: DEFAULT_WINDOW_MS,
             default_target: None,
             models: HashMap::new(),
+            schedule: Vec::new(),
             preserve_sticky: false,
         }
     }
@@ -67,11 +154,12 @@ impl ProviderShareConfig {
         let window_ms = parse_window_ms(map).or(inherited_window_ms).unwrap_or(DEFAULT_WINDOW_MS);
         let mut default_target: Option<f64> = None;
         let mut models: HashMap<String, f64> = HashMap::new();
+        let mut schedule: Vec<ShareHourWindow> = Vec::new();
 
         for (raw_key, raw_val) in map {
             match raw_key.as_str() {
                 "enabled" | "windowMinutes" | "windowSeconds" | "models" | "preserveSticky"
-                | "softDrain" => continue,
+                | "softDrain" | "schedule" | "bjHourWindows" => continue,
                 "default" | "*" => {
                     if let Some(pct) = parse_target_pct(raw_val) {
                         default_target = Some(pct);
@@ -104,12 +192,26 @@ impl ProviderShareConfig {
             }
         }
 
-        let enabled = explicit_enabled.unwrap_or(default_target.is_some() || !models.is_empty());
+        if let Some(raw_schedule) = map
+            .get("schedule")
+            .or_else(|| map.get("bjHourWindows"))
+            .and_then(Value::as_array)
+        {
+            for item in raw_schedule {
+                if let Some(win) = ShareHourWindow::from_json(item) {
+                    schedule.push(win);
+                }
+            }
+        }
+
+        let enabled = explicit_enabled
+            .unwrap_or(default_target.is_some() || !models.is_empty() || !schedule.is_empty());
         Self {
             enabled,
             window_ms,
             default_target,
             models,
+            schedule,
             preserve_sticky,
         }
     }
@@ -118,10 +220,7 @@ impl ProviderShareConfig {
         self.preserve_sticky
     }
 
-    /// Target percentage ceiling (`0.0..100.0`) for `model`; `None` means unrestricted or disabled.
-    ///
-    /// - `0.0`: hard 0% block (blocks cold start too).
-    /// - `>= 100.0`: unrestricted override (returns `None`).
+    /// Static base target percentage ceiling (`0.0..100.0`) for `model`; `None` means unrestricted or disabled.
     pub fn target_for(&self, model: &str) -> Option<f64> {
         if !self.enabled {
             return None;
@@ -137,14 +236,71 @@ impl ProviderShareConfig {
             .filter(|&pct| pct < 100.0)
     }
 
+    /// Time-aware target percentage ceiling (`0.0..100.0`) for `model` at `now_ms` (UTC+8 Beijing hour).
+    ///
+    /// First matching `schedule` window overrides base `models`/`default` (including `>= 100.0` to uncap).
+    pub fn target_for_at(&self, model: &str, now_ms: i64) -> Option<f64> {
+        if !self.enabled {
+            return None;
+        }
+        let key = model.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if !self.schedule.is_empty() {
+            let bj_hour = crate::server::core::beijing::hour_of_day(now_ms);
+            for win in &self.schedule {
+                if win.matches_hour(bj_hour) {
+                    if let Some(pct) = win.models.get(&key).copied().or(win.default_target) {
+                        return (pct < 100.0).then_some(pct);
+                    }
+                }
+            }
+        }
+        self.models
+            .get(&key)
+            .copied()
+            .or(self.default_target)
+            .filter(|&pct| pct < 100.0)
+    }
+
     pub fn is_active(&self) -> bool {
         self.enabled
             && (self.default_target.is_some_and(|t| t < 100.0)
-                || self.models.values().any(|&t| t < 100.0))
+                || self.models.values().any(|&t| t < 100.0)
+                || self
+                    .schedule
+                    .iter()
+                    .any(ShareHourWindow::has_restrictive_target))
     }
 
     pub fn window_ms(&self) -> i64 {
         self.window_ms
+    }
+
+    fn probe_json(&self, now_ms: i64) -> Value {
+        let bj_hour = crate::server::core::beijing::hour_of_day(now_ms);
+        let active_window = self
+            .schedule
+            .iter()
+            .find(|win| win.matches_hour(bj_hour))
+            .map(|win| {
+                serde_json::json!({
+                    "startBjHour": win.start_bj_hour,
+                    "endBjHour": win.end_bj_hour,
+                    "default": win.default_target,
+                    "models": win.models,
+                })
+            });
+        serde_json::json!({
+            "windowMinutes": (self.window_ms as f64) / 60_000.0,
+            "preserveSticky": self.preserve_sticky,
+            "default": self.default_target,
+            "models": self.models,
+            "scheduleCount": self.schedule.len(),
+            "activeBjHour": bj_hour,
+            "activeWindow": active_window,
+        })
     }
 }
 
@@ -311,6 +467,14 @@ fn parse_target_pct(value: &Value) -> Option<f64> {
         _ => None,
     };
     parsed.filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn parse_hour_u32(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(num) => num.as_u64().and_then(|v| u32::try_from(v).ok()),
+        Value::String(text) => text.trim().parse::<u32>().ok(),
+        _ => None,
+    }
 }
 
 /// Consistent rolling window snapshot evaluated under lock alongside the decision and log line.
@@ -518,7 +682,7 @@ impl ShareRegulator {
         let Some(prov_cfg) = cfg.provider_config(&prov_lower) else {
             return (false, ShareSnapshot::default(), None);
         };
-        let Some(target_pct) = prov_cfg.target_for(model) else {
+        let Some(target_pct) = prov_cfg.target_for_at(model, now_ms) else {
             return (false, ShareSnapshot::default(), None);
         };
         let model_key = model.trim().to_ascii_lowercase();
@@ -680,6 +844,22 @@ impl ShareRegulatorController {
         self.kv.get(now_ms)
     }
 
+    pub fn invalidate(&self) {
+        self.kv.invalidate();
+    }
+
+    pub fn config_probe_json(&self, now_ms: i64) -> Value {
+        let cfg = self.current_config(now_ms);
+        let mut map = serde_json::Map::new();
+        for (prov, prov_cfg) in &cfg.providers {
+            map.insert(prov.clone(), prov_cfg.probe_json(now_ms));
+        }
+        serde_json::json!({
+            "enabled": cfg.is_active(),
+            "providers": map,
+        })
+    }
+
     /// Whether `provider` currently has an active KV share target rule (`providerShareTarget`).
     pub fn has_active_provider_rule(&self, provider: &str, now_ms: i64) -> bool {
         let cfg = self.current_config(now_ms);
@@ -733,7 +913,7 @@ impl ShareRegulatorController {
                 let present = providers
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(prov_name));
-                if !present || prov_cfg.target_for(model).is_none() {
+                if !present || prov_cfg.target_for_at(model, now_ms).is_none() {
                     continue;
                 }
                 let (should_block, _snap, line) = guard.evaluate_provider_and_prepare_log(
@@ -1048,5 +1228,98 @@ mod tests {
         );
         assert!(block_oa, "in 15m window officeace share is 10/11 = 90.9% >= 80%");
         assert_eq!((snap_oa.count, snap_oa.total), (10, 11));
+    }
+
+    #[test]
+    fn beijing_hour_schedule_overrides_share_targets_by_time_of_day() {
+        use chrono::{FixedOffset, TimeZone};
+        let bj = |hh: u32, mm: u32| -> i64 {
+            FixedOffset::east_opt(8 * 3600)
+                .unwrap()
+                .with_ymd_and_hms(2026, 12, 5, hh, mm, 0)
+                .single()
+                .unwrap()
+                .timestamp_millis()
+        };
+
+        let cfg = ShareTargetConfig::parse_kv_value(Some(
+            r#"{
+                "enabled": true,
+                "preserveSticky": true,
+                "windowMinutes": 15,
+                "default": 80,
+                "models": { "deepseek-v4.1-flash": 75 },
+                "schedule": [
+                    { "startBjHour": 0, "endBjHour": 2, "default": 40, "models": { "deepseek-v4.1-flash": 35 } },
+                    { "startBjHour": 2, "endBjHour": 8, "default": 25, "models": { "deepseek-v4.1-flash": 20 } },
+                    { "startBjHour": 18, "endBjHour": 24, "models": { "deepseek-v4.1-flash": 85 } }
+                ]
+            }"#,
+        ));
+        let prov = cfg.provider_config("officeace").expect("officeace rule");
+
+        // 00:30 BJ -> [0, 2) window
+        assert_eq!(prov.target_for_at("deepseek-v4.1-flash", bj(0, 30)), Some(35.0));
+        assert_eq!(prov.target_for_at("glm-5.3", bj(0, 30)), Some(40.0));
+        // 04:15 BJ -> [2, 8) deep-night window
+        assert_eq!(prov.target_for_at("deepseek-v4.1-flash", bj(4, 15)), Some(20.0));
+        assert_eq!(prov.target_for_at("glm-5.3", bj(4, 15)), Some(25.0));
+        // 10:00 BJ -> base daytime targets
+        assert_eq!(prov.target_for_at("deepseek-v4.1-flash", bj(10, 0)), Some(75.0));
+        assert_eq!(prov.target_for_at("glm-5.3", bj(10, 0)), Some(80.0));
+        // 20:00 BJ -> [18, 24) evening peak override (model overrides to 85; unspecified model falls back to base 80)
+        assert_eq!(prov.target_for_at("deepseek-v4.1-flash", bj(20, 0)), Some(85.0));
+        assert_eq!(prov.target_for_at("glm-5.3", bj(20, 0)), Some(80.0));
+
+        // Verify live regulator blocks at 30% during 04:00 (cap=20%) yet allows at 10:00 (cap=75%).
+        let mut reg = ShareRegulator::new();
+        let t_night = bj(4, 30);
+        for _ in 0..3 {
+            reg.record_primary_pick("deepseek-v4.1-flash", "officeace", t_night, cfg.max_window_ms());
+        }
+        for _ in 0..7 {
+            reg.record_primary_pick("deepseek-v4.1-flash", "loomy", t_night, cfg.max_window_ms());
+        }
+        let (blk_night, _, _) = reg.evaluate_and_prepare_log(
+            &cfg,
+            "deepseek-v4.1-flash",
+            &["officeace", "loomy"],
+            LogMode::BlockOnly,
+            t_night + 1_000,
+        );
+        assert!(blk_night, "30% share must be blocked under 02:00-08:00 20% cap");
+
+        let t_day = bj(10, 30);
+        for _ in 0..3 {
+            reg.record_primary_pick("deepseek-v4.1-flash", "officeace", t_day, cfg.max_window_ms());
+        }
+        for _ in 0..7 {
+            reg.record_primary_pick("deepseek-v4.1-flash", "codearts", t_day, cfg.max_window_ms());
+        }
+        let (blk_day, _, _) = reg.evaluate_and_prepare_log(
+            &cfg,
+            "deepseek-v4.1-flash",
+            &["officeace", "codearts"],
+            LogMode::BlockOnly,
+            t_day + 1_000,
+        );
+        assert!(!blk_day, "30% share must be allowed under 08:00-18:00 75% cap");
+
+        // Overnight wrap window + explicit 100% uncap override.
+        let wrap_cfg = ShareTargetConfig::parse_kv_value(Some(
+            r#"{
+                "enabled": true,
+                "default": 50,
+                "schedule": [
+                    { "startBjHour": 22, "endBjHour": 6, "default": 20 },
+                    { "startBjHour": 19, "endBjHour": 22, "default": 100 }
+                ]
+            }"#,
+        ));
+        let wp = wrap_cfg.provider_config("officeace").unwrap();
+        assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(23, 0)), Some(20.0));
+        assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(5, 59)), Some(20.0));
+        assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(6, 0)), Some(50.0));
+        assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(20, 0)), None);
     }
 }

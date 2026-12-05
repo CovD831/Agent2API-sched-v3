@@ -74,13 +74,35 @@ use crate::server::core::account_store::store_util::js_truthy;
 pub struct CooldownKeys<'a> {
     /// 客户端请求名（原始形态，未解析）
     requested: &'a str,
+    /// 可选：渠道路由规则指定的 `provider(lower) -> upstreamModel` 覆盖表
+    overrides: HashMap<String, String>,
     /// provider id → 该家收到的上游真名
     resolved: Mutex<HashMap<String, String>>,
 }
 
 impl<'a> CooldownKeys<'a> {
     pub fn new(requested: &'a str) -> Self {
-        Self { requested, resolved: Mutex::new(HashMap::new()) }
+        Self {
+            requested,
+            overrides: HashMap::new(),
+            resolved: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_overrides(requested: &'a str, overrides: HashMap<String, String>) -> Self {
+        let normalized = overrides
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let prov = k.trim().to_ascii_lowercase();
+                let model = v.trim().to_string();
+                (!prov.is_empty() && !model.is_empty()).then_some((prov, model))
+            })
+            .collect();
+        Self {
+            requested,
+            overrides: normalized,
+            resolved: Mutex::new(HashMap::new()),
+        }
     }
 
     /// 请求名原文（轮转游标按它分键：不同模型的候选集合不同，各轮各的）
@@ -99,6 +121,11 @@ impl<'a> CooldownKeys<'a> {
     pub fn for_provider(&self, provider_id: &str) -> String {
         if self.requested.is_empty() || provider_id.is_empty() {
             return self.requested.to_string();
+        }
+        if !self.overrides.is_empty() {
+            if let Some(mapped) = self.overrides.get(&provider_id.trim().to_ascii_lowercase()) {
+                return mapped.clone();
+            }
         }
         if let Ok(cache) = self.resolved.lock() {
             if let Some(cached) = cache.get(provider_id) {

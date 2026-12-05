@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde_json::{json, Map, Value};
 
@@ -23,6 +26,7 @@ struct CachedSnapshot {
 }
 
 pub(crate) struct RoutingSnapshot {
+    pub snapshot_id: u64,
     pub accounts: Vec<Arc<Value>>,
     pub by_id: HashMap<String, Arc<Value>>,
     pub by_provider: HashMap<String, Vec<Arc<Value>>>,
@@ -61,6 +65,7 @@ impl RoutingSnapshot {
             by_provider.entry(provider.to_string()).or_default().push(account.clone());
         }
         Self {
+            snapshot_id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             accounts,
             by_id,
             by_provider,

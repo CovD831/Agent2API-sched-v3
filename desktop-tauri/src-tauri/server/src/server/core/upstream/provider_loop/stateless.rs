@@ -177,6 +177,7 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                         .as_ref()
                         .and_then(crate::server::core::routing_groups::candidate_model)
                         .is_none()
+                    && ctx.routing.channel_upstream_model(provider_id).is_none()
                 {
                     prepared.wire_model = wire.model;
                     prepared.body.to_mut()["model"] = json!(prepared.wire_model);

@@ -18,6 +18,7 @@ pub mod hysteresis;
 pub mod policy;
 pub mod replay;
 pub mod sticky;
+mod swrr;
 pub mod types;
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,8 +38,9 @@ pub use policy::{
 pub use sticky::{build_isolated_sticky_key, ShardedStickyTable, StickyEntrySnapshot};
 pub use types::{
     AttemptFeedback, AttemptFeedbackKind, ChannelHealthProbeSummary, DecisionTelemetry, HostAction,
-    NodeDescriptor, NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRuntimeView,
-    ProxyGroupProbeSummary, RejectReason, ScheduleDecision, ScheduleRequest, SlotId,
+    NodeDescriptor, NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRouteSpec,
+    ProviderRuntimeView, ProxyGroupProbeSummary, RejectReason, ScheduleDecision, ScheduleRequest,
+    SlotId, SwrrCommit,
 };
 
 #[derive(Debug)]
@@ -338,6 +340,7 @@ pub struct Scheduler<P: SchedulingPolicy = HysteresisLoadBalancePolicy> {
     policy: RwLock<P>,
     config: RwLock<SchedulerConfig>,
     rr_cursor: AtomicU64,
+    swrr: Mutex<swrr::SwrrTable>,
 }
 
 impl Default for Scheduler<HysteresisLoadBalancePolicy> {
@@ -373,11 +376,29 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             policy: RwLock::new(policy),
             config: RwLock::new(config),
             rr_cursor: AtomicU64::new(0),
+            swrr: Mutex::new(swrr::SwrrTable::default()),
         }
     }
 
     pub fn channel_health(&self) -> &ChannelHealthController {
         &self.channel_health
+    }
+
+    /// Commits a deferred Smooth-WRR pick returned in [`ScheduleDecision::swrr_commit`]
+    /// after caller-side post-checks succeed.
+    pub fn commit_swrr(&self, commit: &SwrrCommit) {
+        self.swrr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit(commit);
+    }
+
+    /// Resets Smooth-WRR state globally (`None`) or for a single model (`Some(model)`).
+    pub fn clear_swrr(&self, model: Option<&str>) {
+        self.swrr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(model);
     }
 
     /// Incrementally synchronizes the node registry while preserving live in-flight counts,
@@ -619,6 +640,26 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         &self,
         req: &ScheduleRequest<'_>,
     ) -> Result<(ScheduleDecision, ConcurrencyLease), RejectReason> {
+        self.schedule_with_routes(req, None, true)
+    }
+
+    /// Scheduling entry point with optional per-request channel routing specs `(provider, tier, weight)`.
+    ///
+    /// When `routes` is `Some(specs)`:
+    /// - Request-scoped `spec.priority_tier` overrides static `NodeDescriptor.priority_tier` across tiers.
+    /// - Multiple healthy providers sharing the same tier are dispatched in two stages:
+    ///   Stage 1 selects the provider via Smooth WRR proportional to `spec.weight` (independent of
+    ///   each provider's account count); Stage 2 selects the best account inside that provider using
+    ///   the configured [`SchedulingPolicy`].
+    /// - When `commit_rr == false`, SWRR state is NOT mutated immediately; instead, a deferred
+    ///   [`SwrrCommit`] token is returned on [`ScheduleDecision::swrr_commit`] so callers with
+    ///   post-selection filters can commit only accepted picks.
+    pub fn schedule_with_routes(
+        &self,
+        req: &ScheduleRequest<'_>,
+        routes: Option<&[ProviderRouteSpec<'_>]>,
+        commit_rr: bool,
+    ) -> Result<(ScheduleDecision, ConcurrencyLease), RejectReason> {
         let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
         let policy = self.policy.read().unwrap_or_else(|e| e.into_inner());
         let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
@@ -647,14 +688,42 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             ) else {
                 return Err(RejectReason::AllBusy);
             };
-            let mut dec = build_decision(slot, &view, deadline, false, false, 0.0, 1, 1);
+            let mut dec = build_decision(slot, &view, deadline, false, false, 0.0, 1, 1, 0);
             dec.telemetry.inflight_at_pick = inflight_after.saturating_sub(1);
             return Ok((dec, lease));
         }
 
+        let mut route_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+        let mut route_map: HashMap<&str, ProviderRouteSpec<'_>> = HashMap::new();
+        if let Some(specs) = routes {
+            for &spec in specs {
+                if spec.provider.is_empty() {
+                    continue;
+                }
+                if !req.allowed_providers.is_empty()
+                    && !req.allowed_providers.contains(&spec.provider)
+                {
+                    continue;
+                }
+                if route_map.contains_key(spec.provider) {
+                    continue;
+                }
+                let normalized = ProviderRouteSpec {
+                    weight: spec.weight.max(1),
+                    ..spec
+                };
+                route_map.insert(spec.provider, normalized);
+                route_specs.push(normalized);
+            }
+        }
+        let use_channel_routes = routes.is_some() && !route_specs.is_empty();
+
         // Precompute per-(provider, model) channel circuit & soft-demote dispositions.
         let all_prov_refs: Vec<&str>;
-        let effective_providers: &[&str] = if req.allowed_providers.is_empty() {
+        let effective_providers: &[&str] = if use_channel_routes {
+            all_prov_refs = route_specs.iter().map(|s| s.provider).collect();
+            &all_prov_refs
+        } else if req.allowed_providers.is_empty() {
             all_prov_refs = arena
                 .by_provider_tiers
                 .keys()
@@ -664,9 +733,20 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         } else {
             req.allowed_providers
         };
-        let channel_evals =
+        let mut channel_evals =
             self.channel_health
                 .evaluate_providers(effective_providers, req.model, req.now_ms);
+        if use_channel_routes {
+            for spec in &route_specs {
+                if spec.ignore_low_cache {
+                    if let Some(disp) = channel_evals.get_mut(spec.provider) {
+                        if *disp == ChannelDisposition::SoftDemoted(DemoteReason::LowCache) {
+                            *disp = ChannelDisposition::Healthy;
+                        }
+                    }
+                }
+            }
+        }
         let has_non_open_backup = effective_providers.iter().any(|p| {
             arena
                 .by_provider_tiers
@@ -716,7 +796,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 if let Some(slot) = arena.slots.get(sticky_slot_id.0 as usize) {
                     if self.slot_in_scope(slot, req) {
                         let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
-                        if meta.is_routable_static(req.now_ms) {
+                        let provider_in_routes = !use_channel_routes
+                            || route_map.contains_key(meta.provider.as_str());
+                        if provider_in_routes && meta.is_routable_static(req.now_ms) {
                             let model_cooling = slot
                                 .health
                                 .lock()
@@ -741,7 +823,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                 }
                             };
                             if !model_cooling && !slow_degraded && !channel_blocks_sticky {
-                                let (view, prov_view, proxy_counter) = self.snapshot_slot_views(
+                                let (mut view, prov_view, proxy_counter) = self.snapshot_slot_views(
                                     &arena,
                                     slot,
                                     &meta,
@@ -749,6 +831,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                     req.now_ms,
                                     &cfg.health,
                                 );
+                                let channel_weight = if let Some(spec) =
+                                    route_map.get(meta.provider.as_str())
+                                {
+                                    view.priority_tier = spec.priority_tier;
+                                    spec.weight
+                                } else {
+                                    0
+                                };
                                 if let Some(score) =
                                     policy.evaluate_cost(&view, &prov_view, req, true)
                                 {
@@ -766,7 +856,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                             req,
                                         );
                                         let mut dec = build_decision(
-                                            slot, &view, deadline, true, false, score, 1, 1,
+                                            slot,
+                                            &view,
+                                            deadline,
+                                            true,
+                                            false,
+                                            score,
+                                            1,
+                                            1,
+                                            channel_weight,
                                         );
                                         dec.telemetry.inflight_at_pick =
                                             inflight_after.saturating_sub(1);
@@ -784,23 +882,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 
         // 2. O(k) Generalized Power-of-k Choices across priority tiers
         let sample_k = policy.sample_size();
-        let mut saw_any_in_scope = false;
-        let mut saw_busy = false;
-        let mut saw_quota_exhausted = false;
-        let mut earliest_cooldown: Option<i64> = None;
-
-        // Collect distinct priority tiers across allowed providers in ascending order
-        let mut tiers: Vec<i32> = Vec::with_capacity(4);
-        for &prov in effective_providers {
-            if let Some(tier_map) = arena.by_provider_tiers.get(prov) {
-                for &tier in tier_map.keys() {
-                    if !tiers.contains(&tier) {
-                        tiers.push(tier);
-                    }
-                }
-            }
-        }
-        tiers.sort_unstable();
+        let mut signals = RejectSignals::default();
 
         // Precompute lightweight provider & per-proxy-group views once for the allowed providers
         let mut prov_proxy_snaps: HashMap<&str, ProviderProxySnapshot> =
@@ -836,536 +918,816 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             prov_proxy_snaps.insert(prov, p_snap);
         }
 
-        let mut soft_demoted_fallback: Option<(f64, PickCandidate)> = None;
-        let mut drain_fallback: Option<(f64, PickCandidate)> = None;
-        let mut slow_wave_fallback: Option<(f64, PickCandidate)> = None;
-        let mut soft_cooldown_fallback: Option<(i64, PickCandidate)> = None;
-        let mut open_channel_fallback: Option<(f64, PickCandidate)> = None;
+        let mut fallbacks = FallbackBuckets::default();
 
-        for tier in tiers {
-            // Gather slice references for this tier across allowed providers without cloning Accounts
-            let mut tier_slices: Vec<&[SlotId]> = Vec::with_capacity(effective_providers.len());
-            let mut tier_all_open = true;
-            let mut tier_all_soft_or_open = true;
-            let mut total_in_tier = 0usize;
-            for &prov in effective_providers {
-                if let Some(list) = arena.by_provider_tiers.get(prov).and_then(|m| m.get(&tier)) {
-                    if !list.is_empty() {
-                        total_in_tier += list.len();
-                        tier_slices.push(list.as_slice());
+        if use_channel_routes {
+            let mut tiers: Vec<i32> = Vec::with_capacity(4);
+            for spec in &route_specs {
+                if arena
+                    .by_provider_tiers
+                    .get(spec.provider)
+                    .is_some_and(|m| !m.is_empty())
+                    && !tiers.contains(&spec.priority_tier)
+                {
+                    tiers.push(spec.priority_tier);
+                }
+            }
+            tiers.sort_unstable();
+
+            for tier in tiers {
+                let mut primary_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+                let mut half_open_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+                let mut fallback_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+
+                for &spec in &route_specs {
+                    if spec.priority_tier != tier {
+                        continue;
+                    }
+                    let has_slots = arena
+                        .by_provider_tiers
+                        .get(spec.provider)
+                        .is_some_and(|m| m.values().any(|v| !v.is_empty()));
+                    if !has_slots {
+                        continue;
+                    }
+                    let disp = channel_evals
+                        .get(spec.provider)
+                        .copied()
+                        .unwrap_or(ChannelDisposition::Healthy);
+                    let is_slow = slow_degraded_map
+                        .get(spec.provider)
+                        .copied()
+                        .unwrap_or(false);
+                    match disp {
+                        ChannelDisposition::Healthy if !is_slow => primary_specs.push(spec),
+                        ChannelDisposition::HalfOpenProbeCandidate => half_open_specs.push(spec),
+                        _ => fallback_specs.push(spec),
+                    }
+                }
+
+                // 2.1 Single-flight half-open recovery probes for recovering channels in this tier.
+                if !half_open_specs.is_empty() && req.attempt_index == 0 {
+                    let mut half_open_candidates: HashMap<String, (usize, PickCandidate)> =
+                        HashMap::new();
+                    for spec in &half_open_specs {
+                        let slices = provider_all_slices(&arena, spec.provider);
+                        let _ = self.sample_slices(
+                            &arena,
+                            &*policy,
+                            &cfg,
+                            req,
+                            &slices,
+                            Some((tier, spec.weight)),
+                            &channel_evals,
+                            has_non_open_backup,
+                            &prov_views,
+                            &prov_proxy_snaps,
+                            &slow_degraded_map,
+                            sample_k,
+                            sticky_migrated,
+                            false,
+                            false,
+                            &mut half_open_candidates,
+                            &mut fallbacks,
+                            &mut signals,
+                        );
+                    }
+                    if let Some(ok) = self.try_claim_half_open_candidates(
+                        half_open_candidates,
+                        req,
+                        &mut fallbacks,
+                        &mut signals,
+                    ) {
+                        return Ok(ok);
+                    }
+                }
+
+                // 2.2 Stage 1 (Provider SWRR by configured weight) -> Stage 2 (Power-of-k within provider).
+                if !primary_specs.is_empty() {
+                    let eligible_weights: Vec<(String, u32)> = primary_specs
+                        .iter()
+                        .map(|s| (s.provider.to_string(), s.weight))
+                        .collect();
+                    let order = if primary_specs.len() >= 2 {
+                        self.swrr
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .rank_providers(req.model, tier, &eligible_weights)
+                    } else {
+                        vec![0]
+                    };
+                    let mut dummy_half_open = HashMap::new();
+                    for idx in order {
+                        let spec = primary_specs[idx];
+                        let slices = provider_all_slices(&arena, spec.provider);
+                        let mut best_candidates = self.sample_slices(
+                            &arena,
+                            &*policy,
+                            &cfg,
+                            req,
+                            &slices,
+                            Some((tier, spec.weight)),
+                            &channel_evals,
+                            has_non_open_backup,
+                            &prov_views,
+                            &prov_proxy_snaps,
+                            &slow_degraded_map,
+                            sample_k,
+                            sticky_migrated,
+                            false,
+                            false,
+                            &mut dummy_half_open,
+                            &mut fallbacks,
+                            &mut signals,
+                        );
+                        if !best_candidates.is_empty() {
+                            best_candidates.sort_by(|a, b| {
+                                a.cost
+                                    .partial_cmp(&b.cost)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                            let sampled_count = best_candidates.len();
+                            for mut cand in best_candidates {
+                                cand.tel.sampled_k = sampled_count;
+                                if let Some((mut decision, lease)) =
+                                    try_commit_candidate(cand, req.now_ms)
+                                {
+                                    if primary_specs.len() >= 2 {
+                                        let commit = SwrrCommit {
+                                            model: req.model.to_string(),
+                                            tier,
+                                            picked_provider: spec.provider.to_string(),
+                                            eligible_weights,
+                                        };
+                                        if commit_rr {
+                                            self.swrr
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .commit(&commit);
+                                        } else {
+                                            decision.swrr_commit = Some(commit);
+                                        }
+                                    }
+                                    return Ok((decision, lease));
+                                } else {
+                                    signals.saw_busy = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2.3 Collect degraded/open fallback candidates for this tier (consumed only if all tiers fail).
+                if !fallback_specs.is_empty() {
+                    let mut dummy_half_open = HashMap::new();
+                    for spec in &fallback_specs {
                         let disp = channel_evals
-                            .get(prov)
+                            .get(spec.provider)
                             .copied()
                             .unwrap_or(ChannelDisposition::Healthy);
-                        if disp != ChannelDisposition::Open {
-                            tier_all_open = false;
-                        }
-                        if !matches!(
+                        let all_open = disp == ChannelDisposition::Open;
+                        let all_soft_or_open = matches!(
                             disp,
                             ChannelDisposition::Open
                                 | ChannelDisposition::SoftDemoted(_)
                                 | ChannelDisposition::SevereSlow
-                        ) {
-                            tier_all_soft_or_open = false;
+                        );
+                        if all_open && req.attempt_index > 0 {
+                            signals.saw_any_in_scope = true;
+                            update_min(
+                                &mut signals.earliest_cooldown,
+                                req.now_ms.saturating_add(30_000),
+                            );
+                            continue;
+                        }
+                        let slices = provider_all_slices(&arena, spec.provider);
+                        let _ = self.sample_slices(
+                            &arena,
+                            &*policy,
+                            &cfg,
+                            req,
+                            &slices,
+                            Some((tier, spec.weight)),
+                            &channel_evals,
+                            has_non_open_backup,
+                            &prov_views,
+                            &prov_proxy_snaps,
+                            &slow_degraded_map,
+                            sample_k,
+                            sticky_migrated,
+                            all_open,
+                            all_soft_or_open,
+                            &mut dummy_half_open,
+                            &mut fallbacks,
+                            &mut signals,
+                        );
+                    }
+                }
+            }
+        } else {
+            // Legacy static-tier path (`routes.is_none()`): exact backward-compatible behavior.
+            let mut tiers: Vec<i32> = Vec::with_capacity(4);
+            for &prov in effective_providers {
+                if let Some(tier_map) = arena.by_provider_tiers.get(prov) {
+                    for &tier in tier_map.keys() {
+                        if !tiers.contains(&tier) {
+                            tiers.push(tier);
                         }
                     }
                 }
             }
-            if total_in_tier == 0 {
-                continue;
-            }
-            if tier_all_open && req.attempt_index > 0 {
-                saw_any_in_scope = true;
-                update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
-                continue;
-            }
+            tiers.sort_unstable();
 
-            let seed = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
-            // Strictly coprime stride guarantees visiting every slot in the tier without repetition for any odd/even N.
-            let stride = coprime_stride(total_in_tier);
-            let start = (seed as usize) % total_in_tier;
-
-            let mut best_candidates: Vec<PickCandidate> = Vec::with_capacity(sample_k);
-            let mut half_open_candidates: HashMap<String, (usize, PickCandidate)> = HashMap::new();
-            let mut evaluated = 0usize;
-            let mut open_sampled = 0usize;
-            let mut soft_demoted_sampled = 0usize;
-
-            for step in 0..total_in_tier {
-                let flat_idx = (start + step.wrapping_mul(stride)) % total_in_tier;
-                let slot_id = index_across_slices(&tier_slices, flat_idx);
-                let slot = &arena.slots[slot_id.0 as usize];
-                if !self.slot_in_scope(slot, req) {
-                    continue;
-                }
-                if req.soft_drain_ids.is_some_and(|set| set.contains(&slot.id)) {
-                    continue;
-                }
-                let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
-                if !meta.enabled || !meta.has_credentials {
-                    continue;
-                }
-                saw_any_in_scope = true;
-                if meta.cooldown_until_ms > req.now_ms {
-                    update_min(&mut earliest_cooldown, meta.cooldown_until_ms);
-                    continue;
-                }
-
-                let ch_disp = channel_evals
-                    .get(meta.provider.as_str())
-                    .copied()
-                    .unwrap_or(ChannelDisposition::Healthy);
-                if ch_disp == ChannelDisposition::Open {
-                    if req.attempt_index > 0 {
-                        update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
-                        continue;
-                    }
-                    if open_sampled >= sample_k {
-                        if tier_all_open && evaluated == 0 {
-                            break;
-                        }
-                        continue;
-                    }
-                } else if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
-                    if req.attempt_index > 0 {
-                        update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
-                        continue;
-                    }
-                    if half_open_candidates
-                        .get(meta.provider.as_str())
-                        .is_some_and(|(cnt, _)| *cnt >= sample_k)
+            for tier in tiers {
+                let mut tier_slices: Vec<&[SlotId]> = Vec::with_capacity(effective_providers.len());
+                let mut tier_all_open = true;
+                let mut tier_all_soft_or_open = true;
+                let mut total_in_tier = 0usize;
+                for &prov in effective_providers {
+                    if let Some(list) = arena.by_provider_tiers.get(prov).and_then(|m| m.get(&tier))
                     {
-                        continue;
+                        if !list.is_empty() {
+                            total_in_tier += list.len();
+                            tier_slices.push(list.as_slice());
+                            let disp = channel_evals
+                                .get(prov)
+                                .copied()
+                                .unwrap_or(ChannelDisposition::Healthy);
+                            if disp != ChannelDisposition::Open {
+                                tier_all_open = false;
+                            }
+                            if !matches!(
+                                disp,
+                                ChannelDisposition::Open
+                                    | ChannelDisposition::SoftDemoted(_)
+                                    | ChannelDisposition::SevereSlow
+                            ) {
+                                tier_all_soft_or_open = false;
+                            }
+                        }
+                    }
+                }
+                if total_in_tier == 0 {
+                    continue;
+                }
+                if tier_all_open && req.attempt_index > 0 {
+                    signals.saw_any_in_scope = true;
+                    update_min(
+                        &mut signals.earliest_cooldown,
+                        req.now_ms.saturating_add(30_000),
+                    );
+                    continue;
+                }
+
+                let mut half_open_candidates: HashMap<String, (usize, PickCandidate)> =
+                    HashMap::new();
+                let mut best_candidates = self.sample_slices(
+                    &arena,
+                    &*policy,
+                    &cfg,
+                    req,
+                    &tier_slices,
+                    None,
+                    &channel_evals,
+                    has_non_open_backup,
+                    &prov_views,
+                    &prov_proxy_snaps,
+                    &slow_degraded_map,
+                    sample_k,
+                    sticky_migrated,
+                    tier_all_open,
+                    tier_all_soft_or_open,
+                    &mut half_open_candidates,
+                    &mut fallbacks,
+                    &mut signals,
+                );
+
+                if !half_open_candidates.is_empty() && req.attempt_index == 0 {
+                    if let Some(ok) = self.try_claim_half_open_candidates(
+                        half_open_candidates,
+                        req,
+                        &mut fallbacks,
+                        &mut signals,
+                    ) {
+                        return Ok(ok);
                     }
                 }
 
-                // Check health & per-model cooldown
-                let (health_state, state_until, ewma_ttft, slow_streak, model_until) = {
-                    let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
-                    let st = h.refresh_clock(req.now_ms);
-                    let m_until = h.model_cooling_until(req.model, req.now_ms);
-                    (st, h.state_until_ms, h.ewma_ttft_ms, h.slow_streak, m_until)
-                };
-                if matches!(health_state, HealthState::Quarantined) {
+                if !best_candidates.is_empty() {
+                    best_candidates.sort_by(|a, b| {
+                        a.cost
+                            .partial_cmp(&b.cost)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let sampled_count = best_candidates.len();
+                    for mut cand in best_candidates {
+                        cand.tel.sampled_k = sampled_count;
+                        if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
+                            return Ok((decision, lease));
+                        } else {
+                            signals.saw_busy = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Ordered safe fallbacks before returning an error when no primary healthy slot exists:
+        // (1) Soft-demoted channel (SlowTail / LowCache / SevereSlow) when all healthy backups are unavailable
+        if let Some((_, cand)) = fallbacks.soft_demoted {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                signals.saw_busy = true;
+            }
+        }
+        // (2) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
+        if let Some((_, cand)) = fallbacks.drain {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                signals.saw_busy = true;
+            }
+        }
+        // (3) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
+        if let Some((_, cand)) = fallbacks.slow_wave {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                signals.saw_busy = true;
+            }
+        }
+        // (4) Last-resort Open-breaker floor on Active slots ("永不自杀"): tried before failed cooling slots.
+        if let Some((_, cand)) = fallbacks.open_channel {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                return Ok(ok);
+            } else {
+                signals.saw_busy = true;
+            }
+        }
+        // (5) Earliest soft-cooldown single-flight probe fallback when pool isn't capacity-busy.
+        if !signals.saw_busy {
+            if let Some((_, mut cand)) = fallbacks.soft_cooldown {
+                cand.is_prob = true;
+                if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                    return Ok(ok);
+                } else {
+                    signals.saw_busy = true;
+                }
+            }
+        }
+
+        // 3. Classify rejection reason accurately for gateway HTTP status mapping
+        if !signals.saw_any_in_scope {
+            let any_registered = effective_providers
+                .iter()
+                .any(|p| arena.by_provider_tiers.get(*p).is_some_and(|m| !m.is_empty()));
+            if any_registered {
+                Err(RejectReason::AllDisabledOrQuarantined)
+            } else {
+                Err(RejectReason::EmptyScope)
+            }
+        } else if signals.saw_busy {
+            Err(RejectReason::AllBusy)
+        } else if let Some(reset) = signals.earliest_cooldown {
+            Err(RejectReason::AllCoolingDown {
+                earliest_reset_ms: reset,
+            })
+        } else if signals.saw_quota_exhausted {
+            Err(RejectReason::AllQuotaExhausted)
+        } else {
+            Err(RejectReason::AllDisabledOrQuarantined)
+        }
+    }
+
+    fn try_claim_half_open_candidates(
+        &self,
+        half_open_candidates: HashMap<String, (usize, PickCandidate)>,
+        req: &ScheduleRequest<'_>,
+        fallbacks: &mut FallbackBuckets,
+        signals: &mut RejectSignals,
+    ) -> Option<(ScheduleDecision, ConcurrencyLease)> {
+        let mut probe_list: Vec<(String, PickCandidate)> = half_open_candidates
+            .into_iter()
+            .map(|(prov, (_, cand))| (prov, cand))
+            .collect();
+        probe_list.sort_by(|a, b| {
+            a.1.cost
+                .partial_cmp(&b.1.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for (prov, cand) in probe_list {
+            if self
+                .channel_health
+                .try_claim_half_open_probe(&prov, req.model, req.now_ms)
+            {
+                if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
+                    return Some((decision, lease));
+                } else {
+                    self.channel_health
+                        .release_half_open_probe(&prov, req.model);
+                    signals.saw_busy = true;
+                }
+            } else {
+                let (streak, fail_pct_60s) =
+                    self.channel_health
+                        .outage_severity(&prov, req.model, req.now_ms);
+                let fallback_cost =
+                    (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cand.cost;
+                update_ranked_fallback(&mut fallbacks.open_channel, fallback_cost, cand);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_slices(
+        &self,
+        arena: &ArenaIndex,
+        policy: &P,
+        cfg: &SchedulerConfig,
+        req: &ScheduleRequest<'_>,
+        tier_slices: &[&[SlotId]],
+        route_override: Option<(i32, u32)>,
+        channel_evals: &HashMap<String, ChannelDisposition>,
+        has_non_open_backup: bool,
+        prov_views: &HashMap<&str, ProviderRuntimeView>,
+        prov_proxy_snaps: &HashMap<&str, ProviderProxySnapshot>,
+        slow_degraded_map: &HashMap<&str, bool>,
+        sample_k: usize,
+        sticky_migrated: bool,
+        tier_all_open: bool,
+        tier_all_soft_or_open: bool,
+        half_open_candidates: &mut HashMap<String, (usize, PickCandidate)>,
+        fallbacks: &mut FallbackBuckets,
+        signals: &mut RejectSignals,
+    ) -> Vec<PickCandidate> {
+        let total_in_tier: usize = tier_slices.iter().map(|s| s.len()).sum();
+        if total_in_tier == 0 {
+            return Vec::new();
+        }
+        let seed = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        let stride = coprime_stride(total_in_tier);
+        let start = (seed as usize) % total_in_tier;
+
+        let mut best_candidates: Vec<PickCandidate> = Vec::with_capacity(sample_k);
+        let mut evaluated = 0usize;
+        let mut open_sampled = 0usize;
+        let mut soft_demoted_sampled = 0usize;
+
+        for step in 0..total_in_tier {
+            let flat_idx = (start + step.wrapping_mul(stride)) % total_in_tier;
+            let slot_id = index_across_slices(tier_slices, flat_idx);
+            let slot = &arena.slots[slot_id.0 as usize];
+            if !self.slot_in_scope(slot, req) {
+                continue;
+            }
+            if req.soft_drain_ids.is_some_and(|set| set.contains(&slot.id)) {
+                continue;
+            }
+            let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
+            if !meta.enabled || !meta.has_credentials {
+                continue;
+            }
+            signals.saw_any_in_scope = true;
+            if meta.cooldown_until_ms > req.now_ms {
+                update_min(&mut signals.earliest_cooldown, meta.cooldown_until_ms);
+                continue;
+            }
+
+            let (effective_tier, channel_weight) = route_override
+                .map(|(t, w)| (t, w))
+                .unwrap_or((meta.priority_tier, 0));
+
+            let ch_disp = channel_evals
+                .get(meta.provider.as_str())
+                .copied()
+                .unwrap_or(ChannelDisposition::Healthy);
+            if ch_disp == ChannelDisposition::Open {
+                if req.attempt_index > 0 {
+                    update_min(
+                        &mut signals.earliest_cooldown,
+                        req.now_ms.saturating_add(30_000),
+                    );
                     continue;
                 }
-                let is_slow_degraded = slow_degraded_map
+                if open_sampled >= sample_k {
+                    if tier_all_open && evaluated == 0 {
+                        break;
+                    }
+                    continue;
+                }
+            } else if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
+                if req.attempt_index > 0 {
+                    update_min(
+                        &mut signals.earliest_cooldown,
+                        req.now_ms.saturating_add(30_000),
+                    );
+                    continue;
+                }
+                if half_open_candidates
                     .get(meta.provider.as_str())
-                    .copied()
-                    .unwrap_or(false);
+                    .is_some_and(|(cnt, _)| *cnt >= sample_k)
+                {
+                    continue;
+                }
+            }
 
-                let inflight_now = slot.inflight.load(Ordering::Acquire);
-                let is_soft_cooling = model_until.is_some()
-                    || matches!(
+            let (health_state, state_until, ewma_ttft, slow_streak, model_until) = {
+                let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+                let st = h.refresh_clock(req.now_ms);
+                let m_until = h.model_cooling_until(req.model, req.now_ms);
+                (st, h.state_until_ms, h.ewma_ttft_ms, h.slow_streak, m_until)
+            };
+            if matches!(health_state, HealthState::Quarantined) {
+                continue;
+            }
+            let is_slow_degraded = slow_degraded_map
+                .get(meta.provider.as_str())
+                .copied()
+                .unwrap_or(false);
+
+            let inflight_now = slot.inflight.load(Ordering::Acquire);
+            let is_soft_cooling = model_until.is_some()
+                || matches!(
+                    health_state,
+                    HealthState::SlowCooldown | HealthState::TempBackoff
+                );
+            if is_soft_cooling {
+                let soft_until = match (
+                    model_until,
+                    matches!(
                         health_state,
                         HealthState::SlowCooldown | HealthState::TempBackoff
-                    );
-                if is_soft_cooling {
-                    let soft_until = match (
-                        model_until,
-                        matches!(
-                            health_state,
-                            HealthState::SlowCooldown | HealthState::TempBackoff
-                        ),
-                    ) {
-                        (Some(m), true) if state_until > req.now_ms => m.max(state_until),
-                        (Some(m), _) => m,
-                        (None, _) => state_until,
+                    ),
+                ) {
+                    (Some(m), true) if state_until > req.now_ms => m.max(state_until),
+                    (Some(m), _) => m,
+                    (None, _) => state_until,
+                };
+                if soft_until > req.now_ms {
+                    update_min(&mut signals.earliest_cooldown, soft_until);
+                }
+                let channel_blocks_soft_probe = matches!(
+                    ch_disp,
+                    ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
+                ) && (req.attempt_index > 0 || has_non_open_backup);
+                let allow_soft_probe = !channel_blocks_soft_probe
+                    && !(is_slow_degraded
+                        && (req.attempt_index > 0
+                            || matches!(health_state, HealthState::SlowCooldown)));
+                if allow_soft_probe
+                    && inflight_now == 0
+                    && (meta.max_concurrent == 0 || inflight_now < meta.max_concurrent)
+                    && soft_until > req.now_ms
+                    && soft_until.saturating_sub(req.now_ms) <= 180_000
+                {
+                    let (band, ratio, weight, shadow) = {
+                        let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            q.band,
+                            q.ratio,
+                            q.config.new_flow_weight(q.band, q.ratio),
+                            q.dual_shadow_price,
+                        )
                     };
-                    if soft_until > req.now_ms {
-                        update_min(&mut earliest_cooldown, soft_until);
+                    if !matches!(band, QuotaBand::Exhausted)
+                        && fallbacks
+                            .soft_cooldown
+                            .as_ref()
+                            .is_none_or(|(best_until, _)| soft_until < *best_until)
+                    {
+                        let prov_view = prov_views
+                            .get(meta.provider.as_str())
+                            .cloned()
+                            .unwrap_or_default();
+                        let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
+                            prov_proxy_snaps,
+                            &meta.provider,
+                            &meta.proxy_group,
+                        );
+                        let view = NodeRuntimeView {
+                            slot_id: slot.slot_id,
+                            id: &slot.id,
+                            provider: &meta.provider,
+                            proxy_group: &meta.proxy_group,
+                            priority_tier: effective_tier,
+                            max_concurrent: meta.max_concurrent,
+                            inflight: inflight_now,
+                            health: health_state,
+                            quota_band: band,
+                            quota_ratio: ratio,
+                            quota_new_flow_weight: weight,
+                            ewma_ttft_ms: ewma_ttft,
+                            slow_streak,
+                            dual_shadow_price: shadow,
+                            total_dispatched: slot.dispatched.load(Ordering::Relaxed),
+                            proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
+                                &meta.provider,
+                                &meta.proxy_group,
+                                req.now_ms,
+                                &cfg.health,
+                            ),
+                            proxy_group_inflight: pg_inf,
+                            proxy_group_recent_dispatches: pg_rec,
+                            proxy_group_capacity_share: pg_share,
+                        };
+                        let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                        let tel = DecisionTelemetry {
+                            picked_slot: slot.slot_id.0,
+                            picked_provider: meta.provider.clone(),
+                            priority_tier: effective_tier,
+                            channel_weight,
+                            sticky_requested: !req.sticky_key.is_empty(),
+                            sticky_hit: false,
+                            sticky_migrated,
+                            quota_band: band,
+                            quota_ratio: ratio,
+                            quota_weight: weight,
+                            health_state,
+                            inflight_at_pick: inflight_now,
+                            max_concurrent: meta.max_concurrent,
+                            ewma_ttft_ms: ewma_ttft,
+                            attempt_deadline_ms: deadline,
+                            cost_score: (effective_tier as f64) * 10.0 + 5.0,
+                            pool_candidates: total_in_tier,
+                            sampled_k: 1,
+                            dual_shadow_price: shadow,
+                        };
+                        fallbacks.soft_cooldown = Some((
+                            soft_until,
+                            PickCandidate {
+                                cost: tel.cost_score,
+                                slot: slot.clone(),
+                                max_conc: meta.max_concurrent,
+                                is_prob: true,
+                                pg_counter,
+                                tel,
+                            },
+                        ));
                     }
-                    let channel_blocks_soft_probe = matches!(
+                }
+                continue;
+            }
+
+            let effective_cap = if matches!(health_state, HealthState::Probation) {
+                1
+            } else {
+                meta.max_concurrent
+            };
+            if effective_cap > 0 && inflight_now >= effective_cap {
+                signals.saw_busy = true;
+                continue;
+            }
+
+            let (band, ratio, weight, shadow) = {
+                let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
+                let w = q.config.new_flow_weight(q.band, q.ratio);
+                (q.band, q.ratio, w, q.dual_shadow_price)
+            };
+            if !band.allows_new_flow() {
+                signals.saw_quota_exhausted = true;
+                let allow_drain = matches!(band, QuotaBand::DrainOnly)
+                    && !matches!(
                         ch_disp,
                         ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
-                    ) && (req.attempt_index > 0 || has_non_open_backup);
-                    let allow_soft_probe = !channel_blocks_soft_probe
-                        && !(is_slow_degraded
-                            && (req.attempt_index > 0
-                                || matches!(health_state, HealthState::SlowCooldown)));
-                    if allow_soft_probe
-                        && inflight_now == 0
-                        && (meta.max_concurrent == 0 || inflight_now < meta.max_concurrent)
-                        && soft_until > req.now_ms
-                        && soft_until.saturating_sub(req.now_ms) <= 180_000
-                    {
-                        let (band, ratio, weight, shadow) = {
-                            let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
-                            (
-                                q.band,
-                                q.ratio,
-                                q.config.new_flow_weight(q.band, q.ratio),
-                                q.dual_shadow_price,
-                            )
-                        };
-                        if !matches!(band, QuotaBand::Exhausted)
-                            && soft_cooldown_fallback
-                                .as_ref()
-                                .is_none_or(|(best_until, _)| soft_until < *best_until)
-                        {
-                            let prov_view = prov_views
-                                .get(meta.provider.as_str())
-                                .cloned()
-                                .unwrap_or_default();
-                            let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
-                                &prov_proxy_snaps,
-                                &meta.provider,
-                                &meta.proxy_group,
-                            );
-                            let view = NodeRuntimeView {
-                                slot_id: slot.slot_id,
-                                id: &slot.id,
-                                provider: &meta.provider,
-                                proxy_group: &meta.proxy_group,
-                                priority_tier: meta.priority_tier,
-                                max_concurrent: meta.max_concurrent,
-                                inflight: inflight_now,
-                                health: health_state,
-                                quota_band: band,
-                                quota_ratio: ratio,
-                                quota_new_flow_weight: weight,
-                                ewma_ttft_ms: ewma_ttft,
-                                slow_streak,
-                                dual_shadow_price: shadow,
-                                total_dispatched: slot.dispatched.load(Ordering::Relaxed),
-                                proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
-                                    &meta.provider,
-                                    &meta.proxy_group,
-                                    req.now_ms,
-                                    &cfg.health,
-                                ),
-                                proxy_group_inflight: pg_inf,
-                                proxy_group_recent_dispatches: pg_rec,
-                                proxy_group_capacity_share: pg_share,
-                            };
-                            let deadline = policy.attempt_ttft_deadline_ms(
-                                &view,
-                                &prov_view,
-                                req,
-                            );
-                            let tel = DecisionTelemetry {
-                                picked_slot: slot.slot_id.0,
-                                picked_provider: meta.provider.clone(),
-                                priority_tier: meta.priority_tier,
-                                sticky_requested: !req.sticky_key.is_empty(),
-                                sticky_hit: false,
-                                sticky_migrated,
-                                quota_band: band,
-                                quota_ratio: ratio,
-                                quota_weight: weight,
-                                health_state,
-                                inflight_at_pick: inflight_now,
-                                max_concurrent: meta.max_concurrent,
-                                ewma_ttft_ms: ewma_ttft,
-                                attempt_deadline_ms: deadline,
-                                cost_score: (meta.priority_tier as f64) * 10.0 + 5.0,
-                                pool_candidates: total_in_tier,
-                                sampled_k: 1,
-                                dual_shadow_price: shadow,
-                            };
-                            soft_cooldown_fallback = Some((
-                                soft_until,
-                                PickCandidate {
-                                    cost: tel.cost_score,
-                                    slot: slot.clone(),
-                                    max_conc: meta.max_concurrent,
-                                    is_prob: true,
-                                    pg_counter,
-                                    tel,
-                                },
-                            ));
-                        }
-                    }
-                    continue;
-                }
-
-                let effective_cap = if matches!(health_state, HealthState::Probation) {
-                    1
-                } else {
-                    meta.max_concurrent
-                };
-                if effective_cap > 0 && inflight_now >= effective_cap {
-                    saw_busy = true;
-                    continue;
-                }
-
-                let (band, ratio, weight, shadow) = {
-                    let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
-                    let w = q.config.new_flow_weight(q.band, q.ratio);
-                    (q.band, q.ratio, w, q.dual_shadow_price)
-                };
-                if !band.allows_new_flow() {
-                    saw_quota_exhausted = true;
-                    let allow_drain = matches!(band, QuotaBand::DrainOnly)
-                        && !matches!(
+                    )
+                    && !(is_slow_degraded && req.attempt_index > 0);
+                if allow_drain {
+                    let cap = meta.max_concurrent.max(4) as f64;
+                    let util = (inflight_now as f64 + 1.0) / cap;
+                    let drain_cost = (effective_tier as f64) * 10.0
+                        + if is_slow_degraded { 10_000.0 } else { 0.0 }
+                        + if matches!(
                             ch_disp,
-                            ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
-                        )
-                        && !(is_slow_degraded && req.attempt_index > 0);
-                    if allow_drain {
-                        let cap = meta.max_concurrent.max(4) as f64;
-                        let util = (inflight_now as f64 + 1.0) / cap;
-                        let drain_cost = (meta.priority_tier as f64) * 10.0
-                            + if is_slow_degraded { 10_000.0 } else { 0.0 }
-                            + if matches!(
-                                ch_disp,
-                                ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
-                            ) {
-                                5_000.0
-                            } else {
-                                0.0
-                            }
-                            + (1.0 - ratio)
-                            + util
-                            + if matches!(health_state, HealthState::Probation) {
-                                0.35
-                            } else {
-                                0.0
-                            };
-                        if drain_fallback
-                            .as_ref()
-                            .is_none_or(|(best_cost, _)| drain_cost < *best_cost)
-                        {
-                            let prov_view = prov_views
-                                .get(meta.provider.as_str())
-                                .cloned()
-                                .unwrap_or_default();
-                            let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
-                                &prov_proxy_snaps,
+                            ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
+                        ) {
+                            5_000.0
+                        } else {
+                            0.0
+                        }
+                        + (1.0 - ratio)
+                        + util
+                        + if matches!(health_state, HealthState::Probation) {
+                            0.35
+                        } else {
+                            0.0
+                        };
+                    if fallbacks
+                        .drain
+                        .as_ref()
+                        .is_none_or(|(best_cost, _)| drain_cost < *best_cost)
+                    {
+                        let prov_view = prov_views
+                            .get(meta.provider.as_str())
+                            .cloned()
+                            .unwrap_or_default();
+                        let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
+                            prov_proxy_snaps,
+                            &meta.provider,
+                            &meta.proxy_group,
+                        );
+                        let view = NodeRuntimeView {
+                            slot_id: slot.slot_id,
+                            id: &slot.id,
+                            provider: &meta.provider,
+                            proxy_group: &meta.proxy_group,
+                            priority_tier: effective_tier,
+                            max_concurrent: meta.max_concurrent,
+                            inflight: inflight_now,
+                            health: health_state,
+                            quota_band: band,
+                            quota_ratio: ratio,
+                            quota_new_flow_weight: weight,
+                            ewma_ttft_ms: ewma_ttft,
+                            slow_streak,
+                            dual_shadow_price: shadow,
+                            total_dispatched: slot.dispatched.load(Ordering::Relaxed),
+                            proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
                                 &meta.provider,
                                 &meta.proxy_group,
-                            );
-                            let view = NodeRuntimeView {
-                                slot_id: slot.slot_id,
-                                id: &slot.id,
-                                provider: &meta.provider,
-                                proxy_group: &meta.proxy_group,
-                                priority_tier: meta.priority_tier,
-                                max_concurrent: meta.max_concurrent,
-                                inflight: inflight_now,
-                                health: health_state,
-                                quota_band: band,
-                                quota_ratio: ratio,
-                                quota_new_flow_weight: weight,
-                                ewma_ttft_ms: ewma_ttft,
-                                slow_streak,
-                                dual_shadow_price: shadow,
-                                total_dispatched: slot.dispatched.load(Ordering::Relaxed),
-                                proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
-                                    &meta.provider,
-                                    &meta.proxy_group,
-                                    req.now_ms,
-                                    &cfg.health,
-                                ),
-                                proxy_group_inflight: pg_inf,
-                                proxy_group_recent_dispatches: pg_rec,
-                                proxy_group_capacity_share: pg_share,
-                            };
-                            let deadline = policy.attempt_ttft_deadline_ms(
-                                &view,
-                                &prov_view,
-                                req,
-                            );
-                            let tel = DecisionTelemetry {
-                                picked_slot: slot.slot_id.0,
-                                picked_provider: meta.provider.clone(),
-                                priority_tier: meta.priority_tier,
-                                sticky_requested: !req.sticky_key.is_empty(),
-                                sticky_hit: false,
-                                sticky_migrated,
-                                quota_band: band,
-                                quota_ratio: ratio,
-                                quota_weight: weight,
-                                health_state,
-                                inflight_at_pick: inflight_now,
-                                max_concurrent: meta.max_concurrent,
-                                ewma_ttft_ms: ewma_ttft,
-                                attempt_deadline_ms: deadline,
-                                cost_score: drain_cost,
-                                pool_candidates: total_in_tier,
-                                sampled_k: 1,
-                                dual_shadow_price: shadow,
-                            };
-                            drain_fallback = Some((
-                                drain_cost,
-                                PickCandidate {
-                                    cost: drain_cost,
-                                    slot: slot.clone(),
-                                    max_conc: meta.max_concurrent,
-                                    is_prob: matches!(health_state, HealthState::Probation),
-                                    pg_counter,
-                                    tel,
-                                },
-                            ));
-                        }
+                                req.now_ms,
+                                &cfg.health,
+                            ),
+                            proxy_group_inflight: pg_inf,
+                            proxy_group_recent_dispatches: pg_rec,
+                            proxy_group_capacity_share: pg_share,
+                        };
+                        let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                        let tel = DecisionTelemetry {
+                            picked_slot: slot.slot_id.0,
+                            picked_provider: meta.provider.clone(),
+                            priority_tier: effective_tier,
+                            channel_weight,
+                            sticky_requested: !req.sticky_key.is_empty(),
+                            sticky_hit: false,
+                            sticky_migrated,
+                            quota_band: band,
+                            quota_ratio: ratio,
+                            quota_weight: weight,
+                            health_state,
+                            inflight_at_pick: inflight_now,
+                            max_concurrent: meta.max_concurrent,
+                            ewma_ttft_ms: ewma_ttft,
+                            attempt_deadline_ms: deadline,
+                            cost_score: drain_cost,
+                            pool_candidates: total_in_tier,
+                            sampled_k: 1,
+                            dual_shadow_price: shadow,
+                        };
+                        fallbacks.drain = Some((
+                            drain_cost,
+                            PickCandidate {
+                                cost: drain_cost,
+                                slot: slot.clone(),
+                                max_conc: meta.max_concurrent,
+                                is_prob: matches!(health_state, HealthState::Probation),
+                                pg_counter,
+                                tel,
+                            },
+                        ));
                     }
-                    continue;
                 }
+                continue;
+            }
 
-                let (pg_inf, pg_rec, pg_share, pg_counter) = proxy_stats_for(
-                    &prov_proxy_snaps,
+            let (pg_inf, pg_rec, pg_share, pg_counter) =
+                proxy_stats_for(prov_proxy_snaps, &meta.provider, &meta.proxy_group);
+            let view = NodeRuntimeView {
+                slot_id: slot.slot_id,
+                id: &slot.id,
+                provider: &meta.provider,
+                proxy_group: &meta.proxy_group,
+                priority_tier: effective_tier,
+                max_concurrent: meta.max_concurrent,
+                inflight: inflight_now,
+                health: health_state,
+                quota_band: band,
+                quota_ratio: ratio,
+                quota_new_flow_weight: weight,
+                ewma_ttft_ms: ewma_ttft,
+                slow_streak,
+                dual_shadow_price: shadow,
+                total_dispatched: slot.dispatched.load(Ordering::Relaxed),
+                proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
                     &meta.provider,
                     &meta.proxy_group,
-                );
-                let view = NodeRuntimeView {
-                    slot_id: slot.slot_id,
-                    id: &slot.id,
-                    provider: &meta.provider,
-                    proxy_group: &meta.proxy_group,
-                    priority_tier: meta.priority_tier,
-                    max_concurrent: meta.max_concurrent,
-                    inflight: inflight_now,
-                    health: health_state,
-                    quota_band: band,
-                    quota_ratio: ratio,
-                    quota_new_flow_weight: weight,
-                    ewma_ttft_ms: ewma_ttft,
-                    slow_streak,
-                    dual_shadow_price: shadow,
-                    total_dispatched: slot.dispatched.load(Ordering::Relaxed),
-                    proxy_wave_degraded: self.wave_guard.is_proxy_group_degraded(
-                        &meta.provider,
-                        &meta.proxy_group,
-                        req.now_ms,
-                        &cfg.health,
-                    ),
-                    proxy_group_inflight: pg_inf,
-                    proxy_group_recent_dispatches: pg_rec,
-                    proxy_group_capacity_share: pg_share,
-                };
-                let prov_view = prov_views
-                    .get(meta.provider.as_str())
-                    .cloned()
-                    .unwrap_or_default();
+                    req.now_ms,
+                    &cfg.health,
+                ),
+                proxy_group_inflight: pg_inf,
+                proxy_group_recent_dispatches: pg_rec,
+                proxy_group_capacity_share: pg_share,
+            };
+            let prov_view = prov_views
+                .get(meta.provider.as_str())
+                .cloned()
+                .unwrap_or_default();
 
-                if ch_disp == ChannelDisposition::Open {
-                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                        let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
-                        let cand = build_pick_candidate(
-                            slot,
-                            &meta,
-                            &view,
-                            deadline,
-                            cost,
-                            sticky_migrated,
-                            !req.sticky_key.is_empty(),
-                            total_in_tier,
-                            1,
-                            pg_counter,
-                        );
-                        let (streak, fail_pct_60s) = self.channel_health.outage_severity(
-                            &meta.provider,
-                            req.model,
-                            req.now_ms,
-                        );
-                        let rank_cost =
-                            (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cost;
-                        update_ranked_fallback(&mut open_channel_fallback, rank_cost, cand);
-                        open_sampled += 1;
-                        if tier_all_open && evaluated == 0 && open_sampled >= sample_k {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
-                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                        let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
-                        let cand = build_pick_candidate(
-                            slot,
-                            &meta,
-                            &view,
-                            deadline,
-                            cost,
-                            sticky_migrated,
-                            !req.sticky_key.is_empty(),
-                            total_in_tier,
-                            1,
-                            pg_counter,
-                        );
-                        half_open_candidates
-                            .entry(meta.provider.clone())
-                            .and_modify(|(cnt, best)| {
-                                *cnt += 1;
-                                if cost < best.cost {
-                                    *best = cand.clone();
-                                }
-                            })
-                            .or_insert((1, cand));
-                    }
-                    continue;
-                }
-
-                if is_slow_degraded {
-                    if req.attempt_index > 0 {
-                        update_min(&mut earliest_cooldown, req.now_ms.saturating_add(30_000));
-                        continue;
-                    }
-                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                        let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
-                        let cand = build_pick_candidate(
-                            slot,
-                            &meta,
-                            &view,
-                            deadline,
-                            cost,
-                            sticky_migrated,
-                            !req.sticky_key.is_empty(),
-                            total_in_tier,
-                            1,
-                            pg_counter,
-                        );
-                        update_ranked_fallback(&mut slow_wave_fallback, cost, cand);
-                    }
-                    continue;
-                }
-
-                if matches!(
-                    ch_disp,
-                    ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
-                ) {
-                    if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                        let deadline =
-                            policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
-                        let cand = build_pick_candidate(
-                            slot,
-                            &meta,
-                            &view,
-                            deadline,
-                            cost,
-                            sticky_migrated,
-                            !req.sticky_key.is_empty(),
-                            total_in_tier,
-                            1,
-                            pg_counter,
-                        );
-                        let rank_cost = cost
-                            + if ch_disp == ChannelDisposition::SevereSlow {
-                                500.0
-                            } else {
-                                0.0
-                            };
-                        update_ranked_fallback(&mut soft_demoted_fallback, rank_cost, cand);
-                        soft_demoted_sampled += 1;
-                        if tier_all_soft_or_open
-                            && evaluated == 0
-                            && soft_demoted_sampled >= sample_k * 2
-                        {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
+            if ch_disp == ChannelDisposition::Open {
                 if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
-                    evaluated += 1;
-                    let deadline =
-                        policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
-                    best_candidates.push(build_pick_candidate(
+                    let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                    let cand = build_pick_candidate(
                         slot,
                         &meta,
                         &view,
@@ -1374,134 +1736,141 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         sticky_migrated,
                         !req.sticky_key.is_empty(),
                         total_in_tier,
-                        evaluated,
+                        1,
+                        channel_weight,
                         pg_counter,
-                    ));
-                    if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64))
+                    );
+                    let (streak, fail_pct_60s) = self.channel_health.outage_severity(
+                        &meta.provider,
+                        req.model,
+                        req.now_ms,
+                    );
+                    let rank_cost = (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cost;
+                    update_ranked_fallback(&mut fallbacks.open_channel, rank_cost, cand);
+                    open_sampled += 1;
+                    if tier_all_open && evaluated == 0 && open_sampled >= sample_k {
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if ch_disp == ChannelDisposition::HalfOpenProbeCandidate {
+                if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                    let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                    let cand = build_pick_candidate(
+                        slot,
+                        &meta,
+                        &view,
+                        deadline,
+                        cost,
+                        sticky_migrated,
+                        !req.sticky_key.is_empty(),
+                        total_in_tier,
+                        1,
+                        channel_weight,
+                        pg_counter,
+                    );
+                    half_open_candidates
+                        .entry(meta.provider.clone())
+                        .and_modify(|(cnt, best)| {
+                            *cnt += 1;
+                            if cost < best.cost {
+                                *best = cand.clone();
+                            }
+                        })
+                        .or_insert((1, cand));
+                }
+                continue;
+            }
+
+            if is_slow_degraded {
+                if req.attempt_index > 0 {
+                    update_min(
+                        &mut signals.earliest_cooldown,
+                        req.now_ms.saturating_add(30_000),
+                    );
+                    continue;
+                }
+                if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                    let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                    let cand = build_pick_candidate(
+                        slot,
+                        &meta,
+                        &view,
+                        deadline,
+                        cost,
+                        sticky_migrated,
+                        !req.sticky_key.is_empty(),
+                        total_in_tier,
+                        1,
+                        channel_weight,
+                        pg_counter,
+                    );
+                    update_ranked_fallback(&mut fallbacks.slow_wave, cost, cand);
+                }
+                continue;
+            }
+
+            if matches!(
+                ch_disp,
+                ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
+            ) {
+                if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                    let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                    let cand = build_pick_candidate(
+                        slot,
+                        &meta,
+                        &view,
+                        deadline,
+                        cost,
+                        sticky_migrated,
+                        !req.sticky_key.is_empty(),
+                        total_in_tier,
+                        1,
+                        channel_weight,
+                        pg_counter,
+                    );
+                    let rank_cost = cost
+                        + if ch_disp == ChannelDisposition::SevereSlow {
+                            500.0
+                        } else {
+                            0.0
+                        };
+                    update_ranked_fallback(&mut fallbacks.soft_demoted, rank_cost, cand);
+                    soft_demoted_sampled += 1;
+                    if tier_all_soft_or_open
+                        && evaluated == 0
+                        && soft_demoted_sampled >= sample_k * 2
                     {
                         break;
                     }
                 }
+                continue;
             }
 
-            if !half_open_candidates.is_empty() && req.attempt_index == 0 {
-                let mut probe_list: Vec<(String, PickCandidate)> = half_open_candidates
-                    .into_iter()
-                    .map(|(prov, (_, cand))| (prov, cand))
-                    .collect();
-                probe_list.sort_by(|a, b| {
-                    a.1.cost
-                        .partial_cmp(&b.1.cost)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                for (prov, cand) in probe_list {
-                    if self
-                        .channel_health
-                        .try_claim_half_open_probe(&prov, req.model, req.now_ms)
-                    {
-                        if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
-                            return Ok((decision, lease));
-                        } else {
-                            self.channel_health
-                                .release_half_open_probe(&prov, req.model);
-                            saw_busy = true;
-                        }
-                    } else {
-                        let (streak, fail_pct_60s) =
-                            self.channel_health
-                                .outage_severity(&prov, req.model, req.now_ms);
-                        let fallback_cost =
-                            (streak as f64) * 1_000.0 + fail_pct_60s * 10.0 + cand.cost;
-                        update_ranked_fallback(&mut open_channel_fallback, fallback_cost, cand);
-                    }
-                }
-            }
-
-            if !best_candidates.is_empty() {
-                best_candidates.sort_by(|a, b| {
-                    a.cost
-                        .partial_cmp(&b.cost)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                let sampled_count = best_candidates.len();
-                for mut cand in best_candidates {
-                    cand.tel.sampled_k = sampled_count;
-                    if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
-                        return Ok((decision, lease));
-                    } else {
-                        saw_busy = true;
-                    }
+            if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
+                evaluated += 1;
+                let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
+                best_candidates.push(build_pick_candidate(
+                    slot,
+                    &meta,
+                    &view,
+                    deadline,
+                    cost,
+                    sticky_migrated,
+                    !req.sticky_key.is_empty(),
+                    total_in_tier,
+                    evaluated,
+                    channel_weight,
+                    pg_counter,
+                ));
+                if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64)) {
+                    break;
                 }
             }
         }
-
-        // 2b. Ordered safe fallbacks before returning an error when no primary healthy slot exists:
-        // (1) Soft-demoted channel (SlowTail / LowCache / SevereSlow) when all healthy backups are unavailable
-        if let Some((_, cand)) = soft_demoted_fallback {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
-                return Ok(ok);
-            } else {
-                saw_busy = true;
-            }
-        }
-        // (2) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
-        if let Some((_, cand)) = drain_fallback {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
-                return Ok(ok);
-            } else {
-                saw_busy = true;
-            }
-        }
-        // (3) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
-        if let Some((_, cand)) = slow_wave_fallback {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
-                return Ok(ok);
-            } else {
-                saw_busy = true;
-            }
-        }
-        // (4) Last-resort Open-breaker floor on Active slots ("永不自杀"): tried before failed cooling slots.
-        if let Some((_, cand)) = open_channel_fallback {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
-                return Ok(ok);
-            } else {
-                saw_busy = true;
-            }
-        }
-        // (5) Earliest soft-cooldown single-flight probe fallback when pool isn't capacity-busy.
-        if !saw_busy {
-            if let Some((_, mut cand)) = soft_cooldown_fallback {
-                cand.is_prob = true;
-                if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
-                    return Ok(ok);
-                } else {
-                    saw_busy = true;
-                }
-            }
-        }
-
-        // 3. Classify rejection reason accurately for gateway HTTP status mapping
-        if !saw_any_in_scope {
-            let any_registered = req
-                .allowed_providers
-                .iter()
-                .any(|p| arena.by_provider_tiers.get(*p).is_some_and(|m| !m.is_empty()));
-            if any_registered {
-                Err(RejectReason::AllDisabledOrQuarantined)
-            } else {
-                Err(RejectReason::EmptyScope)
-            }
-        } else if saw_busy {
-            Err(RejectReason::AllBusy)
-        } else if let Some(reset) = earliest_cooldown {
-            Err(RejectReason::AllCoolingDown {
-                earliest_reset_ms: reset,
-            })
-        } else if saw_quota_exhausted {
-            Err(RejectReason::AllQuotaExhausted)
-        } else {
-            Err(RejectReason::AllDisabledOrQuarantined)
-        }
+        best_candidates
     }
 
     /// Processes attempt outcome feedback: updates EWMA TTFT, slow cooldown, 4-band quota hysteresis,
@@ -2162,6 +2531,34 @@ impl<P: SchedulingPolicy> Scheduler<P> {
     }
 }
 
+#[derive(Default)]
+struct RejectSignals {
+    saw_any_in_scope: bool,
+    saw_busy: bool,
+    saw_quota_exhausted: bool,
+    earliest_cooldown: Option<i64>,
+}
+
+#[derive(Default)]
+struct FallbackBuckets {
+    soft_demoted: Option<(f64, PickCandidate)>,
+    drain: Option<(f64, PickCandidate)>,
+    slow_wave: Option<(f64, PickCandidate)>,
+    soft_cooldown: Option<(i64, PickCandidate)>,
+    open_channel: Option<(f64, PickCandidate)>,
+}
+
+fn provider_all_slices<'a>(arena: &'a ArenaIndex, provider: &str) -> Vec<&'a [SlotId]> {
+    let Some(tier_map) = arena.by_provider_tiers.get(provider) else {
+        return Vec::new();
+    };
+    tier_map
+        .values()
+        .filter(|list| !list.is_empty())
+        .map(Vec::as_slice)
+        .collect()
+}
+
 #[derive(Clone)]
 struct PickCandidate {
     cost: f64,
@@ -2183,12 +2580,14 @@ fn build_pick_candidate(
     sticky_requested: bool,
     pool_candidates: usize,
     sampled_k: usize,
+    channel_weight: u32,
     pg_counter: Option<Arc<ProxyGroupCounter>>,
 ) -> PickCandidate {
     let tel = DecisionTelemetry {
         picked_slot: slot.slot_id.0,
         picked_provider: meta.provider.clone(),
-        priority_tier: meta.priority_tier,
+        priority_tier: view.priority_tier,
+        channel_weight,
         sticky_requested,
         sticky_hit: false,
         sticky_migrated,
@@ -2247,6 +2646,7 @@ fn try_commit_candidate(
         attempt_ttft_deadline_ms: cand.tel.attempt_deadline_ms,
         sticky_hit: false,
         telemetry: cand.tel,
+        swrr_commit: None,
     };
     Some((decision, lease))
 }
@@ -2303,6 +2703,7 @@ fn build_decision(
     score: f64,
     pool_candidates: usize,
     sampled_k: usize,
+    channel_weight: u32,
 ) -> ScheduleDecision {
     ScheduleDecision {
         slot_id: slot.slot_id,
@@ -2314,6 +2715,7 @@ fn build_decision(
             picked_slot: slot.slot_id.0,
             picked_provider: view.provider.to_string(),
             priority_tier: view.priority_tier,
+            channel_weight,
             sticky_requested: sticky_hit || sticky_migrated,
             sticky_hit,
             sticky_migrated,
@@ -2330,6 +2732,7 @@ fn build_decision(
             sampled_k,
             dual_shadow_price: view.dual_shadow_price,
         },
+        swrr_commit: None,
     }
 }
 
@@ -4316,5 +4719,272 @@ mod tests {
         let (resting, quarantined) = scheduler.health_queue_facts(3_500);
         assert!(resting.contains_key("mm-1"));
         assert!(quarantined.is_empty());
+    }
+
+    #[test]
+    fn provider_routes_override_global_priority_tier_and_split_weights_independently_of_account_count() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        // Global priority gives codearts Tier 0 (20 accounts), officeace Tier 1 (2 accounts),
+        // and autoclaw Tier 5 (only 2 accounts).
+        for i in 0..20 {
+            let mut d = NodeDescriptor::new(format!("ca-{i}"), "codearts");
+            d.priority_tier = 0;
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        for i in 0..2 {
+            let mut d = NodeDescriptor::new(format!("oa-{i}"), "officeace");
+            d.priority_tier = 1;
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        for i in 0..2 {
+            let mut d = NodeDescriptor::new(format!("ac-{i}"), "autoclaw");
+            d.priority_tier = 5;
+            d.max_concurrent = 4;
+            nodes.push(d);
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        let providers = ["autoclaw", "codearts", "officeace"];
+        let base_req = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+
+        // 1) Strict per-model override: autoclaw Tier 0, codearts Tier 1 -> 100% autoclaw despite global Tier 5!
+        let strict_routes = [
+            ProviderRouteSpec {
+                provider: "autoclaw",
+                priority_tier: 0,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 1,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+        ];
+        for _ in 0..20 {
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&base_req, Some(&strict_routes), true)
+                .unwrap();
+            assert_eq!(dec.provider, "autoclaw");
+            assert_eq!(dec.telemetry.priority_tier, 0);
+            drop(lease);
+        }
+
+        // 2) Same-tier weighted split: autoclaw 70 vs codearts 30 (officeace Tier 1 failover).
+        // Even though codearts has 10x more accounts (20 vs 2), 20 picks must split strictly 14:6!
+        let weighted_routes = [
+            ProviderRouteSpec {
+                provider: "autoclaw",
+                priority_tier: 0,
+                weight: 70,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 0,
+                weight: 30,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "officeace",
+                priority_tier: 1,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+        ];
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for _ in 0..20 {
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&base_req, Some(&weighted_routes), true)
+                .unwrap();
+            *counts.entry(dec.provider.clone()).or_insert(0) += 1;
+            drop(lease);
+        }
+        assert_eq!(counts.get("autoclaw").copied().unwrap_or(0), 14, "counts={counts:?}");
+        assert_eq!(counts.get("codearts").copied().unwrap_or(0), 6, "counts={counts:?}");
+        assert_eq!(counts.get("officeace").copied().unwrap_or(0), 0, "counts={counts:?}");
+
+        // 3) Exhaust all autoclaw & codearts accounts -> seamlessly spills to Tier 1 officeace (no error!).
+        for i in 0..2 {
+            scheduler.update_quota(&format!("ac-{i}"), 0.0, Some(100.0));
+        }
+        for i in 0..20 {
+            scheduler.update_quota(&format!("ca-{i}"), 0.0, Some(100.0));
+        }
+        let (overflow_dec, overflow_lease) = scheduler
+            .schedule_with_routes(&base_req, Some(&weighted_routes), true)
+            .unwrap();
+        assert_eq!(overflow_dec.provider, "officeace");
+        assert_eq!(overflow_dec.telemetry.priority_tier, 1);
+        drop(overflow_lease);
+    }
+
+    #[test]
+    fn low_cache_ignores_non_reporting_providers_and_honors_ignore_low_cache_override() {
+        let scheduler = Scheduler::default();
+        let mut ac = NodeDescriptor::new("ac-0", "autoclaw");
+        ac.priority_tier = 0;
+        let mut ca = NodeDescriptor::new("ca-0", "codearts");
+        ca.priority_tier = 1;
+        scheduler.sync_nodes(&[ac, ca], 1_000);
+
+        // Bind sticky sessions on both providers.
+        for (nid, skey) in [("ac-0", "sess-ac"), ("ca-0", "sess-ca")] {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: nid.into(),
+                model: "glm-5.3".into(),
+                sticky_key: skey.into(),
+                sticky_ttl_ms: 900_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_000),
+                    total_ms: 2_000,
+                    prompt_tokens: 2_000,
+                    completion_tokens: 100,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 2_000,
+            });
+        }
+
+        // CodeArts reports 90% cache; AutoClaw NEVER reports cached_tokens (always 0).
+        for i in 0..20 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: "ca-0".into(),
+                model: "glm-5.3".into(),
+                sticky_key: "sess-ca".into(),
+                sticky_ttl_ms: 900_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_000),
+                    total_ms: 2_000,
+                    prompt_tokens: 10_000,
+                    completion_tokens: 100,
+                    cached_tokens: 9_000,
+                    credit_used: None,
+                },
+                now_ms: 5_000 + i * 200,
+            });
+            let act = scheduler.record_feedback(AttemptFeedback {
+                node_id: "ac-0".into(),
+                model: "glm-5.3".into(),
+                sticky_key: "sess-ac".into(),
+                sticky_ttl_ms: 900_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_000),
+                    total_ms: 2_000,
+                    prompt_tokens: 10_000,
+                    completion_tokens: 100,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 5_050 + i * 200,
+            });
+            assert_eq!(act, HostAction::None, "non-reporting provider must NOT trigger LowCache");
+        }
+
+        let evals = scheduler
+            .channel_health()
+            .evaluate_providers(&["autoclaw", "codearts"], "glm-5.3", 12_000);
+        assert_eq!(evals.get("autoclaw").copied(), Some(ChannelDisposition::Healthy));
+
+        // Now once AutoClaw reports real non-zero cache telemetry at degraded 40%, LowCache arms & fires.
+        for i in 0..16 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: "ac-0".into(),
+                model: "glm-5.3".into(),
+                sticky_key: "sess-ac".into(),
+                sticky_ttl_ms: 900_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(1_000),
+                    total_ms: 2_000,
+                    prompt_tokens: 10_000,
+                    completion_tokens: 100,
+                    cached_tokens: 4_000,
+                    credit_used: None,
+                },
+                now_ms: 20_000 + i * 200,
+            });
+        }
+        let evals2 = scheduler
+            .channel_health()
+            .evaluate_providers(&["autoclaw", "codearts"], "glm-5.3", 25_000);
+        assert_eq!(
+            evals2.get("autoclaw").copied(),
+            Some(ChannelDisposition::SoftDemoted(DemoteReason::LowCache))
+        );
+
+        let providers = ["autoclaw", "codearts"];
+        let req_new = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "sess-brand-new",
+            sticky_ttl_ms: 900_000,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 25_000,
+        };
+        // Without ignore_low_cache, new flow diverts to codearts.
+        let routes_default = [
+            ProviderRouteSpec {
+                provider: "autoclaw",
+                priority_tier: 0,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 1,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+        ];
+        let (dec_divert, l1) = scheduler
+            .schedule_with_routes(&req_new, Some(&routes_default), true)
+            .unwrap();
+        assert_eq!(dec_divert.provider, "codearts");
+        drop(l1);
+
+        // With ignore_low_cache=true on autoclaw, new flow stays on Tier 0 autoclaw.
+        let routes_ignore = [
+            ProviderRouteSpec {
+                provider: "autoclaw",
+                priority_tier: 0,
+                weight: 100,
+                ignore_low_cache: true,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 1,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+        ];
+        let (dec_keep, l2) = scheduler
+            .schedule_with_routes(&req_new, Some(&routes_ignore), true)
+            .unwrap();
+        assert_eq!(dec_keep.provider, "autoclaw");
+        drop(l2);
     }
 }
