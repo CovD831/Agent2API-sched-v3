@@ -990,12 +990,19 @@ impl RequestTelemetry {
                 status,
                 has_error,
             );
+            let raccoon_error: Option<&str> = match error_text.as_deref() {
+                Some(text) => Some(text),
+                None if status.is_some_and(|code| !(200..300).contains(&code)) => {
+                    Some("upstream_non_2xx")
+                }
+                None => None,
+            };
             self.note_attempt_raccoon(
                 attempts,
                 &account_id,
                 &provider,
                 &wire_model,
-                error_text.as_deref(),
+                raccoon_error,
             );
         }
     }

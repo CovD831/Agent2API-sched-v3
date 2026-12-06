@@ -438,8 +438,23 @@ impl GovernanceEngine {
 
             let (daily_hard, daily_soft) =
                 self.partition_daily_cap_for_providers(snapshot, &[provider], now_ms);
+            let (restriction_hard_raw, restriction_soft_raw) =
+                self.partition_restriction_account_ids(snapshot, &[provider], now_ms);
+            let restriction_hard: HashSet<String> = restriction_hard_raw
+                .into_iter()
+                .filter(|id| eligible_ids.contains(id.as_str()))
+                .collect();
+            let restriction_soft: HashSet<String> = restriction_soft_raw
+                .into_iter()
+                .filter(|id| eligible_ids.contains(id.as_str()))
+                .collect();
+            let restriction_sum =
+                self.restriction_guard
+                    .probe_provider(provider, &eligible_ids, now_ms);
+
             let mut base_excluded = daily_hard.clone();
             base_excluded.extend(daily_soft.iter().cloned());
+            base_excluded.extend(restriction_hard.iter().cloned());
             base_excluded.extend(unroutable.iter().cloned());
 
             let (sleep_hard, sleep_soft, sleep_sum) = self
@@ -458,6 +473,8 @@ impl GovernanceEngine {
 
             let mut all_paused = daily_hard.clone();
             all_paused.extend(daily_soft.iter().cloned());
+            all_paused.extend(restriction_hard.iter().cloned());
+            all_paused.extend(restriction_soft.iter().cloned());
             all_paused.extend(sleep_hard.iter().cloned());
             all_paused.extend(sleep_soft.iter().cloned());
             all_paused.extend(rhythm_hard.iter().cloned());
@@ -475,6 +492,13 @@ impl GovernanceEngine {
                     "awakeActive": awake_active,
                     "dailyCapHard": daily_hard.len(),
                     "dailyCapSoft": daily_soft.len(),
+                    "restrictionHard": restriction_hard.len(),
+                    "restrictionSoft": restriction_soft.len(),
+                    "restrictionBreakdown": {
+                        "blocked": restriction_sum.blocked,
+                        "probing": restriction_sum.probing,
+                        "probeExhausted": restriction_sum.probe_exhausted,
+                    },
                     "sleepHard": sleep_hard.len(),
                     "sleepSoft": sleep_soft.len(),
                     "sleepBreakdown": {

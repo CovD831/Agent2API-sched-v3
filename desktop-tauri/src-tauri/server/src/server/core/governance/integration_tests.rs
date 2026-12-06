@@ -2702,3 +2702,80 @@ fn channel_routing_dynamic_weight_adapts_when_daily_cap_shrinks_primary_pool() {
         },
     );
 }
+
+#[test]
+fn restriction_guard_probe_recovery_clears_state_and_surfaces_in_probe_summary() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::restriction_guard_probe_recovery_clears_state_and_surfaces_in_probe_summary"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["raccoon"]);
+            let now = 1_764_600_000_000_i64;
+            let gov = Arc::new(GovernanceEngine::new_at(None, now));
+            let (_dir, service, ids) = setup_store_and_service(
+                None,
+                gov.clone(),
+                &[
+                    ("rc-a", "raccoon", 10, true),
+                    ("rc-b", "raccoon", 20, true),
+                ],
+            );
+            let rc_a = ids[0].clone();
+            let snap = service.store_for_test().routing_snapshot_fresh();
+
+            // Trigger 200109 on rc-a -> hard-blocked for 4 hours and visible in probe_summary.
+            gov.observe_restriction_attempt(
+                &rc_a,
+                "raccoon",
+                Cohort::Untagged,
+                "sn-deepseek-v4-1-flash-1017",
+                Some("上游返回 429 [200109]"),
+                now,
+            );
+            let p_blocked = gov.probe_summary(&snap, now + 60_000);
+            let rc_blocked = &p_blocked["providers"]["raccoon"];
+            assert_eq!(rc_blocked["eligible"].as_u64(), Some(2));
+            assert_eq!(rc_blocked["restrictionHard"].as_u64(), Some(1));
+            assert_eq!(rc_blocked["restrictionBreakdown"]["blocked"].as_u64(), Some(1));
+            assert_eq!(rc_blocked["awakeActive"].as_u64(), Some(1));
+
+            // After 4h cooldown, rc-a enters probe phase.
+            let t_probe = now + 4 * 3_600_000 + 1_000;
+            let p_probing = gov.probe_summary(&snap, t_probe);
+            assert_eq!(
+                p_probing["providers"]["raccoon"]["restrictionBreakdown"]["probing"].as_u64(),
+                Some(1)
+            );
+            let acc_a = snap.by_id.get(&rc_a).expect("rc-a in snapshot");
+            assert!(gov.admission_for_sticky(acc_a, false, t_probe));
+            gov.observe_restriction_attempt(
+                &rc_a,
+                "raccoon",
+                Cohort::Untagged,
+                "sn-deepseek-v4-1-flash-1017",
+                None,
+                t_probe + 2_000,
+            );
+            assert!(gov.admission_for_sticky(acc_a, false, t_probe + 10_000));
+            gov.observe_restriction_attempt(
+                &rc_a,
+                "raccoon",
+                Cohort::Untagged,
+                "sn-deepseek-v4-1-flash-1017",
+                None,
+                t_probe + 12_000,
+            );
+
+            // After 2 clean probe successes, rc-a exits restricted state completely.
+            let p_recovered = gov.probe_summary(&snap, t_probe + 20_000);
+            let rc_rec = &p_recovered["providers"]["raccoon"];
+            assert_eq!(rc_rec["restrictionHard"].as_u64(), Some(0));
+            assert_eq!(rc_rec["restrictionBreakdown"]["blocked"].as_u64(), Some(0));
+            assert_eq!(rc_rec["restrictionBreakdown"]["probing"].as_u64(), Some(0));
+            assert_eq!(rc_rec["restrictionBreakdown"]["probeExhausted"].as_u64(), Some(0));
+            assert_eq!(rc_rec["awakeActive"].as_u64(), Some(2));
+        },
+    );
+}

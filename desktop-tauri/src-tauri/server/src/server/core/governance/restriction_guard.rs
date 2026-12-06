@@ -65,6 +65,8 @@ pub struct RestrictionGuardConfig {
     pub restricted_default_ms: i64,
     pub probe_quota: u32,
     pub probe_window_ms: i64,
+    /// Number of successful probe attempts (after `until_ms`) required to exit `RestrictedState`.
+    pub probe_recover_successes: u32,
     pub health_threshold_per_hour: u32,
     pub health_narrowed_share_pct: u32,
     pub health_recover_ms: i64,
@@ -91,6 +93,7 @@ impl Default for RestrictionGuardConfig {
             restricted_default_ms: 4 * 3_600_000,
             probe_quota: 3,
             probe_window_ms: 30 * 60_000,
+            probe_recover_successes: 2,
             health_threshold_per_hour: 5,
             health_narrowed_share_pct: 30,
             health_recover_ms: 2 * 3_600_000,
@@ -278,6 +281,7 @@ pub struct RestrictedState {
     pub until_ms: i64,
     pub probe_window_started_ms: i64,
     pub probe_used: u32,
+    pub probe_successes: u32,
 }
 
 impl RestrictedState {
@@ -286,6 +290,7 @@ impl RestrictedState {
             until_ms: now_ms + cfg.restricted_default_ms,
             probe_window_started_ms: 0,
             probe_used: 0,
+            probe_successes: 0,
         }
     }
 }
@@ -335,6 +340,30 @@ pub fn restricted_record_probe(
         state.probe_used = 0;
     }
     state.probe_used += 1;
+}
+
+/// Record a clean (non-error) attempt result during the post-cooldown probe phase.
+///
+/// Ignores successes observed while `now_ms < st.until_ms` so in-flight requests started before a
+/// restriction event cannot prematurely wipe out the cooldown window. Once `probe_successes`
+/// reaches `cfg.probe_recover_successes.max(1)`, clears `*state = None` and returns `Some(count)`.
+pub fn restricted_record_probe_success(
+    cfg: &RestrictionGuardConfig,
+    state: &mut Option<RestrictedState>,
+    now_ms: i64,
+) -> Option<u32> {
+    let st = state.as_mut()?;
+    if now_ms < st.until_ms {
+        return None;
+    }
+    st.probe_successes = st.probe_successes.saturating_add(1);
+    let threshold = cfg.probe_recover_successes.max(1);
+    if st.probe_successes >= threshold {
+        let recovered = st.probe_successes;
+        *state = None;
+        return Some(recovered);
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -739,6 +768,27 @@ impl GuardState {
         restricted_hit: bool,
         now_ms: i64,
     ) -> Option<RestrictionEvent> {
+        self.record_attempt_outcome(
+            account_id,
+            provider,
+            cohort,
+            model,
+            restricted_hit,
+            !restricted_hit,
+            now_ms,
+        )
+    }
+
+    pub fn record_attempt_outcome(
+        &mut self,
+        account_id: &str,
+        provider: &str,
+        cohort: Cohort,
+        model: &str,
+        restricted_hit: bool,
+        attempt_succeeded: bool,
+        now_ms: i64,
+    ) -> Option<RestrictionEvent> {
         let is_target = provider.eq_ignore_ascii_case(&self.target_provider);
         self.share_window.push_back((now_ms, is_target));
         let window_start = now_ms - SHARE_WINDOW_MS;
@@ -754,6 +804,7 @@ impl GuardState {
         }
         let cfg = self.cfg.clone();
         let mut event = None;
+        let mut recovered_probes: Option<u32> = None;
         let entry_cohort;
         {
             let entry = self.account_mut(account_id, cohort, now_ms);
@@ -781,7 +832,27 @@ impl GuardState {
                     attempts_prev_hour,
                     models_prev_day: models_today,
                 });
+            } else if attempt_succeeded {
+                recovered_probes =
+                    restricted_record_probe_success(&cfg, &mut entry.restricted, now_ms);
+                if recovered_probes.is_some() {
+                    // The account just finished a full restriction cooldown (default 4h) and
+                    // passed probes; start a fresh burst window instead of carrying a stale
+                    // pre-restriction `burst_started_ms` into an immediate phantom rest.
+                    entry.rhythm.phase = RhythmPhase::Burst;
+                    entry.rhythm.burst_started_ms = now_ms;
+                    entry.rhythm.rest_until_ms = 0;
+                    entry.rhythm.attempts_in_burst = 0;
+                }
             }
+        }
+        if let Some(count) = recovered_probes {
+            logging::log(
+                "[RestrictionGuard]",
+                &format!(
+                    "账号 {account_id} 探测恢复成功（{count} 次正常响应，模型 {model}），解除 restricted 休息态"
+                ),
+            );
         }
         let sample = AttemptSample {
             cohort: entry_cohort,
@@ -870,6 +941,13 @@ pub fn cohort_of(account: &Value) -> Cohort {
         .and_then(Value::as_str)
         .map(Cohort::parse)
         .unwrap_or(Cohort::Untagged)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestrictionProbeSummary {
+    pub blocked: usize,
+    pub probing: usize,
+    pub probe_exhausted: usize,
 }
 
 /// Owned per-server restriction & rhythm guard controller (zero process-global singletons).
@@ -1057,8 +1135,43 @@ impl RestrictionGuardController {
     ) -> Option<RestrictionEvent> {
         let restricted_hit = provider.eq_ignore_ascii_case(&self.target_provider)
             && error_text.is_some_and(detect_restriction);
+        let attempt_succeeded = !restricted_hit && error_text.is_none();
         self.with_state(|state| {
-            state.record_attempt(account_id, provider, cohort, model, restricted_hit, now_ms)
+            state.record_attempt_outcome(
+                account_id,
+                provider,
+                cohort,
+                model,
+                restricted_hit,
+                attempt_succeeded,
+                now_ms,
+            )
+        })
+    }
+
+    pub(crate) fn probe_provider(
+        &self,
+        provider: &str,
+        eligible_ids: &HashSet<&str>,
+        now_ms: i64,
+    ) -> RestrictionProbeSummary {
+        if !provider.eq_ignore_ascii_case(&self.target_provider) || eligible_ids.is_empty() {
+            return RestrictionProbeSummary::default();
+        }
+        self.with_state(|state| {
+            let mut summary = RestrictionProbeSummary::default();
+            for &id in eligible_ids {
+                let Some(entry) = state.accounts.get(id) else {
+                    continue;
+                };
+                match restricted_decide(&state.cfg, entry.restricted.as_ref(), now_ms) {
+                    RestrictedDecision::Clear => {}
+                    RestrictedDecision::Blocked { .. } => summary.blocked += 1,
+                    RestrictedDecision::Probe => summary.probing += 1,
+                    RestrictedDecision::ProbeExhausted { .. } => summary.probe_exhausted += 1,
+                }
+            }
+            summary
         })
     }
 
@@ -1452,5 +1565,126 @@ mod tests {
             PeekState::HardBlock
         );
         assert!(!state.admission_sticky("rc-200109", Cohort::Untagged, true, t0 + 1_000));
+    }
+
+    #[test]
+    fn restricted_recovers_after_probe_successes_and_exits_probe_limbo() {
+        let c = cfg();
+        let ctrl = RestrictionGuardController::new();
+        let acc = serde_json::json!({ "id": "acc-recover", "provider": "raccoon" });
+        let t0 = 1_000_000_000_000i64;
+
+        // 1) Trigger 200109 -> blocked for 4 hours.
+        ctrl.note_attempt("acc-recover", "raccoon", Cohort::Untagged, "m", Some("200109"), t0);
+        assert!(!ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t0 + 60_000));
+
+        // 2) After 4h cooldown, enter probe phase and admit probe 1 & 2.
+        let t_probe = t0 + c.restricted_default_ms + 1_000;
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe));
+        ctrl.note_attempt("acc-recover", "raccoon", Cohort::Untagged, "m", None, t_probe + 500);
+        // After 1st success (below probe_recover_successes=2), still in restricted probe state.
+        assert_eq!(ctrl.probe_used_for_test("acc-recover"), Some(1));
+
+        // 3) 2nd probe succeeds -> restricted state must be cleared back to None!
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe + 2_000));
+        ctrl.note_attempt("acc-recover", "raccoon", Cohort::Untagged, "m", None, t_probe + 2_500);
+        assert_eq!(ctrl.probe_used_for_test("acc-recover"), None);
+
+        // 4) Subsequent admissions well beyond probe_quota (3) must keep succeeding without 30m lock!
+        for i in 0..10 {
+            assert!(
+                ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe + 5_000 + i * 1_000),
+                "account should stay unlocked after probe recovery (iter {i})"
+            );
+        }
+    }
+
+    #[test]
+    fn inflight_success_during_block_window_does_not_clear_restriction() {
+        let ctrl = RestrictionGuardController::new();
+        let acc = serde_json::json!({ "id": "acc-inflight", "provider": "raccoon" });
+        let t0 = 1_000_000_000_000i64;
+
+        ctrl.note_attempt("acc-inflight", "raccoon", Cohort::Untagged, "m", Some("200109"), t0);
+        // Simulate concurrent requests started before t0 finishing cleanly during the 4h block.
+        for i in 1..=5 {
+            ctrl.note_attempt("acc-inflight", "raccoon", Cohort::Untagged, "m", None, t0 + i * 1_000);
+        }
+        assert!(
+            !ctrl.admission_peek_for_sticky_with_rhythm(&acc, false, false, t0 + 60_000),
+            "in-flight completions before until_ms must not clear 4h restriction"
+        );
+        assert_eq!(ctrl.probe_used_for_test("acc-inflight"), Some(0));
+    }
+
+    #[test]
+    fn non_restriction_error_during_probe_does_not_recover_or_reset_block() {
+        let c = cfg();
+        let ctrl = RestrictionGuardController::new();
+        let acc = serde_json::json!({ "id": "acc-err-probe", "provider": "raccoon" });
+        let t0 = 1_000_000_000_000i64;
+
+        ctrl.note_attempt("acc-err-probe", "raccoon", Cohort::Untagged, "m", Some("200109"), t0);
+        let t_probe = t0 + c.restricted_default_ms + 1_000;
+
+        // Probe 1 hits transient 502 (not 200109, not success) -> neither recovers nor resets 4h block.
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe));
+        ctrl.note_attempt(
+            "acc-err-probe",
+            "raccoon",
+            Cohort::Untagged,
+            "m",
+            Some("upstream 502 bad gateway"),
+            t_probe + 500,
+        );
+        assert_eq!(ctrl.probe_used_for_test("acc-err-probe"), Some(1));
+        assert!(
+            ctrl.admission_peek_for_sticky_with_rhythm(&acc, false, false, t_probe + 1_000),
+            "transient error must not re-enter 4h block"
+        );
+
+        // Probes 2 & 3 succeed -> clears restriction cleanly.
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe + 2_000));
+        ctrl.note_attempt("acc-err-probe", "raccoon", Cohort::Untagged, "m", None, t_probe + 2_500);
+        assert_eq!(ctrl.probe_used_for_test("acc-err-probe"), Some(2));
+
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe + 3_000));
+        ctrl.note_attempt("acc-err-probe", "raccoon", Cohort::Untagged, "m", None, t_probe + 3_500);
+        assert_eq!(ctrl.probe_used_for_test("acc-err-probe"), None);
+    }
+
+    #[test]
+    fn repeated_200109_during_probe_restarts_block_and_resets_probe_successes() {
+        let c = cfg();
+        let ctrl = RestrictionGuardController::new();
+        let acc = serde_json::json!({ "id": "acc-relapse", "provider": "raccoon" });
+        let t0 = 1_000_000_000_000i64;
+
+        ctrl.note_attempt("acc-relapse", "raccoon", Cohort::Untagged, "m", Some("200109"), t0);
+        let t_probe = t0 + c.restricted_default_ms + 1_000;
+
+        // 1st probe succeeds (probe_successes = 1), 2nd probe hits 200109 again!
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe));
+        ctrl.note_attempt("acc-relapse", "raccoon", Cohort::Untagged, "m", None, t_probe + 500);
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe + 1_000));
+        ctrl.note_attempt(
+            "acc-relapse",
+            "raccoon",
+            Cohort::Untagged,
+            "m",
+            Some("200109"),
+            t_probe + 1_500,
+        );
+        // Must be hard-blocked for a fresh 4 hours.
+        assert!(!ctrl.admission_peek_for_sticky_with_rhythm(&acc, false, false, t_probe + 60_000));
+
+        // After the second 4h cooldown, needs full probe_recover_successes (2) again, not 1.
+        let t_probe2 = t_probe + 1_500 + c.restricted_default_ms + 1_000;
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe2));
+        ctrl.note_attempt("acc-relapse", "raccoon", Cohort::Untagged, "m", None, t_probe2 + 500);
+        assert_eq!(ctrl.probe_used_for_test("acc-relapse"), Some(1));
+        assert!(ctrl.admission_for_sticky_with_rhythm(&acc, false, false, t_probe2 + 1_000));
+        ctrl.note_attempt("acc-relapse", "raccoon", Cohort::Untagged, "m", None, t_probe2 + 1_500);
+        assert_eq!(ctrl.probe_used_for_test("acc-relapse"), None);
     }
 }
