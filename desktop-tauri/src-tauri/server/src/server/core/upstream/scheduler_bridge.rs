@@ -227,6 +227,7 @@ impl GatewayScheduler {
 
         let mut descriptors = Vec::with_capacity(snapshot.accounts.len());
         let mut restore_apig_ids: Vec<String> = Vec::new();
+        let mut model_cooldowns_seed: Vec<(String, String, i64)> = Vec::new();
         for acc in &snapshot.accounts {
             let Some(id) = routing::account_id(acc) else {
                 continue;
@@ -257,10 +258,38 @@ impl GatewayScheduler {
                 && (!raw_needs_relogin || is_wrong_apig)
                 && !usage_dead;
             let max_concurrent = routing::max_concurrent_of(acc).min(u32::MAX as u64) as u32;
-            let cooldown_until_ms = acc
+            let upstream_cooldown = acc
                 .get("upstreamCooldownUntil")
-                .and_then(Value::as_i64)
+                .and_then(json_reset_at_ms)
                 .unwrap_or(0);
+            let account_policy_cooldown = acc
+                .pointer("/routingCooldowns/@account/resetAt")
+                .and_then(json_reset_at_ms)
+                .unwrap_or(0);
+            let cooldown_until_ms = upstream_cooldown.max(account_policy_cooldown);
+            if enabled && has_creds {
+                if let Some(rate_limits) = acc.get("rateLimits").and_then(Value::as_object) {
+                    for (model_key, entry) in rate_limits {
+                        if let Some(reset_at) = entry.get("resetAt").and_then(json_reset_at_ms) {
+                            if reset_at > now_ms {
+                                model_cooldowns_seed.push((id.to_string(), model_key.clone(), reset_at));
+                            }
+                        }
+                    }
+                }
+                if let Some(routing_cds) = acc.get("routingCooldowns").and_then(Value::as_object) {
+                    for (key, entry) in routing_cds {
+                        if key == "@account" {
+                            continue;
+                        }
+                        if let Some(reset_at) = entry.get("resetAt").and_then(json_reset_at_ms) {
+                            if reset_at > now_ms {
+                                model_cooldowns_seed.push((id.to_string(), key.clone(), reset_at));
+                            }
+                        }
+                    }
+                }
+            }
             let proxy_acc = snapshot
                 .public_by_id
                 .get(id)
@@ -300,6 +329,9 @@ impl GatewayScheduler {
         }
 
         self.inner.sync_nodes(&descriptors, now_ms);
+        if !model_cooldowns_seed.is_empty() {
+            self.inner.seed_model_cooldowns(&model_cooldowns_seed, now_ms);
+        }
         if !restore_apig_ids.is_empty() {
             let mut restored = 0usize;
             for aid in &restore_apig_ids {
@@ -319,6 +351,12 @@ impl GatewayScheduler {
         self.synced_catalog_gen.store(gen, Ordering::Release);
         self.last_sync_ms.store(now_ms, Ordering::Release);
     }
+}
+
+fn json_reset_at_ms(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
 }
 
 fn extract_proxy_group(acc: &Value) -> String {
@@ -837,6 +875,7 @@ fn try_select_fast_inner(
                     continue;
                 };
 
+                lease.commit_dispatch(now);
                 if let Some(swrr_commit) = decision.swrr_commit.as_ref() {
                     service.scheduler.inner.commit_swrr(swrr_commit);
                 }
@@ -923,6 +962,62 @@ fn try_select_fast_inner(
                     "所有启用中的账号均处于低额度保护波段（DrainOnly/Exhausted），暂无可承接新会话的账号",
                 )
                 .with_code("quota_band_exhausted")));
+            }
+            Err(RejectReason::AllSoftDrained) => {
+                if !commit_probe {
+                    return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
+                }
+                if let Some(blocked) = share_blocked_provider.as_deref() {
+                    if active_providers
+                        .iter()
+                        .all(|p| p.eq_ignore_ascii_case(blocked))
+                    {
+                        return Some(Err(
+                            crate::server::core::governance::share_regulator::share_capped_error(
+                                keys.request_model(),
+                                blocked,
+                            ),
+                        ));
+                    }
+                }
+                if all_enabled_accounts_daily_capped(
+                    &snapshot,
+                    &active_providers,
+                    &daily_all,
+                    request_routing.excluded_set.as_deref(),
+                ) {
+                    return Some(Err(
+                        crate::server::core::governance::daily_cap::daily_cap_error(
+                            daily_all.len(),
+                        ),
+                    ));
+                }
+                let mut reasons: Vec<String> = Vec::new();
+                if !rhythm_soft.is_empty() {
+                    reasons.push(format!("使用节律软排空 {}", rhythm_soft.len()));
+                }
+                if !daily_soft.is_empty() {
+                    reasons.push(format!("每日上限软排空 {}", daily_soft.len()));
+                }
+                if !sleep_soft.is_empty() {
+                    reasons.push(format!("作息睡眠软排空 {}", sleep_soft.len()));
+                }
+                if !raccoon_soft.is_empty() {
+                    reasons.push(format!("防封限流软排空 {}", raccoon_soft.len()));
+                }
+                if !sticky_only_providers.is_empty() {
+                    reasons.push(format!("份额管制仅保粘性 {}", sticky_only_providers.join("/")));
+                }
+                let detail = if reasons.is_empty() {
+                    "治理软排空".to_string()
+                } else {
+                    reasons.join("、")
+                };
+                return Some(Err(GatewayError::with_status(
+                    503,
+                    format!("当前路由可用账号均处于治理软排空（{detail}），仅承接已有粘性会话，暂无可承接新会话的账号"),
+                )
+                .with_code("governance_soft_drained")));
             }
             Err(RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined | RejectReason::PinnedMismatch) => {
                 if !commit_probe {
@@ -1131,6 +1226,12 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::RateLimited {
             reset_at_ms: Some(now_ms + 300_000),
         }
+    } else if error.status_code == 403
+        && (msg.contains("当前使用人数较多") || msg.contains("系统繁忙"))
+    {
+        AttemptFeedbackKind::RateLimited {
+            reset_at_ms: Some(now_ms + 60_000),
+        }
     } else if error.status_code >= 500 || error.status_code == 408 {
         AttemptFeedbackKind::TransientFailure {
             is_network_or_proxy: is_upstream_outage_transient(
@@ -1218,6 +1319,7 @@ pub(crate) fn is_upstream_outage_transient(
                 | "account_busy"
                 | "routing_cooldown"
                 | "quota_band_exhausted"
+                | "governance_soft_drained"
                 | "route_empty"
                 | "officeace_share_capped"
                 | "provider_share_capped"
@@ -1969,6 +2071,109 @@ mod tests {
                 // Once balance recovers above threshold (250 >= 150), node recovers immediately without waiting for resync.
                 limiter::sources::note(id_low, &json!({ "totalLeft": 250.0 }), "");
                 assert_eq!(bands(), (2, 0));
+            },
+        );
+    }
+
+    #[test]
+    fn persisted_policy_cooldowns_prewarm_scheduler_and_peek_does_not_inflate_dispatched() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::persisted_policy_cooldowns_prewarm_scheduler_and_peek_does_not_inflate_dispatched"
+            ),
+            || {
+                use crate::server::config::error_policy::{
+                    CooldownMode, CooldownScope, ErrorAction, ErrorKind, ErrorRule,
+                };
+                use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+                use crate::server::core::account_store::AccountStore;
+                use crate::server::core::auth::AuthService;
+                use crate::server::core::routing;
+                use crate::server::core::upstream::route_context::RequestRouting;
+                use crate::server::core::upstream::UpstreamService;
+                use crate::server::db::Db;
+                use serde_json::json;
+
+                let _vis = TestVisibleProvidersGuard::allow(&["autoclaw"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("sched-prewarm.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+                let mut ids = Vec::new();
+                for hint in ["ac-1", "ac-2", "ac-3"] {
+                    let added = store
+                        .plugin_upsert_account(
+                            hint,
+                            "autoclaw",
+                            hint,
+                            &json!({ "uid": hint, "accessToken": format!("at-{hint}") }),
+                            &json!({}),
+                            false,
+                        )
+                        .unwrap();
+                    ids.push(added["id"].as_str().unwrap().to_string());
+                }
+                let (ac1, ac2, ac3) = (&ids[0], &ids[1], &ids[2]);
+
+                // Persist an account-level cooldown on ac1 and a model-level cooldown on ac2 BEFORE scheduler initializes
+                let acc_rule = ErrorRule {
+                    id: "bal-acc".into(),
+                    name: "Balance".into(),
+                    kind: ErrorKind::Balance,
+                    statuses: vec![429],
+                    code: String::new(),
+                    provider: "*".into(),
+                    model: String::new(),
+                    enabled: true,
+                    action: ErrorAction::SwitchAccount,
+                    cooldown: CooldownMode::Fixed,
+                    fallback_seconds: 600,
+                    exponential: false,
+                    fallback_cap_seconds: 600,
+                    scope: CooldownScope::Account,
+                };
+                store
+                    .mark_policy_cooldown(ac1, "glm-5.3", CooldownScope::Account, 429, None, None, "out", &acc_rule, 0)
+                    .unwrap();
+                let model_rule = ErrorRule {
+                    scope: CooldownScope::Model,
+                    ..acc_rule
+                };
+                store
+                    .mark_policy_cooldown(ac2, "glm-5.3", CooldownScope::Model, 429, None, None, "free quota", &model_rule, 0)
+                    .unwrap();
+
+                // Fresh UpstreamService simulates cold restart loading persisted cooldowns from DB
+                let service =
+                    UpstreamService::new(store.clone(), AuthService::for_store(store.clone()));
+                let routing_cfg =
+                    RequestRouting::capture_request("glm-5.3", &service.store, &json!({}), None, true)
+                        .unwrap();
+                let keys = routing::CooldownKeys::new("glm-5.3");
+
+                // Read-only peek must pick ac3 and leave total_dispatched == 0
+                let peek = super::try_peek_next_fast(&service, &["autoclaw"], &keys, &[], None, &routing_cfg);
+                assert_eq!(
+                    peek.as_ref().and_then(|o| o.as_ref()).and_then(|v| v["id"].as_str()),
+                    Some(ac3.as_str())
+                );
+                assert_eq!(
+                    service.scheduler.inner.probe_summary(crate::server::logging::now_ms()).total_dispatched,
+                    0,
+                    "try_peek_next_fast must not inflate total_dispatched"
+                );
+
+                // Confirmed pick selects ac3 cleanly with total_dispatched == 1 (no rejected-pick inflation!)
+                let (picked, lease) = super::try_select_fast(&service, &["autoclaw"], &keys, &[], None, "", &routing_cfg)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(picked.account_id.as_deref(), Some(ac3.as_str()));
+                drop(lease);
+                assert_eq!(
+                    service.scheduler.inner.probe_summary(crate::server::logging::now_ms()).total_dispatched,
+                    1,
+                    "confirmed pick must increment total_dispatched by exactly 1"
+                );
             },
         );
     }

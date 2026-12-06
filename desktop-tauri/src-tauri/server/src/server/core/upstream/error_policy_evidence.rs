@@ -32,6 +32,46 @@ pub(super) fn is_codearts_concurrent_limit(provider: &str, status: u16, body: &V
         })
 }
 
+pub(super) fn is_autoclaw_free_tier_busy(provider: &str, status: u16, body: &Value) -> bool {
+    matches!(provider, "autoclaw" | "autoclaw-intl")
+        && status == 403
+        && message_texts(body).any(|text| {
+            text.contains("当前使用人数较多") || text.contains("系统繁忙")
+        })
+}
+
+pub(super) fn is_model_auth_unrefreshable(status: u16, code: &str, body: &Value) -> bool {
+    status == 401
+        && (matches!(code, "APIG.1009" | "1009")
+            || message_texts(body).any(|text| {
+                text.contains("APIG.1009") || text.contains("AppKey or AppSecret is invalid")
+            }))
+}
+
+pub(super) fn is_model_scoped_balance(body: &Value) -> bool {
+    let mut has_model_free_quota = false;
+    let mut has_account_balance = false;
+    for text in message_texts(body) {
+        let lower = text.to_ascii_lowercase();
+        if text.contains("免费额度已用完") || text.contains("其他模型可能仍可使用") {
+            has_model_free_quota = true;
+        }
+        if text.contains("TM.00001050")
+            || text.contains("积分余额不足")
+            || text.contains("余额不足")
+            || text.contains("积分不足")
+            || lower.contains("credits have been exhausted")
+            || lower.contains("credit balance is too low")
+            || lower.contains("insufficient balance")
+            || lower.contains("insufficient credit")
+            || lower.contains("out of credits")
+        {
+            has_account_balance = true;
+        }
+    }
+    has_model_free_quota && !has_account_balance
+}
+
 pub(crate) fn is_provider_payload_too_large(provider: &str, status: u16, code: &str, body: &Value) -> bool {
     if status == 413
         || matches!(code, "payload_too_large" | "request_too_large" | "plugin_request_too_large")
@@ -114,7 +154,9 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     if is_cloudwaf_or_challenge_transient(status, body) {
         return ErrorKind::Transient;
     }
-    if is_account_auth_refresh_failure(status, code, body) {
+    if is_account_auth_refresh_failure(status, code, body)
+        || is_model_auth_unrefreshable(status, code, body)
+    {
         return ErrorKind::Auth;
     }
     if matches!(code, "account_model_unavailable" | "account_model_permissions_unknown" | "model_not_available_for_account"
@@ -137,7 +179,9 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     }) {
         return ErrorKind::Balance;
     }
-    if is_codearts_concurrent_limit(provider, status, body) {
+    if is_codearts_concurrent_limit(provider, status, body)
+        || is_autoclaw_free_tier_busy(provider, status, body)
+    {
         return ErrorKind::RateLimit;
     }
     if is_provider_payload_too_large(provider, status, code, body) {

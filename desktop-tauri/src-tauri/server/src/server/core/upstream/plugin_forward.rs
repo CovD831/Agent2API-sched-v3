@@ -144,6 +144,11 @@ fn is_explicit_pre_exec_rejection(error: &GatewayError) -> bool {
     {
         return true;
     }
+    if error.status_code == 403
+        && (error.message.contains("当前使用人数较多") || error.message.contains("系统繁忙"))
+    {
+        return true;
+    }
     error.status_code == 400
         && (error.message.contains("TM.00001050")
             || error.message.contains("credits have been exhausted")
@@ -188,5 +193,16 @@ mod tests {
         assert!(is_explicit_pre_exec_rejection(&status_413));
         assert!(is_explicit_pre_exec_rejection(&plugin_too_large));
         assert!(!is_explicit_pre_exec_rejection(&generic_400));
+    }
+
+    #[test]
+    fn autoclaw_403_free_tier_busy_allows_replay_unfreeze() {
+        let busy = GatewayError::with_status(
+            403,
+            "上游返回 403：当前使用人数较多，系统繁忙，请稍后再试",
+        );
+        let generic_403 = GatewayError::with_status(403, "ModelArts.81011: forbidden");
+        assert!(is_explicit_pre_exec_rejection(&busy));
+        assert!(!is_explicit_pre_exec_rejection(&generic_403));
     }
 }

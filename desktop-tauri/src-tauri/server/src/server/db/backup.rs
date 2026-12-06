@@ -660,6 +660,7 @@ fn format_sql_blob(bytes: &[u8]) -> String {
 fn table_row_counts(conn: &Connection, skip: &[&str]) -> Vec<Value> {
     let known = [
         "kv",
+        "background_task_states",
         "accounts",
         "logs",
         "requests",

@@ -15,6 +15,9 @@ pub(crate) struct LimiterEvent<'a> {
 
 impl LimiterEvent<'_> {
     fn insert(&self, conn: &rusqlite::Connection) -> rusqlite::Result<Option<i64>> {
+        if !limiter::counter::should_record_event(self.account) {
+            return Ok(None);
+        }
         limiter::counter::insert_event(conn, self.account, self.request, self.model,
             self.channel, self.tokens, self.started_at)
     }

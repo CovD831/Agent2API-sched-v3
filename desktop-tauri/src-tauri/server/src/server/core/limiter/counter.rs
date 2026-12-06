@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use chrono::{Datelike, Duration, Local, TimeZone};
 use rusqlite::{params, params_from_iter};
@@ -103,7 +103,37 @@ fn slot() -> &'static Mutex<Facts> {
     FACTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn install(db: Option<Db>) { let _ = DB.set(db); }
+enum TrackedWindowed {
+    Uninitialized,
+    Initialized(HashSet<String>),
+}
+
+fn tracked_slot() -> &'static RwLock<TrackedWindowed> {
+    static TRACKED: OnceLock<RwLock<TrackedWindowed>> = OnceLock::new();
+    TRACKED.get_or_init(|| RwLock::new(TrackedWindowed::Uninitialized))
+}
+
+/// 仅当账号配置了本地周期计数规则（`Metric::Tokens` / `Metric::Requests`）或尚未完成首轮刷新时，
+/// 才向 `account_limiter_events` 落库，避免纯余额规则场景每请求无意义写表。
+pub fn should_record_event(account_id: &str) -> bool {
+    if account_id.is_empty() {
+        return false;
+    }
+    let Ok(guard) = tracked_slot().read() else {
+        return true;
+    };
+    match &*guard {
+        TrackedWindowed::Uninitialized => true,
+        TrackedWindowed::Initialized(set) => set.contains(account_id),
+    }
+}
+
+pub fn install(db: Option<Db>) {
+    let _ = DB.set(db);
+    if let Ok(mut tracked) = tracked_slot().write() {
+        *tracked = TrackedWindowed::Uninitialized;
+    }
+}
 
 pub fn facts() -> Facts {
     let Ok(mut facts) = slot().lock() else { return Facts::new() };
@@ -141,7 +171,10 @@ pub(crate) fn next_change(now: i64) -> Option<i64> {
     }).min()
 }
 
-pub fn invalidate() { if let Ok(mut facts) = slot().lock() { facts.clear(); } }
+pub fn invalidate() {
+    if let Ok(mut facts) = slot().lock() { facts.clear(); }
+    if let Ok(mut tracked) = tracked_slot().write() { *tracked = TrackedWindowed::Uninitialized; }
+}
 
 pub fn channel_of(account: &serde_json::Value) -> String {
     account.get("quotaChannel").or_else(|| account.get("zcodePlan"))
@@ -213,53 +246,73 @@ pub fn refresh_account(account: &serde_json::Value) {
 }
 
 fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
-    let Some(db) = DB.get().and_then(Option::as_ref) else { return };
     let now = logging::now_ms();
     let mut queries = HashMap::new();
+    let mut tracked_ids = HashSet::new();
     let ids: Vec<&str> = accounts.iter().filter_map(|account| account.get("id").and_then(serde_json::Value::as_str)).collect();
     for account in accounts {
         let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else { continue };
         for group in super::groups::effective_groups(account) {
             for condition in group.conditions {
                 if matches!(condition.metric, Metric::Tokens | Metric::Requests) {
+                    tracked_ids.insert(id.to_string());
                     queries.insert((id.to_string(), key(&condition)), condition);
                 }
             }
         }
     }
+    if let Ok(mut tracked) = tracked_slot().write() {
+        if replace {
+            *tracked = TrackedWindowed::Initialized(tracked_ids);
+        } else if let TrackedWindowed::Initialized(set) = &mut *tracked {
+            for id in &ids {
+                set.remove(*id);
+            }
+            set.extend(tracked_ids);
+        }
+    }
+    let Some(db) = DB.get().and_then(Option::as_ref) else { return };
     {
         let mut slot = match slot().lock() { Ok(slot) => slot, Err(_) => return };
-        let fresh = db.with_read(|conn| -> rusqlite::Result<Facts> {
-            let watermark: i64 = conn.query_row("SELECT COALESCE(MAX(row_id), 0) FROM account_limiter_events", [], |row| row.get(0))?;
-            let mut facts = Facts::new();
-            let mut statement = conn.prepare(
-                "SELECT ts, model, tokens, requests FROM account_limiter_events \
-                 WHERE account_id = ?1 AND ts >= ?2 AND (?3 = 0 OR ts < ?3) \
-                 AND (?4 = '' OR channel = ?4) ORDER BY ts")?;
-            for ((id, key), condition) in queries {
-                let Some(window) = window_for(&condition) else { continue };
-                let (start, end) = window_bounds(&window, now);
-                let channel = condition.source.as_ref().map(|source| source.channel.as_str()).unwrap_or("");
-                let rows = statement.query_map(params![id, start, end, channel], |row| {
-                    Ok(Event { ts: row.get(0)?, model: row.get(1)?, tokens: row.get(2)?, requests: row.get(3)? })
-                })?;
-                let mut count = Count { start, end, watermark, window,
-                    models: models_for(&condition).to_vec(), channel: channel.to_string(), ..Count::default() };
-                for row in rows {
-                    let event = row?;
-                    if count.models.is_empty() || count.models.iter().any(|wanted| wanted.eq_ignore_ascii_case(&event.model)) {
-                        count.add(event);
-                    }
-                }
-                facts.insert((id, key), count);
-            }
-            Ok(facts)
-        }).and_then(Result::ok);
-        if let Some(fresh) = fresh {
-            if replace { *slot = fresh; }
-            else {
+        if queries.is_empty() {
+            if replace {
+                slot.clear();
+            } else {
                 slot.retain(|(id, _), _| !ids.contains(&id.as_str()));
-                slot.extend(fresh);
+            }
+        } else {
+            let fresh = db.with_read(|conn| -> rusqlite::Result<Facts> {
+                let watermark: i64 = conn.query_row("SELECT COALESCE(MAX(row_id), 0) FROM account_limiter_events", [], |row| row.get(0))?;
+                let mut facts = Facts::new();
+                let mut statement = conn.prepare(
+                    "SELECT ts, model, tokens, requests FROM account_limiter_events \
+                     WHERE account_id = ?1 AND ts >= ?2 AND (?3 = 0 OR ts < ?3) \
+                     AND (?4 = '' OR channel = ?4) ORDER BY ts")?;
+                for ((id, key), condition) in queries {
+                    let Some(window) = window_for(&condition) else { continue };
+                    let (start, end) = window_bounds(&window, now);
+                    let channel = condition.source.as_ref().map(|source| source.channel.as_str()).unwrap_or("");
+                    let rows = statement.query_map(params![id, start, end, channel], |row| {
+                        Ok(Event { ts: row.get(0)?, model: row.get(1)?, tokens: row.get(2)?, requests: row.get(3)? })
+                    })?;
+                    let mut count = Count { start, end, watermark, window,
+                        models: models_for(&condition).to_vec(), channel: channel.to_string(), ..Count::default() };
+                    for row in rows {
+                        let event = row?;
+                        if count.models.is_empty() || count.models.iter().any(|wanted| wanted.eq_ignore_ascii_case(&event.model)) {
+                            count.add(event);
+                        }
+                    }
+                    facts.insert((id, key), count);
+                }
+                Ok(facts)
+            }).and_then(Result::ok);
+            if let Some(fresh) = fresh {
+                if replace { *slot = fresh; }
+                else {
+                    slot.retain(|(id, _), _| !ids.contains(&id.as_str()));
+                    slot.extend(fresh);
+                }
             }
         }
     }
@@ -449,7 +502,7 @@ fn maybe_prune_expired(db: &Db, accounts: &[serde_json::Value], now: i64) {
 }
 
 pub fn note(id: &str, request_id: &str, model: &str, channel: &str, tokens: i64, ts: i64) -> bool {
-    if id.is_empty() { return false; }
+    if !should_record_event(id) { return false; }
     let Some(db) = DB.get().and_then(Option::as_ref) else { return false };
     let inserted = db.with_mut(|conn| {
         insert_event(conn, id, request_id, model, channel, tokens, ts)

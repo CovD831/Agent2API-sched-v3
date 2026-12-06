@@ -67,9 +67,13 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     let account_model = matches!(code.as_str(), "account_model_unavailable" | "model_not_available_for_account");
     let account_permissions_unknown = code == "account_model_permissions_unknown";
     let account_auth_refresh_dead = evidence::is_account_auth_refresh_failure(status, &code, body);
+    let model_auth_unrefreshable = evidence::is_model_auth_unrefreshable(status, &code, body);
     let concurrent_limit = evidence::is_codearts_concurrent_limit(provider, status, body);
+    let autoclaw_busy = evidence::is_autoclaw_free_tier_busy(provider, status, body);
+    let model_scoped_balance = kind == ErrorKind::Balance && evidence::is_model_scoped_balance(body);
     let payload_too_large = evidence::is_provider_payload_too_large(provider, status, &code, body);
-    let hard_stop = explicit_stop || (!concurrent_limit && !payload_too_large && evidence::hard_stop(status, &code))
+    let hard_stop = explicit_stop
+        || (!concurrent_limit && !payload_too_large && !autoclaw_busy && evidence::hard_stop(status, &code))
         || matches!(kind, ErrorKind::BadRequest | ErrorKind::Content)
         || local && status == 501 && !account_model && !account_permissions_unknown && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
@@ -87,10 +91,14 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
         action = ErrorAction::SwitchProvider;
         rule.cooldown = CooldownMode::None;
     } else if kind == ErrorKind::Unsupported && rule.scope == CooldownScope::Auto { scope = CooldownScope::Provider; }
-    if matches!(kind, ErrorKind::Auth | ErrorKind::Balance) && rule.scope == CooldownScope::Auto && scope != CooldownScope::Provider {
+    if model_scoped_balance || model_auth_unrefreshable {
+        if scope != CooldownScope::Provider {
+            scope = CooldownScope::Model;
+        }
+    } else if matches!(kind, ErrorKind::Auth | ErrorKind::Balance) && rule.scope == CooldownScope::Auto && scope != CooldownScope::Provider {
         scope = CooldownScope::Account;
     }
-    if account_auth_refresh_dead && action == ErrorAction::RefreshThenSwitch {
+    if (account_auth_refresh_dead || model_auth_unrefreshable) && action == ErrorAction::RefreshThenSwitch {
         action = ErrorAction::SwitchAccount;
     }
     if kind != ErrorKind::Auth && action == ErrorAction::RefreshThenSwitch { action = ErrorAction::ReturnError; }
@@ -146,6 +154,8 @@ pub(super) fn plugin_stops(provider: &str, policy: &crate::server::core::provide
         return false;
     }
     if (evidence::is_account_auth_refresh_failure(status, &code, body)
+        || evidence::is_model_auth_unrefreshable(status, &code, body)
+        || evidence::is_autoclaw_free_tier_busy(provider, status, body)
         || evidence::is_cloudwaf_or_challenge_transient(status, body))
         && !policy.suspend_account
     {
@@ -619,5 +629,140 @@ mod tests {
             false,
         );
         assert_eq!(rate_decision.kind, ErrorKind::RateLimit);
+    }
+
+    #[test]
+    fn autoclaw_model_free_quota_stays_model_scoped_without_poisoning_account() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "上游返回 429：当前模型的免费额度已用完；其他模型可能仍可使用，或升级为连续包月会员继续使用";
+        let class = UpstreamErrorClass::QuotaLimited {
+            status: 429,
+            message: msg.to_string(),
+            upstream_code: None,
+            reset_at: None,
+        };
+        let body = json!({ "message": msg });
+        let decision = decide_with(
+            &snapshot,
+            "autoclaw",
+            "glm-5.3",
+            &class,
+            429,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::Balance);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Model);
+        assert!(decision.switches());
+
+        // 若同时出现账号级余额不足特征，仍按账号级冷却处理
+        let mixed_msg = "当前模型的免费额度已用完，账户余额不足";
+        let mixed = decide_with(
+            &snapshot,
+            "autoclaw",
+            "glm-5.3",
+            &class,
+            429,
+            &json!({ "message": mixed_msg }),
+            false,
+            false,
+        );
+        assert_eq!(mixed.kind, ErrorKind::Balance);
+        assert_eq!(mixed.scope, CooldownScope::Account);
+    }
+
+    #[test]
+    fn autoclaw_403_free_tier_busy_switches_account_while_generic_403_hard_stops() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "上游返回 403：当前使用人数较多，系统繁忙，请稍后再试或升级为连续包月会员";
+        let class = UpstreamErrorClass::Fatal {
+            status: 403,
+            message: msg.to_string(),
+            upstream_code: None,
+        };
+        let body = json!({ "message": msg });
+        let decision = decide_with(
+            &snapshot,
+            "autoclaw",
+            "glm-5.3-flash",
+            &class,
+            403,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::RateLimit);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert!(decision.switches());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("autoclaw", &policy, &class, 403, &body));
+
+        // 通用 403 或其他渠道（如 ModelArts.81011 内容拦截）必须维持 hard_stop
+        let other_403 = decide_with(
+            &snapshot,
+            "officeace",
+            "deepseek-v4.1-flash",
+            &UpstreamErrorClass::Fatal {
+                status: 403,
+                message: "ModelArts.81011: input content violates safety policy".into(),
+                upstream_code: None,
+            },
+            403,
+            &json!({ "message": "ModelArts.81011: input content violates safety policy" }),
+            false,
+            false,
+        );
+        assert!(other_403.hard_stop);
+        assert!(!other_403.switches());
+    }
+
+    #[test]
+    fn officeace_401_apig_1009_skips_refresh_and_stays_model_scoped() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = r#"上游返回 401：{"code":1009,"credentialScope":"model","message":"APIG.1009: AppKey or AppSecret is invalid"}"#;
+        let class = UpstreamErrorClass::Fatal {
+            status: 401,
+            message: msg.to_string(),
+            upstream_code: Some(1009),
+        };
+        let body = json!({
+            "code": 1009,
+            "credentialScope": "model",
+            "message": msg,
+        });
+        let decision = decide_with(
+            &snapshot,
+            "officeace",
+            "deepseek-v4.1-flash",
+            &class,
+            401,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::Auth);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Model);
+        assert!(!decision.refreshes());
+        assert!(decision.switches());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("officeace", &policy, &class, 401, &body));
     }
 }

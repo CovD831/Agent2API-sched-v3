@@ -380,8 +380,47 @@ pub(super) async fn send_body<'a>(
     // 未注入时读取原有客户端参数；绑定成功时以覆盖后的等级为准。
     let mut upstream_reasoning = injected.or_else(|| outbound_reasoning_of(provider_id, &body));
     normalize_modelarts_glm_reasoning(&mut body, provider_id, &wire.model, &mut upstream_reasoning);
+    normalize_kimi_k3_temperature(&mut body, &requested, &wire.model);
     ctx.telemetry.note_upstream_reasoning(upstream_reasoning.clone());
     SendBody { body, wire_model: wire.model, wire_reasoning: upstream_reasoning }
+}
+
+fn is_kimi_k3_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("kimi-k3")
+        || lower.contains("/kimi-k3")
+        || lower.contains("-kimi-k3")
+        || lower.starts_with("kimi_k3")
+        || lower.contains("/kimi_k3")
+        || lower.contains("-kimi_k3")
+}
+
+fn needs_kimi_k3_temperature_fix(body: &Value, requested: &str, wire_model: &str) -> bool {
+    if !(is_kimi_k3_model(requested) || is_kimi_k3_model(wire_model)) {
+        return false;
+    }
+    body.get("temperature")
+        .and_then(Value::as_f64)
+        .is_some_and(|t| (t - 1.0).abs() > f64::EPSILON)
+}
+
+/// Kimi-K3 思考系列模型在上游强制要求 `temperature = 1`，客户端透传 `0.7` / `0` 等值会触发 400。
+fn normalize_kimi_k3_temperature(body: &mut Cow<'_, Value>, requested: &str, wire_model: &str) {
+    if !needs_kimi_k3_temperature_fix(body.as_ref(), requested, wire_model) {
+        return;
+    }
+    if let Some(obj) = body.to_mut().as_object_mut() {
+        obj.insert("temperature".to_string(), Value::from(1));
+    }
+}
+
+pub(super) fn normalize_kimi_k3_temperature_value(body: &mut Value, requested: &str, wire_model: &str) {
+    if !needs_kimi_k3_temperature_fix(body, requested, wire_model) {
+        return;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("temperature".to_string(), Value::from(1));
+    }
 }
 
 /// CodeArts / OfficeAce（ModelArts）上的 `glm-5.3*` 始终开启思考且仅接受 `[low, high, max]`，
@@ -760,10 +799,12 @@ pub(crate) fn filter_providers_with_body_and_share<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use serde_json::json;
 
     use super::{
-        estimate_json_bytes, provider_accepts_body_bytes, CODEARTS_PREFILTER_BODY_BYTES,
+        estimate_json_bytes, normalize_kimi_k3_temperature, provider_accepts_body_bytes,
+        CODEARTS_PREFILTER_BODY_BYTES,
     };
 
     #[test]
@@ -787,5 +828,39 @@ mod tests {
         assert!(!provider_accepts_body_bytes("CodeArts", 10 * 1024 * 1024));
         assert!(provider_accepts_body_bytes("officeace", 15 * 1024 * 1024));
         assert!(provider_accepts_body_bytes("raccoon", 15 * 1024 * 1024));
+    }
+
+    #[test]
+    fn normalize_kimi_k3_temperature_clamps_non_one_values_without_touching_others() {
+        let orig = json!({ "model": "kimi-k3.1-pro", "temperature": 0.7, "messages": [] });
+        let mut body = Cow::Borrowed(&orig);
+        normalize_kimi_k3_temperature(&mut body, "kimi-k3.1-pro", "kimi-k3.1-pro");
+        assert!(matches!(body, Cow::Owned(_)));
+        assert_eq!(body["temperature"], json!(1));
+
+        // Alias wire_model (e.g. sn-kimi-k3-1-pro) also triggers normalization
+        let zero = json!({ "model": "sn-kimi-k3-1-pro", "temperature": 0.0 });
+        let mut alias_body = Cow::Borrowed(&zero);
+        normalize_kimi_k3_temperature(&mut alias_body, "my-alias", "sn-kimi-k3-1-pro");
+        assert_eq!(alias_body["temperature"], json!(1));
+
+        // Already 1 or absent -> zero-copy Borrowed
+        let already_one = json!({ "model": "kimi-k3.1-pro", "temperature": 1.0 });
+        let mut body_one = Cow::Borrowed(&already_one);
+        normalize_kimi_k3_temperature(&mut body_one, "kimi-k3.1-pro", "kimi-k3.1-pro");
+        assert!(matches!(body_one, Cow::Borrowed(_)));
+
+        let absent = json!({ "model": "kimi-k3.1-pro" });
+        let mut body_absent = Cow::Borrowed(&absent);
+        normalize_kimi_k3_temperature(&mut body_absent, "kimi-k3.1-pro", "kimi-k3.1-pro");
+        assert!(matches!(body_absent, Cow::Borrowed(_)));
+        assert!(body_absent.get("temperature").is_none());
+
+        // Non-kimi-k3 models remain completely untouched
+        let ds = json!({ "model": "deepseek-v4.1-flash", "temperature": 0.7 });
+        let mut body_ds = Cow::Borrowed(&ds);
+        normalize_kimi_k3_temperature(&mut body_ds, "deepseek-v4.1-flash", "deepseek-v4.1-flash");
+        assert!(matches!(body_ds, Cow::Borrowed(_)));
+        assert_eq!(body_ds["temperature"], json!(0.7));
     }
 }

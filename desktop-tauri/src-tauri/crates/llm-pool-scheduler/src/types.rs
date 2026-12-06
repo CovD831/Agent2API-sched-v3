@@ -212,6 +212,8 @@ pub enum RejectReason {
     AllCoolingDown { earliest_reset_ms: i64 },
     /// All enabled accounts are blocked by `Exhausted` quota band.
     AllQuotaExhausted,
+    /// All remaining healthy non-exhausted accounts are held in `soft_drain_ids` ("止新不断老").
+    AllSoftDrained,
     /// All accounts are administratively disabled or quarantined (`needsRelogin` / dead credentials).
     AllDisabledOrQuarantined,
 }

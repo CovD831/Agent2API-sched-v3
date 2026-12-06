@@ -271,3 +271,69 @@ fn prune_expired_uses_14d_default_kv_override_and_monthly_window_floor() {
     };
     assert_eq!(ids, vec!["ev-3d".to_string()]);
 }
+
+#[test]
+fn should_record_event_gates_non_windowed_accounts_and_tracks_windowed_updates() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::should_record_event_gates_non_windowed_accounts_and_tracks_windowed_updates"
+        ),
+        || {
+            invalidate();
+            assert!(should_record_event("any-account"));
+
+            let balance_only = serde_json::json!({
+                "id": "acc-bal",
+                "limiterGroups": [{
+                    "enabled": true,
+                    "conditions": [{
+                        "metric": "remaining",
+                        "comparison": "lt",
+                        "threshold": 5
+                    }]
+                }]
+            });
+            let windowed = serde_json::json!({
+                "id": "acc-win",
+                "limiterGroups": [{
+                    "enabled": true,
+                    "conditions": [{
+                        "metric": "requests",
+                        "comparison": "gte",
+                        "threshold": 100,
+                        "window": { "reset": "daily" }
+                    }]
+                }]
+            });
+            refresh(&[balance_only.clone(), windowed.clone()]);
+            assert!(!should_record_event("acc-bal"));
+            assert!(!should_record_event("acc-unknown"));
+            assert!(should_record_event("acc-win"));
+
+            // Single-account update enables tracking immediately without full sweep
+            let upgraded = serde_json::json!({
+                "id": "acc-bal",
+                "limiterGroups": [{
+                    "enabled": true,
+                    "conditions": [{
+                        "metric": "tokens",
+                        "comparison": "gte",
+                        "threshold": 50000,
+                        "window": { "reset": "fixed", "seconds": 3600 }
+                    }]
+                }]
+            });
+            refresh_account(&upgraded);
+            assert!(should_record_event("acc-bal"));
+            assert!(should_record_event("acc-win"));
+
+            // Clearing rules stops tracking immediately
+            refresh_account(&balance_only);
+            assert!(!should_record_event("acc-bal"));
+
+            invalidate();
+            assert!(should_record_event("acc-bal"));
+        },
+    );
+}

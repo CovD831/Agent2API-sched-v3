@@ -108,7 +108,12 @@ impl NodeSlot {
     }
 
     /// Atomically reserves 1 in-flight slot iff `inflight < effective_cap` (`0` = unlimited).
-    fn try_acquire_slot(&self, max_concurrent: u32, is_probation: bool) -> Option<u32> {
+    fn try_acquire_slot(
+        &self,
+        max_concurrent: u32,
+        is_probation: bool,
+        commit_dispatch: bool,
+    ) -> Option<u32> {
         let effective_cap = if is_probation {
             1
         } else {
@@ -124,10 +129,17 @@ impl NodeSlot {
                 .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.dispatched.fetch_add(1, Ordering::Relaxed);
+                if commit_dispatch {
+                    self.dispatched.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some(cur + 1);
             }
         }
+    }
+
+    #[inline]
+    fn record_dispatch(&self) {
+        self.dispatched.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -213,8 +225,14 @@ impl ProxyGroupCounter {
         }
     }
 
-    fn acquire(&self, now_ms: i64) {
+    fn acquire(&self, now_ms: i64, commit_dispatch: bool) {
         self.inflight.fetch_add(1, Ordering::AcqRel);
+        if commit_dispatch {
+            self.record_dispatch(now_ms);
+        }
+    }
+
+    fn record_dispatch(&self, now_ms: i64) {
         self.dispatched.fetch_add(1, Ordering::Relaxed);
         self.window
             .lock()
@@ -274,6 +292,7 @@ struct ProviderProxySnapshot {
 pub struct ConcurrencyLease {
     slot: Option<Arc<NodeSlot>>,
     proxy_counter: Option<Arc<ProxyGroupCounter>>,
+    dispatch_committed: bool,
 }
 
 impl std::fmt::Debug for ConcurrencyLease {
@@ -289,11 +308,28 @@ impl ConcurrencyLease {
         Self {
             slot: None,
             proxy_counter: None,
+            dispatch_committed: false,
         }
     }
 
     pub fn node_id(&self) -> Option<&str> {
         self.slot.as_ref().map(|s| s.id.as_str())
+    }
+
+    /// Commits deferred dispatch counters (`slot.dispatched`, `proxy_group.dispatched`, 60s window)
+    /// once caller-side validation confirms this lease will actually dispatch an upstream request.
+    /// Idempotent and no-op if already committed or released.
+    pub fn commit_dispatch(&mut self, now_ms: i64) {
+        if self.dispatch_committed {
+            return;
+        }
+        if let Some(slot) = &self.slot {
+            slot.record_dispatch();
+            if let Some(pc) = &self.proxy_counter {
+                pc.record_dispatch(now_ms);
+            }
+            self.dispatch_committed = true;
+        }
     }
 
     /// Releases the current slot early (idempotent).
@@ -685,6 +721,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 false,
                 proxy_counter,
                 req.now_ms,
+                commit_rr,
             ) else {
                 return Err(RejectReason::AllBusy);
             };
@@ -849,6 +886,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                                         is_prob,
                                         proxy_counter,
                                         req.now_ms,
+                                        commit_rr,
                                     ) {
                                         let deadline = policy.attempt_ttft_deadline_ms(
                                             &view,
@@ -995,6 +1033,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     if let Some(ok) = self.try_claim_half_open_candidates(
                         half_open_candidates,
                         req,
+                        commit_rr,
                         &mut fallbacks,
                         &mut signals,
                     ) {
@@ -1050,7 +1089,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             for mut cand in best_candidates {
                                 cand.tel.sampled_k = sampled_count;
                                 if let Some((mut decision, lease)) =
-                                    try_commit_candidate(cand, req.now_ms)
+                                    try_commit_candidate(cand, req.now_ms, commit_rr)
                                 {
                                     if primary_specs.len() >= 2 {
                                         let commit = SwrrCommit {
@@ -1206,6 +1245,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     if let Some(ok) = self.try_claim_half_open_candidates(
                         half_open_candidates,
                         req,
+                        commit_rr,
                         &mut fallbacks,
                         &mut signals,
                     ) {
@@ -1222,7 +1262,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     let sampled_count = best_candidates.len();
                     for mut cand in best_candidates {
                         cand.tel.sampled_k = sampled_count;
-                        if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
+                        if let Some((decision, lease)) =
+                            try_commit_candidate(cand, req.now_ms, commit_rr)
+                        {
                             return Ok((decision, lease));
                         } else {
                             signals.saw_busy = true;
@@ -1235,7 +1277,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         // 2b. Ordered safe fallbacks before returning an error when no primary healthy slot exists:
         // (1) Soft-demoted channel (SlowTail / LowCache / SevereSlow) when all healthy backups are unavailable
         if let Some((_, cand)) = fallbacks.soft_demoted {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms, commit_rr) {
                 return Ok(ok);
             } else {
                 signals.saw_busy = true;
@@ -1243,7 +1285,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
         // (2) DrainOnly fallback (never touches Exhausted), preserving service continuity on thin pools.
         if let Some((_, cand)) = fallbacks.drain {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms, commit_rr) {
                 return Ok(ok);
             } else {
                 signals.saw_busy = true;
@@ -1251,7 +1293,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
         // (3) Slow-wave single probe fallback when NO non-slow-degraded provider is available (attempt 0 only).
         if let Some((_, cand)) = fallbacks.slow_wave {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms, commit_rr) {
                 return Ok(ok);
             } else {
                 signals.saw_busy = true;
@@ -1259,7 +1301,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
         // (4) Last-resort Open-breaker floor on Active slots ("永不自杀"): tried before failed cooling slots.
         if let Some((_, cand)) = fallbacks.open_channel {
-            if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+            if let Some(ok) = try_commit_candidate(cand, req.now_ms, commit_rr) {
                 return Ok(ok);
             } else {
                 signals.saw_busy = true;
@@ -1269,7 +1311,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         if !signals.saw_busy {
             if let Some((_, mut cand)) = fallbacks.soft_cooldown {
                 cand.is_prob = true;
-                if let Some(ok) = try_commit_candidate(cand, req.now_ms) {
+                if let Some(ok) = try_commit_candidate(cand, req.now_ms, commit_rr) {
                     return Ok(ok);
                 } else {
                     signals.saw_busy = true;
@@ -1293,6 +1335,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             Err(RejectReason::AllCoolingDown {
                 earliest_reset_ms: reset,
             })
+        } else if signals.saw_soft_drained {
+            Err(RejectReason::AllSoftDrained)
         } else if signals.saw_quota_exhausted {
             Err(RejectReason::AllQuotaExhausted)
         } else {
@@ -1304,6 +1348,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         &self,
         half_open_candidates: HashMap<String, (usize, PickCandidate)>,
         req: &ScheduleRequest<'_>,
+        commit_dispatch: bool,
         fallbacks: &mut FallbackBuckets,
         signals: &mut RejectSignals,
     ) -> Option<(ScheduleDecision, ConcurrencyLease)> {
@@ -1321,7 +1366,9 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 .channel_health
                 .try_claim_half_open_probe(&prov, req.model, req.now_ms)
             {
-                if let Some((decision, lease)) = try_commit_candidate(cand, req.now_ms) {
+                if let Some((decision, lease)) =
+                    try_commit_candidate(cand, req.now_ms, commit_dispatch)
+                {
                     return Some((decision, lease));
                 } else {
                     self.channel_health
@@ -1383,6 +1430,21 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 continue;
             }
             if req.soft_drain_ids.is_some_and(|set| set.contains(&slot.id)) {
+                let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
+                if meta.enabled && meta.has_credentials {
+                    let h_quarantined = matches!(
+                        slot.health.lock().unwrap_or_else(|e| e.into_inner()).state,
+                        HealthState::Quarantined
+                    );
+                    let q_exhausted = matches!(
+                        slot.quota.lock().unwrap_or_else(|e| e.into_inner()).band,
+                        QuotaBand::Exhausted
+                    );
+                    if !h_quarantined && !q_exhausted {
+                        signals.saw_any_in_scope = true;
+                        signals.saw_soft_drained = true;
+                    }
+                }
                 continue;
             }
             let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
@@ -2195,6 +2257,30 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         }
     }
 
+    /// Bulk pre-warms unexpired persisted per-model cooldowns (`node_id`, `model`, `until_ms`)
+    /// into slot `model_cooldowns` under a single arena read lock (used on startup / snapshot sync)
+    /// WITHOUT mutating `failure_streak`, `HealthState`, `WaveGuard`, or `ChannelHealth`.
+    pub fn seed_model_cooldowns(&self, entries: &[(String, String, i64)], now_ms: i64) {
+        if entries.is_empty() {
+            return;
+        }
+        let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
+        for (node_id, model, until_ms) in entries {
+            if node_id.is_empty() || model.is_empty() || *until_ms <= now_ms {
+                continue;
+            }
+            let Some(&slot_id) = arena.by_id.get(node_id) else {
+                continue;
+            };
+            let slot = &arena.slots[slot_id.0 as usize];
+            let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = h.model_cooldowns.entry(model.clone()).or_insert(0);
+            if *until_ms > *entry {
+                *entry = *until_ms;
+            }
+        }
+    }
+
     /// Read-only view of live per-node cooldown (`SlowCooldown`/`TempBackoff`) and `Quarantined` sets
     /// for reconciliation with admin queue previews (`/api/routing/queue`).
     pub fn health_queue_facts(
@@ -2535,6 +2621,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
 struct RejectSignals {
     saw_any_in_scope: bool,
     saw_busy: bool,
+    saw_soft_drained: bool,
     saw_quota_exhausted: bool,
     earliest_cooldown: Option<i64>,
 }
@@ -2630,6 +2717,7 @@ fn update_ranked_fallback(
 fn try_commit_candidate(
     mut cand: PickCandidate,
     now_ms: i64,
+    commit_dispatch: bool,
 ) -> Option<(ScheduleDecision, ConcurrencyLease)> {
     let (inflight_after, lease) = try_acquire_with_proxy(
         &cand.slot,
@@ -2637,6 +2725,7 @@ fn try_commit_candidate(
         cand.is_prob,
         cand.pg_counter,
         now_ms,
+        commit_dispatch,
     )?;
     cand.tel.inflight_at_pick = inflight_after.saturating_sub(1);
     let decision = ScheduleDecision {
@@ -2679,16 +2768,18 @@ fn try_acquire_with_proxy(
     is_prob: bool,
     proxy_counter: Option<Arc<ProxyGroupCounter>>,
     now_ms: i64,
+    commit_dispatch: bool,
 ) -> Option<(u32, ConcurrencyLease)> {
-    let inflight_after = slot.try_acquire_slot(max_concurrent, is_prob)?;
+    let inflight_after = slot.try_acquire_slot(max_concurrent, is_prob, commit_dispatch)?;
     if let Some(pc) = &proxy_counter {
-        pc.acquire(now_ms);
+        pc.acquire(now_ms, commit_dispatch);
     }
     Some((
         inflight_after,
         ConcurrencyLease {
             slot: Some(slot.clone()),
             proxy_counter,
+            dispatch_committed: commit_dispatch,
         },
     ))
 }
@@ -4089,7 +4180,7 @@ mod tests {
         };
         assert_eq!(
             scheduler.schedule(&req_brand_new).unwrap_err(),
-            RejectReason::AllDisabledOrQuarantined
+            RejectReason::AllSoftDrained
         );
     }
 
@@ -4986,5 +5077,144 @@ mod tests {
             .unwrap();
         assert_eq!(dec_keep.provider, "autoclaw");
         drop(l2);
+    }
+
+    #[test]
+    fn deferred_dispatch_does_not_inflate_dispatched_counts_on_rejected_picks() {
+        let scheduler = Scheduler::default();
+        let mut n1 = NodeDescriptor::new("rc-1", "raccoon");
+        n1.proxy_group = "hk-1".into();
+        let mut n2 = NodeDescriptor::new("rc-2", "raccoon");
+        n2.proxy_group = "hk-1".into();
+        scheduler.sync_nodes(&[n1, n2], 1_000);
+
+        let providers = ["raccoon"];
+        let req = ScheduleRequest {
+            model: "kimi-k3.1-pro",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+
+        // 5 rejected probes with commit_rr=false must leave total_dispatched at 0
+        for _ in 0..5 {
+            let (_dec, mut lease) = scheduler
+                .schedule_with_routes(&req, None, false)
+                .unwrap();
+            lease.release();
+        }
+        let probe_before = scheduler.probe_summary(2_000);
+        assert_eq!(probe_before.total_dispatched, 0);
+        assert_eq!(probe_before.providers[0].proxy_groups[0].total_dispatched, 0);
+        assert_eq!(probe_before.providers[0].proxy_groups[0].recent_dispatches_60s, 0.0);
+
+        // 1 accepted pick with commit_dispatch (called twice to verify idempotency) counts exactly 1
+        let (_dec, mut lease) = scheduler
+            .schedule_with_routes(&req, None, false)
+            .unwrap();
+        lease.commit_dispatch(2_000);
+        lease.commit_dispatch(2_000);
+        drop(lease);
+
+        let probe_after = scheduler.probe_summary(2_000);
+        assert_eq!(probe_after.total_dispatched, 1);
+        assert_eq!(probe_after.providers[0].proxy_groups[0].total_dispatched, 1);
+        assert!(probe_after.providers[0].proxy_groups[0].recent_dispatches_60s >= 1.0);
+    }
+
+    #[test]
+    fn soft_drain_rejection_distinguished_from_all_quota_exhausted() {
+        let scheduler = Scheduler::default();
+        let mut n_healthy = NodeDescriptor::new("rc-ok", "raccoon");
+        n_healthy.initial_remaining_quota = Some(150.0);
+        n_healthy.initial_total_quota = Some(200.0);
+        let mut n_empty = NodeDescriptor::new("rc-empty", "raccoon");
+        n_empty.initial_remaining_quota = Some(0.0);
+        n_empty.initial_total_quota = Some(200.0);
+        scheduler.sync_nodes(&[n_healthy, n_empty], 1_000);
+
+        let providers = ["raccoon"];
+        let mut soft = std::collections::HashSet::new();
+        soft.insert("rc-ok".to_string());
+        let req = ScheduleRequest {
+            model: "kimi-k3.1-pro",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: Some(&soft),
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+        assert_eq!(
+            scheduler.schedule(&req).unwrap_err(),
+            RejectReason::AllSoftDrained,
+            "healthy soft-drained accounts must report AllSoftDrained, not AllQuotaExhausted"
+        );
+
+        // If the soft-drained account is itself Exhausted, report AllQuotaExhausted
+        scheduler.update_quota("rc-ok", 0.0, Some(200.0));
+        assert_eq!(
+            scheduler.schedule(&req).unwrap_err(),
+            RejectReason::AllQuotaExhausted
+        );
+    }
+
+    #[test]
+    fn seed_model_cooldowns_prewarms_skips_without_mutating_health_state() {
+        let scheduler = Scheduler::default();
+        scheduler.sync_nodes(
+            &[
+                NodeDescriptor::new("ac-1", "autoclaw"),
+                NodeDescriptor::new("ac-2", "autoclaw"),
+            ],
+            1_000,
+        );
+        scheduler.seed_model_cooldowns(
+            &[("ac-1".into(), "glm-5.3".into(), 600_000)],
+            2_000,
+        );
+        let providers = ["autoclaw"];
+        let req_cooled = ScheduleRequest {
+            model: "glm-5.3",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+        for _ in 0..4 {
+            let (dec, lease) = scheduler.schedule(&req_cooled).unwrap();
+            assert_eq!(dec.node_id, "ac-2");
+            drop(lease);
+        }
+        // Unrelated model on ac-1 stays Active and routable
+        let req_other = ScheduleRequest {
+            model: "glm-5.3-flash",
+            excluded_node_ids: &["ac-2".to_string()],
+            ..req_cooled
+        };
+        let (dec_other, lease_other) = scheduler.schedule(&req_other).unwrap();
+        assert_eq!(dec_other.node_id, "ac-1");
+        assert_eq!(dec_other.telemetry.health_state, HealthState::Active);
+        drop(lease_other);
     }
 }
