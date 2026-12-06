@@ -563,4 +563,61 @@ mod tests {
         );
         assert_eq!(d_unavail.scope, CooldownScope::Model);
     }
+
+    #[test]
+    fn raccoon_429_wrapped_balance_exhausted_classifies_as_account_balance() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "上游返回 429：上游返回 400：积分余额不足，请充值后重试";
+        let class = UpstreamErrorClass::QuotaLimited {
+            status: 429,
+            message: msg.to_string(),
+            upstream_code: None,
+            reset_at: None,
+        };
+        let body = json!({ "message": msg });
+        let decision = decide_with(
+            &snapshot,
+            "raccoon",
+            "kimi-k3.1-pro",
+            &class,
+            429,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::Balance);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Account);
+        assert!(decision.switches());
+        assert!(decision.cooldown());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("raccoon", &policy, &class, 429, &body));
+
+        // 真正限流 / 200109 风控仍保持 RateLimit，避免误归类为余额耗尽
+        let rate_msg = "上游返回 429：上游返回 429：检测到异常调用或非官方客户端访问，账号已临时限制使用 [200109]";
+        let rate_class = UpstreamErrorClass::QuotaLimited {
+            status: 429,
+            message: rate_msg.to_string(),
+            upstream_code: Some(200109),
+            reset_at: None,
+        };
+        let rate_decision = decide_with(
+            &snapshot,
+            "raccoon",
+            "kimi-k3.1-pro",
+            &rate_class,
+            429,
+            &json!({ "message": rate_msg, "upstreamCode": 200109 }),
+            false,
+            false,
+        );
+        assert_eq!(rate_decision.kind, ErrorKind::RateLimit);
+    }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use agent2api_provider_protocol as proto;
 use base64::Engine;
@@ -10,6 +11,11 @@ use crate::server::core::protocol::{
     antigravity_stream::ChatFromAntigravityStream,
     SseLineBuffer, LINE_TOO_LONG_MESSAGE,
 };
+
+/// 兜底空闲超时（与 `script::websocket` 一致）：仅在触达容量上限时回收长期未触碰的孤儿会话，
+/// 远高于 `bodyTimeoutSeconds`/`streamIdleTimeoutSeconds`，不会误伤正常长流。
+const STALE_CONVERSION_TTL: Duration = Duration::from_secs(1800);
+const MIN_CONVERSION_LIMIT: usize = 128;
 
 enum Machine {
     Anthropic(ChatFromAnthropicStream),
@@ -23,6 +29,8 @@ struct Conversion {
     lines: SseLineBuffer,
     terminal: bool,
     strict: bool,
+    closed: bool,
+    touched: Instant,
     chat_choices: HashMap<u64, bool>,
 }
 
@@ -50,9 +58,29 @@ impl Conversion {
     }
 }
 
-fn conversions() -> &'static Mutex<HashMap<String, Conversion>> {
-    static ITEMS: OnceLock<Mutex<HashMap<String, Conversion>>> = OnceLock::new();
+type ConversionEntry = Arc<Mutex<Conversion>>;
+
+fn conversions() -> &'static Mutex<HashMap<String, ConversionEntry>> {
+    static ITEMS: OnceLock<Mutex<HashMap<String, ConversionEntry>>> = OnceLock::new();
     ITEMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 并发协议转换会话上限：与全局 `runtime_capacity`（网络连接 / 对话并发）对齐，
+/// 不再硬编码 128 导致高并发场景先于容量准入提前报 502。
+fn conversion_limit() -> usize {
+    let limits = crate::server::core::runtime_capacity::limits();
+    limits
+        .connections
+        .max(limits.conversations.saturating_mul(2))
+        .max(MIN_CONVERSION_LIMIT)
+}
+
+fn remove_entry(id: &str, entry: &ConversionEntry) {
+    if let Ok(mut items) = conversions().lock() {
+        if items.get(id).is_some_and(|current| Arc::ptr_eq(current, entry)) {
+            items.remove(id);
+        }
+    }
 }
 
 fn error(message: &str) -> proto::WireError {
@@ -74,22 +102,31 @@ pub fn open(params: &Value) -> Result<Value, proto::WireError> {
             && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
             .ok_or_else(|| error("响应转换标识无效"))?.to_string(),
     };
+    let limit = conversion_limit();
+    let entry = Arc::new(Mutex::new(Conversion {
+        machine,
+        lines: SseLineBuffer::new(),
+        terminal: false,
+        strict: id.starts_with("wasm-"),
+        closed: false,
+        touched: Instant::now(),
+        chat_choices: HashMap::new(),
+    }));
     let mut items = conversions()
         .lock()
         .map_err(|_| error("脚本响应转换不可用"))?;
-    if items.len() >= 128 || items.contains_key(&id) {
+    if items.len() >= limit {
+        items.retain(|_, existing| {
+            existing
+                .try_lock()
+                .map(|guard| !guard.closed && guard.touched.elapsed() < STALE_CONVERSION_TTL)
+                .unwrap_or(true)
+        });
+    }
+    if items.len() >= limit || items.contains_key(&id) {
         return Err(error("响应转换数量已达上限或标识重复"));
     }
-    items.insert(
-        id.clone(),
-        Conversion {
-            machine,
-            lines: SseLineBuffer::new(),
-            terminal: false,
-            strict: id.starts_with("wasm-"),
-            chat_choices: HashMap::new(),
-        },
-    );
+    items.insert(id.clone(), entry);
     Ok(json!({ "id": id }))
 }
 
@@ -97,12 +134,6 @@ pub fn push(params: &Value) -> Result<Value, proto::WireError> {
     let id = params["id"]
         .as_str()
         .ok_or_else(|| error("缺少脚本响应转换会话"))?;
-    let mut items = conversions()
-        .lock()
-        .map_err(|_| error("脚本响应转换不可用"))?;
-    let item = items
-        .get_mut(id)
-        .ok_or_else(|| error("脚本响应转换会话已结束"))?;
     let encoded = params["data"].as_str().unwrap_or("");
     if encoded.len() > 96 * 1024 {
         return Err(error("脚本响应分片过大"));
@@ -111,99 +142,137 @@ pub fn push(params: &Value) -> Result<Value, proto::WireError> {
         .decode(encoded)
         .map_err(|_| error("脚本响应编码无效"))?;
     let finish = params["finish"].as_bool().unwrap_or(false);
-    let mut events = item.lines.push(&bytes);
-    // 单行超过上限（见 `protocol::MAX_LINE_BYTES`）：行缓冲已丢弃滞留的半行，这条流
-    // 不可能再完整。分片编码后最大 96 KiB（解码后 72 KiB），超限的那一片里不可能还
-    // 夹着完整的行（夹着的话剩下的半行远到不了上限），所以先于 events 判定不丢东西。
-    // 按资源上限终止并移除会话（与下面 4 MiB 的输出上限同一处置），不截断后继续解析。
-    if item.lines.overflowed() {
-        items.remove(id);
-        return Err(proto::WireError::with_code(LINE_TOO_LONG_MESSAGE, "plugin_resource_limit"));
-    }
-    if finish {
-        events.extend(item.lines.finish());
-    }
-    for event in events {
-        if event.is_none() && !matches!(item.machine, Machine::Chat) && !item.terminal {
-            items.remove(id);
-            return Err(error("上游在协议结束事件前返回 DONE，未将截断内容视为成功"));
-        }
-        let terminal = match event {
-            None => matches!(item.machine, Machine::Chat),
-            Some(text) => serde_json::from_str::<Value>(&text).ok().is_some_and(|value| {
-                if matches!(item.machine, Machine::Chat) {
-                    item.observe_chat(&value);
-                }
-                match &item.machine {
-                    Machine::Anthropic(_) => {
-                        matches!(value["type"].as_str(), Some("message_stop" | "error"))
-                    }
-                    Machine::Responses(_) => matches!(
-                        value["type"].as_str(),
-                        Some("response.completed" | "response.failed" | "response.incomplete" | "error")
-                    ),
-                    Machine::Gemini(_) => {
-                        let inner = value.get("response").filter(|value| value.is_object()).unwrap_or(&value);
-                        inner.get("error").is_some_and(|error| !error.is_null())
-                            || inner.get("candidates").and_then(Value::as_array).is_some_and(|items| items.iter()
-                                .any(|item| item["finishReason"].as_str().is_some_and(|reason| !reason.is_empty())))
-                    }
-                    Machine::Chat => value.get("error").is_some_and(|error| !error.is_null()),
-                }
-            }),
-        };
-        item.terminal |= terminal;
-    }
-    // 脚本兼容既有 finish_reason 收尾；Wasm 必须提供真实终止事件，不补成功 DONE。
-    let close_chat = finish && !item.strict && !item.terminal && matches!(item.machine, Machine::Chat) && item.chat_finished();
-    if finish && !item.terminal && !close_chat {
-        items.remove(id);
-        return Err(error("上游流未返回完整结束事件，未将截断内容视为成功"));
-    }
-    let frames = match &mut item.machine {
-        Machine::Anthropic(machine) => {
-            let mut frames = machine.push(&bytes);
-            if finish { frames.extend(machine.finish()); }
-            frames
-        }
-        Machine::Responses(machine) => {
-            let mut frames = machine.push(&bytes);
-            if finish { frames.extend(machine.finish()); }
-            frames
-        }
-        Machine::Gemini(machine) => {
-            let mut frames = machine.push(&bytes);
-            if finish { frames.extend(machine.finish()); }
-            frames
-        }
-        Machine::Chat => {
-            let mut frames = vec![bytes::Bytes::from(bytes)];
-            if close_chat {
-                frames.push(bytes::Bytes::from_static(b"\n\ndata: [DONE]\n\n"));
-            }
-            frames
-        }
+    let entry = {
+        let items = conversions()
+            .lock()
+            .map_err(|_| error("脚本响应转换不可用"))?;
+        items
+            .get(id)
+            .cloned()
+            .ok_or_else(|| error("脚本响应转换会话已结束"))?
     };
-    // Wasm 的单次原始输出不超过 4 MiB，编码后仍远小于 16 MiB ABI；拒绝而不是截断。
-    let output_bytes = frames.iter().fold(0usize, |total, frame| total.saturating_add(frame.len()));
-    if item.strict && output_bytes > 4 * 1024 * 1024 {
-        items.remove(id);
-        return Err(proto::WireError::with_code("协议转换结果超过 4 MiB 限制", "plugin_resource_limit"));
-    }
-    let data: Vec<u8> = frames
-        .into_iter()
-        .flat_map(|frame| frame.to_vec())
-        .collect();
+    let data: Vec<u8> = {
+        let mut item = entry
+            .lock()
+            .map_err(|_| error("脚本响应转换不可用"))?;
+        if item.closed {
+            drop(item);
+            remove_entry(id, &entry);
+            return Err(error("脚本响应转换会话已结束"));
+        }
+        item.touched = Instant::now();
+        let mut events = item.lines.push(&bytes);
+        // 单行超过上限（见 `protocol::MAX_LINE_BYTES`）：行缓冲已丢弃滞留的半行，这条流
+        // 不可能再完整。分片编码后最大 96 KiB（解码后 72 KiB），超限的那一片里不可能还
+        // 夹着完整的行（夹着的话剩下的半行远到不了上限），所以先于 events 判定不丢东西。
+        // 按资源上限终止并移除会话（与下面 4 MiB 的输出上限同一处置），不截断后继续解析。
+        if item.lines.overflowed() {
+            item.closed = true;
+            drop(item);
+            remove_entry(id, &entry);
+            return Err(proto::WireError::with_code(LINE_TOO_LONG_MESSAGE, "plugin_resource_limit"));
+        }
+        if finish {
+            events.extend(item.lines.finish());
+        }
+        for event in events {
+            if event.is_none() && !matches!(item.machine, Machine::Chat) && !item.terminal {
+                item.closed = true;
+                drop(item);
+                remove_entry(id, &entry);
+                return Err(error("上游在协议结束事件前返回 DONE，未将截断内容视为成功"));
+            }
+            let terminal = match event {
+                None => matches!(item.machine, Machine::Chat),
+                Some(text) => serde_json::from_str::<Value>(&text).ok().is_some_and(|value| {
+                    if matches!(item.machine, Machine::Chat) {
+                        item.observe_chat(&value);
+                    }
+                    match &item.machine {
+                        Machine::Anthropic(_) => {
+                            matches!(value["type"].as_str(), Some("message_stop" | "error"))
+                        }
+                        Machine::Responses(_) => matches!(
+                            value["type"].as_str(),
+                            Some("response.completed" | "response.failed" | "response.incomplete" | "error")
+                        ),
+                        Machine::Gemini(_) => {
+                            let inner = value.get("response").filter(|value| value.is_object()).unwrap_or(&value);
+                            inner.get("error").is_some_and(|error| !error.is_null())
+                                || inner.get("candidates").and_then(Value::as_array).is_some_and(|items| items.iter()
+                                    .any(|item| item["finishReason"].as_str().is_some_and(|reason| !reason.is_empty())))
+                        }
+                        Machine::Chat => value.get("error").is_some_and(|error| !error.is_null()),
+                    }
+                }),
+            };
+            item.terminal |= terminal;
+        }
+        // 脚本兼容既有 finish_reason 收尾；Wasm 必须提供真实终止事件，不补成功 DONE。
+        let close_chat = finish && !item.strict && !item.terminal && matches!(item.machine, Machine::Chat) && item.chat_finished();
+        if finish && !item.terminal && !close_chat {
+            item.closed = true;
+            drop(item);
+            remove_entry(id, &entry);
+            return Err(error("上游流未返回完整结束事件，未将截断内容视为成功"));
+        }
+        let frames = match &mut item.machine {
+            Machine::Anthropic(machine) => {
+                let mut frames = machine.push(&bytes);
+                if finish { frames.extend(machine.finish()); }
+                frames
+            }
+            Machine::Responses(machine) => {
+                let mut frames = machine.push(&bytes);
+                if finish { frames.extend(machine.finish()); }
+                frames
+            }
+            Machine::Gemini(machine) => {
+                let mut frames = machine.push(&bytes);
+                if finish { frames.extend(machine.finish()); }
+                frames
+            }
+            Machine::Chat => {
+                let mut frames = vec![bytes::Bytes::from(bytes)];
+                if close_chat {
+                    frames.push(bytes::Bytes::from_static(b"\n\ndata: [DONE]\n\n"));
+                }
+                frames
+            }
+        };
+        // Wasm 的单次原始输出不超过 4 MiB，编码后仍远小于 16 MiB ABI；拒绝而不是截断。
+        let output_bytes = frames.iter().fold(0usize, |total, frame| total.saturating_add(frame.len()));
+        if item.strict && output_bytes > 4 * 1024 * 1024 {
+            item.closed = true;
+            drop(item);
+            remove_entry(id, &entry);
+            return Err(proto::WireError::with_code("协议转换结果超过 4 MiB 限制", "plugin_resource_limit"));
+        }
+        let data: Vec<u8> = frames
+            .into_iter()
+            .flat_map(|frame| frame.to_vec())
+            .collect();
+        if finish {
+            item.closed = true;
+        }
+        data
+    };
     if finish {
-        items.remove(id);
+        remove_entry(id, &entry);
     }
     Ok(json!({ "data": base64::engine::general_purpose::STANDARD.encode(data) }))
 }
 
 pub fn close(params: &Value) {
     if let Some(id) = params["id"].as_str() {
-        if let Ok(mut items) = conversions().lock() {
-            items.remove(id);
+        let removed = conversions()
+            .lock()
+            .ok()
+            .and_then(|mut items| items.remove(id));
+        if let Some(entry) = removed {
+            if let Ok(mut item) = entry.lock() {
+                item.closed = true;
+            }
         }
     }
 }
@@ -211,7 +280,15 @@ pub fn close(params: &Value) {
 pub fn clear() {
     if let Ok(mut items) = conversions().lock() {
         // Wasm 转换器归各自 Context 持有，不随独立脚本宿主重载而释放。
-        items.retain(|id, _| id.starts_with("wasm-"));
+        items.retain(|id, entry| {
+            let keep = id.starts_with("wasm-");
+            if !keep {
+                if let Ok(mut item) = entry.lock() {
+                    item.closed = true;
+                }
+            }
+            keep
+        });
     }
 }
 
@@ -265,5 +342,27 @@ mod tests {
         // 会话已移除：之后再推，报的是「会话已结束」，而不是同一条超限错误
         let after = push(&chunk(&id, b"x")).expect_err("转换已终止：会话不该还留着");
         assert_eq!(after.message, "脚本响应转换会话已结束");
+    }
+
+    #[test]
+    fn script_conversion_scales_beyond_legacy_128_cap_and_rejects_duplicate_ids() {
+        assert!(
+            conversion_limit() > 128,
+            "并发转换上限应跟随 runtime_capacity，大于历史 128 硬编码"
+        );
+        let mut ids = Vec::with_capacity(200);
+        for i in 0..200 {
+            let id = format!("wasm-scale-test-{i}");
+            let opened = open(&json!({ "id": id, "protocol": "chat", "model": "deepseek-v4.1-flash" }))
+                .expect("并发打开 200 条协议转换会话不应受旧 128 上限拦截");
+            assert_eq!(opened["id"].as_str(), Some(id.as_str()));
+            ids.push(id);
+        }
+        let dup = open(&json!({ "id": ids[0], "protocol": "chat", "model": "deepseek-v4.1-flash" }))
+            .expect_err("重复标识仍必须被拒绝");
+        assert_eq!(dup.message, "响应转换数量已达上限或标识重复");
+        for id in ids {
+            close(&json!({ "id": id }));
+        }
     }
 }

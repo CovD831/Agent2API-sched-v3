@@ -123,11 +123,17 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     if matches!(code, "content_policy_violation" | "content_filter" | "content_blocked" | "content_policy_rejected"
         | "workbuddy_content_blocked" | "prohibited_content" | "refusal" | "safety" | "runtime_sdk_content") { return ErrorKind::Content; }
     if message_texts(body).any(|text| {
+        let lower = text.to_ascii_lowercase();
         text.contains("TM.00001050")
-            || text.contains("credits have been exhausted")
             || text.contains("免费额度已用完")
-            || text.contains("credit balance is too low")
-            || text.contains("insufficient balance")
+            || text.contains("积分余额不足")
+            || text.contains("余额不足")
+            || text.contains("积分不足")
+            || lower.contains("credits have been exhausted")
+            || lower.contains("credit balance is too low")
+            || lower.contains("insufficient balance")
+            || lower.contains("insufficient credit")
+            || lower.contains("out of credits")
     }) {
         return ErrorKind::Balance;
     }
