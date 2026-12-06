@@ -331,6 +331,7 @@ pub fn panel_router(state: ServerState) -> Router {
         .route("/api/routing/errors", get(api::routing_errors::get).put(api::routing_errors::put))
         .route("/api/routing/queue", get(api::routing_api::get_routing_queue))
         .route("/api/routing/scheduler", get(api::routing_api::get_scheduler_probe))
+        .route("/api/routing/drain", post(api::routing_api::post_routing_drain))
         .route(
             "/api/routing/channels",
             get(api::routing_channels::get_channels).put(api::routing_channels::put_channels),

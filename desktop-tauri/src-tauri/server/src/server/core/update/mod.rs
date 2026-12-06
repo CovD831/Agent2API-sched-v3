@@ -486,8 +486,13 @@ pub fn init_global(manager: UpdateManager) -> UpdateManager {
         // panic=abort，进程当场退出，restart 策略把它拉起来又是同一次崩溃
         // （v3.3.0-beta.5 容器内更新后无限重启的根因）。
         crate::spawn_task(async move {
+            if !crate::server::standby::wait_bg_ready().await {
+                return;
+            }
             loop {
-                let _ = updater.refresh_policy(CURRENT_VERSION).await;
+                if !crate::server::standby::is_draining() {
+                    let _ = updater.refresh_policy(CURRENT_VERSION).await;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(INDEX_RETRY_MS as u64)).await;
             }
         });

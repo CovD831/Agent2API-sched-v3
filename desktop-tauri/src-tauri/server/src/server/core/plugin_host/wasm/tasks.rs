@@ -180,8 +180,13 @@ pub(crate) fn spawn(store: AccountStore) {
     let running = std::sync::Arc::new(Mutex::new(std::collections::HashSet::new()));
     crate::spawn_task(async move {
         loop {
+            if crate::server::standby::is_draining() {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                continue;
+            }
             let table = definitions().lock().map(|table| table.clone()).unwrap_or_default();
             for (provider, tasks) in table {
+                if crate::server::standby::is_draining() { break; }
                 if !registry::serves(&provider) || !super::has_capability(&provider, "tasks.v1") { continue; }
                 if !running.lock().is_ok_and(|mut running| running.insert(provider.clone())) { continue; }
                 let store = store.clone();
@@ -189,6 +194,7 @@ pub(crate) fn spawn(store: AccountStore) {
                 crate::spawn_task(async move {
                     let _guard = RunningProvider { provider: provider.clone(), running };
                     for task in tasks.into_iter().filter(|task| !task.checkin) {
+                        if crate::server::standby::is_draining() { break; }
                         if let Err(error) = run(&store, &provider, &task.id, false).await {
                             logging::verbose("[PluginTask]", &error);
                         }

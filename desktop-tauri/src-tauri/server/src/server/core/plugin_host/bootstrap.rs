@@ -412,7 +412,10 @@ pub async fn start(store: AccountStore) -> Option<Arc<Host>> {
     let (first, scripts) = tokio::join!(packs, super::script::start(store.clone()));
     if first.is_some() {
         crate::server::core::providers::adapter::restore_cached_catalogs();
-        if crate::server::core::checkin_schedules::extend_plugin_providers_once() {
+        if !crate::server::standby::bg_delay_active()
+            && !crate::server::standby::is_draining()
+            && crate::server::core::checkin_schedules::extend_plugin_providers_once()
+        {
             logging::log("[Checkin]", "新安装插件的每日签到提供商已补入已有签到范围");
         }
         super::schedules::wake();
@@ -681,7 +684,22 @@ pub fn spawn(store: AccountStore) {
         let _guard = super::operations::mutation_guard().await;
         let _ = start(store.clone()).await;
         super::startup::finish_boot();
-        super::wasm::tasks::spawn(store);
-        super::catalog::spawn();
+        drop(_guard);
+        if crate::server::standby::bg_delay_active() {
+            let store = store.clone();
+            crate::spawn_task(async move {
+                if !crate::server::standby::wait_bg_ready().await {
+                    return;
+                }
+                if crate::server::core::checkin_schedules::extend_plugin_providers_once() {
+                    logging::log("[Checkin]", "新安装插件的每日签到提供商已补入已有签到范围");
+                }
+                super::wasm::tasks::spawn(store);
+                super::catalog::spawn();
+            });
+        } else {
+            super::wasm::tasks::spawn(store);
+            super::catalog::spawn();
+        }
     });
 }

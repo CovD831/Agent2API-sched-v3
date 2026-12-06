@@ -620,12 +620,14 @@ pub fn spawn() {
     crate::spawn_task(async move {
         reschedule(settings::current().interval * 60_000);
         loop {
-            let settings = settings::current();
-            let state = task_state::read(&key()).unwrap_or_default();
-            let network_enabled = settings.auto_check;
-            if network_enabled && !state.running() && logging::now_ms() >= state.due_at() {
-                if let Err(error) = refresh(false).await {
-                    logging::verbose("[Plugin]", &format!("插件自动检查：{error}"));
+            if !crate::server::standby::is_draining() {
+                let settings = settings::current();
+                let state = task_state::read(&key()).unwrap_or_default();
+                let network_enabled = settings.auto_check;
+                if network_enabled && !state.running() && logging::now_ms() >= state.due_at() {
+                    if let Err(error) = refresh(false).await {
+                        logging::verbose("[Plugin]", &format!("插件自动检查：{error}"));
+                    }
                 }
             }
             tokio::select! {

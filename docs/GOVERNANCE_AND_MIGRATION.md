@@ -192,6 +192,7 @@
 ```
 
 - **未显式设置 `upstreamModel` 的渠道**会自动与目录可用集求交（例如前缀规则 `glm-5` 命中 `glm-5.4` 时会自动剔除不提供 `glm-5.4` 的 `codearts`，不会打空）。
+- **同 Tier 动态有效权重与饱和快溢（一期）**：当同一 `priority` Tier 内有多个可用渠道时，配置 `weight` 作为基准意向权重（$w_{\text{base}}$），调度器实时按 $w_{\text{eff}} = w_{\text{base}} \times f_{\text{cap}} \times f_{\text{health}}$ 连续平滑调权（含时间无关非对称 EWMA、四波段并发利用率迟滞、自相对可用槽位缩容让权、上升斜率限幅、零空闲槽瞬时旁路清零信用，以及同 Tier 存在健康兄弟渠道时对 `SlowTail`/`LowCache`/`WaveDegraded` 连续衰减而非 0/1 骤切；`GET /api/routing/scheduler` 的 `channel_weights` 与 `GET /api/routing/channels/resolve` 的 `dynamicWeight` 实时透出）。当物理池真正饱和且排队积压或近期持续超时时，`account_admission` 自动将排队上限从配置值（默认 10s）平滑收窄至 `3s / 1.5s / 1.0s`（`pinned` 管理员测试免收窄），加速外层网关向备选通道溢出。
 - **显式设置 `upstreamModel` 的渠道**允许跨目录改写模型名，且冷却键（`CooldownKeys`）与出站发送体（`SendBody::wire_model`）保持同源。
 - **管理与排障 API**：
   - `GET /api/routing/channels`：查看当前生效配置、`revision` 与可用提供商清单。
@@ -232,3 +233,16 @@
   - 管理端点：`GET/PUT /api/new-api/config`、`POST /api/new-api/test`、`POST /api/new-api/diff`、`POST /api/new-api/apply`、`POST /api/new-api/channels/toggle`。
   - `GroupRatio` 与 `UserUsableGroups` 仅对托管分组键做增量合并，自动保留 New API 既有外部渠道分组（例如视频/绘图专线）。
   - 侧边栏入口「转发链路 → 对外发布」（`desktop-tauri/ui/new-api-sync.js` + `css/page-new-api-sync.css`）提供「品牌与分组 / 差异预览 & 同步 / 连接与旧渠道」三视图，支持对指向同一 Agent2API 的未托管旧渠道一键停用/恢复（不删除）。
+
+## 6. 零中断蓝绿发布与同库防抢写机制
+
+共享单文件 SQLite（WAL 模式）下，如果直接做传统蓝绿双活会同时触发两个风险：① 旧槽 `docker stop` 直接截断在途 SSE 流；② 新旧容器同时运行后台凭证刷新/签到/余额查询导致单次 `refresh_token` 抢写（2026-11-16 事故根因）。本仓提供三件套实现**零丢包、零抢写、可秒级回滚**的蓝绿切换：
+
+1. **新槽延迟后台写者（`AGENT2API_BG_DELAY_SECS`）**：
+   - 与 `AGENT2API_STANDBY=1`（完全不启插件宿主、不能承接 `/v1/*`）不同，配置 `AGENT2API_BG_DELAY_SECS=240` 时新槽**立即启动 HTTP 路由与 WASM/脚本插件宿主**（数秒内即可正常响应 `/health`、`/api/plugins/startup`、`/v1/models` 与 `/v1/*` 流量），但将全部后台写者（`auto_checkin`、`scheduled_tasks`、`upstream_versions`、`growth_scheduler`、`usage_query`、`plugin_host::wasm::tasks`、`plugin_host::catalog`、`update::refresh_policy`、`cloud_sync::auto_sync`、`new_api_sync::spawn_peak_scheduler`、历史统计整理与僵尸行清扫）统一推迟至延迟期满或显式放行后再启动。
+2. **双向排空控制面（`POST /api/routing/drain` + `GET /api/routing/scheduler` `lifecycle` 字段）**：
+   - 切流前向旧槽发送 `{"draining": true}`：旧槽立刻暂停新启任何后台写者并停止 `auto_checkin`，但所有在途 `/v1/*` 流式请求继续自然完成；
+   - 旧槽 `total_inflight` 归零并执行 `docker stop -t 60` 确认完全退出后，向新槽发送 `{"releaseBgDelay": true}` 提前解除后台延迟（即使脚本中途中断，只要满足 `drain_timeout + stop_timeout < AGENT2API_BG_DELAY_SECS`，定时器本身也能兜底保证新旧后台零重叠）。
+3. **标准自动化脚本（`scripts/blue-green-deploy.sh`）**：
+   - 配合本机 Nginx 统一入口（`127.0.0.1:3140` 与管理面板共同 `proxy_pass http://a2a_active;`，动态 `include /etc/nginx/conf.d/a2a-active-upstream.inc` 在 `3142` Blue / `3143` Green 间原子切换）；
+   - 执行流程：拉起空闲槽 → 四层就绪校验（容器存活 + `/health` + `/api/plugins/startup` 全部插件 `booting=false` 且就绪包数不回退 + `/v1/models`）→ 旧槽进入 `draining` → 原子改写 upstream + `nginx -t && nginx -s reload` → 轮询旧槽 `total_inflight == 0` → `docker stop -t 60` 保留旧槽用于 `--rollback` → 放行新槽后台写者。

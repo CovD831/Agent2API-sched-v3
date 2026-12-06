@@ -521,7 +521,9 @@ async fn run_scheduled_round() {
 pub fn spawn() {
     crate::spawn_task(async move {
         loop {
-            run_scheduled_round().await;
+            if !crate::server::standby::is_draining() {
+                run_scheduled_round().await;
+            }
             let _ = tokio::time::timeout(
                 Duration::from_secs(TICK_SECS),
                 notifier().notified(),

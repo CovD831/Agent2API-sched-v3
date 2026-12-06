@@ -128,7 +128,13 @@ async fn run_worker(db: Db, mut rx: Receiver<()>) {
         }
         let mut retry = None;
         loop {
+            if crate::server::standby::is_draining() {
+                break;
+            }
             if !wait_until_ready(&mut rx, retry.as_ref()).await {
+                break;
+            }
+            if crate::server::standby::is_draining() {
                 break;
             }
             match run_once(&db).await {

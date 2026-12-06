@@ -3058,6 +3058,9 @@ pub fn spawn_peak_scheduler(db: Db) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
+            if crate::server::standby::is_draining() {
+                continue;
+            }
             let db_clone = db.clone();
             let cfg = match tokio::task::spawn_blocking(move || load_config(Some(&db_clone))).await
             {

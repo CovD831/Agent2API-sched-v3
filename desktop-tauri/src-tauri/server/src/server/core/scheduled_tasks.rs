@@ -471,11 +471,18 @@ pub fn spawn(store: AccountStore, update: UpdateManager) {
             }
         }
         loop {
+            if crate::server::standby::is_draining() {
+                tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
+                continue;
+            }
             let Ok(states) = task_state::read_all() else {
                 tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
                 continue;
             };
             for task in TASKS.iter().filter(|task| task.runner == Runner::Backend && task.id != TASK_PLUGIN_CATALOG) {
+                if crate::server::standby::is_draining() {
+                    break;
+                }
                 if !settings_of(config::scheduled_settings(), task.id).enabled {
                     continue;
                 }

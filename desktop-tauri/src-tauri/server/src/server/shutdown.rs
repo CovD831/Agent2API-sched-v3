@@ -451,6 +451,9 @@ impl Shared {
 
 async fn coordinate(shared: Arc<Shared>, mut guard: CoordinatorGuard) {
     let deadline = shared.requested().await;
+    if !cfg!(test) {
+        crate::server::standby::set_draining(true);
+    }
     shared.spawn_plugins(deadline);
     // 保留已有签到停止动作，不增加普通调度或原生会话清理的范围。
     core::auto_checkin::stop_global();

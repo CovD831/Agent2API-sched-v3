@@ -317,6 +317,8 @@ impl ServerState {
         // 最前面 —— 后面每一步都可能耗时（开库、迁移、模型清单预热），
         // 那些时间同样是「这个进程已经跑了多久」的一部分。
         crate::server::core::system_info::record_start();
+        // 锚定蓝绿后台延迟门控起算时刻（未配置 AGENT2API_BG_DELAY_SECS 时零开销立即放行）。
+        standby::init_bg_gate();
         // 网页登录的端口不在网关里设了：各家的实现（含授权地址拼接与回调监听）
         // 都在插件里，插件自己 bind 空闲端口，或从握手的 `HostEnv.loopback_port`
         // 读端口。
@@ -395,7 +397,10 @@ impl ServerState {
         // 放在这里是因为它要读写配置快照（`config::init` 已在上方就位），且必须早于
         // 第一次 `/api/checkin-schedules` —— 界面读到的就该是补过的清单。
         // 只补一次：版本写上去之后，用户取消勾选就真的生效了。
-        if !standby::enabled() && core::checkin_schedules::extend_providers_once() {
+        if !standby::enabled()
+            && !standby::bg_delay_active()
+            && core::checkin_schedules::extend_providers_once()
+        {
             logging::console_line(
                 "[Checkin]",
                 "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
@@ -566,9 +571,12 @@ impl ServerState {
         })));
         // 启动即收尾上次运行遗留的进行中行（详情见方法注释）：不等到第一条
         // 请求进来才清理，界面打开时看到的就已经是「已中断」的终态
+        let panel_events_stop = tokio_util::sync::CancellationToken::new();
         core::billing::keepalive::install_stats(request_stats.clone());
         core::plugin_host::script::install_stats(request_stats.clone());
-        request_stats.sweep_stale_running();
+        if !standby::bg_delay_active() {
+            request_stats.sweep_stale_running();
+        }
         // ── 僵尸行的主动周期清扫（每 5 分钟一次）─────────────────────
         // 清扫的判定（1 小时阈值）此前只在「下一条请求进来」时顺带跑：
         // 夜间 / 空闲时段没人发请求，卡死的行会一直挂到第二天早上。
@@ -577,13 +585,30 @@ impl ServerState {
         // 注：断线兜底（`DisconnectGuard`）与手动终止上线后，进程内产生的
         // 僵尸行已基本消失；这一层只兜「进程崩溃 / 未覆盖的等待路径」。
         let sweep_stats = request_stats.clone();
+        let sweep_stop = panel_events_stop.clone();
+        let sweep_delayed = standby::bg_delay_active();
         crate::spawn_task(async move {
+            if sweep_delayed {
+                let ready = tokio::select! {
+                    _ = sweep_stop.cancelled() => false,
+                    ok = standby::wait_bg_ready() => ok,
+                };
+                if !ready {
+                    return;
+                }
+                sweep_stats.sweep_stale_running();
+            }
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
-            // 第一次 tick 立即完成 —— 启动时刚扫过，跳过它
+            // 第一次 tick 立即完成 —— 上方刚扫过，跳过它
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                sweep_stats.sweep_stale_running();
+                tokio::select! {
+                    _ = sweep_stop.cancelled() => return,
+                    _ = ticker.tick() => {},
+                }
+                if !standby::is_draining() {
+                    sweep_stats.sweep_stale_running();
+                }
             }
         });
 
@@ -622,7 +647,7 @@ impl ServerState {
             update,
             request_stats,
             advertisements: core::advertisements::AdvertisementCache::new(db.clone()),
-            panel_events_stop: tokio_util::sync::CancellationToken::new(),
+            panel_events_stop,
             db,
             upgrade_pending: Arc::new(AtomicBool::new(upgrade_pending)),
             startup_maintenance: Arc::new(AtomicBool::new(false)),
@@ -770,56 +795,76 @@ impl ServerState {
                 "[Standby]",
                 "🧍 待机模式已启用（AGENT2API_STANDBY=1）：后台写者与定时器全部不启动（签到 / 凭证维护 / 余额查询 / 目录刷新 / 云同步 / 插件宿主 / 统计清扫与整理），配置回写已关闭；本实例只提供 HTTP 服务面与只读状态。接管流量请以不带该变量的正常模式重启。",
             );
-        }
-        let checkin_state = state.auto_checkin.state();
-        if !standby::enabled() && checkin_state
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            let time = checkin_state
-                .get("time")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(core::auto_checkin::DEFAULT_TIME);
-            logging::log("[Checkin]", &format!("定时签到已启用：每天 {time} 执行"));
-            state.auto_checkin.start();
-        }
-
-        // 间隔型定时任务（凭证自动维护 / 模型目录刷新）：
-        // 起一个循环，按各自配置的开关与间隔重复执行。
-        //
-        // ── 改造前后的行为对照 ────────────────────────────────────
-        // 改造前这里是两处硬编码：凭证维护 `loop { 刷; sleep(600s) }`（spawn 出来
-        // 立刻刷一次）、模型目录在「有可用登录态」的分支里 spawn 一次启动刷新。
-        // 现在两者都由注册表驱动，启动时的那一次变成「首轮排期立刻到点」——
-        // 开关默认开启，因此**默认行为一致**，且关掉任务后启动也不刷。
-        //
-        // 一处有意的差异：模型目录的启动刷现在不再被「有无登录态」挡住
-        // （原先写在 `configured` 分支里）。于是全新安装、还没登录时也会拉一次
-        // 各家的清单 —— 小浣熊的公开目录本来就不需要凭证（见其 `refresh_models`
-        // 里空 token 的分支），workbuddy 无登录态则早退返回「缺少登录态」而不打
-        // 网络，CatPaw / AutoClaw 是静态清单直接跳过。代价只是首启多一次
-        // 无害的请求，换来的是「这一页的开关说了算」这条一致性。
-        //
-        // ── 为什么循环里不处理停机信号 ────────────────────────────
-        // 服务器停机时进程会结束，任务随之消失。用 crate::spawn_task
-        // （与 auto_checkin 同一理由）保证从非 tokio 上下文调用也能进入全局运行时。
-        if !standby::enabled() {
+        } else if standby::bg_delay_active() {
+            let delay_secs = standby::bg_delay_secs();
+            logging::console_line(
+                "[BlueGreen]",
+                &format!(
+                    "⏳ 后台写者延迟启动已启用（AGENT2API_BG_DELAY_SECS={delay_secs}s）：HTTP 服务面与插件宿主立即就绪；定时签到 / 凭证维护 / 余额查询 / 成长排程 / 插件定时任务 / 云同步 / 统计整理将在延迟期满（或收到放行信号）后启动。"
+                ),
+            );
+            let deferred_state = state.clone();
+            let deferred_stop = state.panel_events_stop.clone();
+            crate::spawn_task(async move {
+                let ready = tokio::select! {
+                    _ = deferred_stop.cancelled() => false,
+                    ok = standby::wait_bg_ready() => ok,
+                };
+                if !ready {
+                    logging::log(
+                        "[BlueGreen]",
+                        "🛑 实例在后台延迟窗口内已进入排空/停机，取消启动延迟的后台写者",
+                    );
+                    return;
+                }
+                logging::console_line(
+                    "[BlueGreen]",
+                    "✅ 后台写者延迟门控已解除，正式启动定时签到 / 凭证维护 / 上游版本 / 成长排程 / 余额查询",
+                );
+                if core::checkin_schedules::extend_providers_once() {
+                    logging::console_line(
+                        "[Checkin]",
+                        "已把新加入的签到提供商补进定时条目的签到范围（OfficeAce 果办 / CodeArts）",
+                    );
+                }
+                let checkin_state = deferred_state.auto_checkin.state();
+                if checkin_state
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let time = checkin_state
+                        .get("time")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(core::auto_checkin::DEFAULT_TIME);
+                    logging::log("[Checkin]", &format!("定时签到已启用：每天 {time} 执行"));
+                    deferred_state.auto_checkin.start();
+                }
+                core::scheduled_tasks::spawn(
+                    deferred_state.store.clone(),
+                    deferred_state.update.clone(),
+                );
+                core::upstream_versions::spawn();
+                core::growth_scheduler::spawn(deferred_state.store.clone());
+                core::usage_query::spawn_sweeper(deferred_state.store.clone());
+            });
+        } else {
+            let checkin_state = state.auto_checkin.state();
+            if checkin_state
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                let time = checkin_state
+                    .get("time")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(core::auto_checkin::DEFAULT_TIME);
+                logging::log("[Checkin]", &format!("定时签到已启用：每天 {time} 执行"));
+                state.auto_checkin.start();
+            }
             core::scheduled_tasks::spawn(state.store.clone(), state.update.clone());
             core::upstream_versions::spawn();
-        }
-        // 配置更新和插件热加载会唤醒排程，关闭时保持等待而不是省掉调度循环。
-        if !standby::enabled() {
             core::growth_scheduler::spawn(state.store.clone());
-        }
-        // ZCode 活动套餐的「推理要不要验证码令牌」由上游配置说 —— 那份同步
-        // 循环随实现搬到插件了（它挂在插件的转发钩子上，见插件侧
-        // `zcode::config_sync::maybe_sync`）。网关这边不再有常驻任务。
-
-        // 每账号自动余额查询的心跳循环：与上面的间隔型任务同一形态（一个进程
-        // 一个循环，到点判定全在「记录 + 配置」上），只是排期按账号各自算，
-        // 不再是全局任务（见 `core::usage_query` 的模块头）。
-        if !standby::enabled() {
             core::usage_query::spawn_sweeper(state.store.clone());
         }
 
@@ -920,7 +965,20 @@ impl ServerState {
         self.upgrade_pending.store(pending, Ordering::Relaxed);
         if !pending && !standby::enabled() {
             if let Some(db) = self.db().cloned() {
-                core::cloud_sync::auto_sync::spawn_worker(db);
+                if standby::bg_delay_active() {
+                    let stop = self.panel_events_stop.clone();
+                    crate::spawn_task(async move {
+                        let ready = tokio::select! {
+                            _ = stop.cancelled() => false,
+                            ok = standby::wait_bg_ready() => ok,
+                        };
+                        if ready {
+                            core::cloud_sync::auto_sync::spawn_worker(db);
+                        }
+                    });
+                } else {
+                    core::cloud_sync::auto_sync::spawn_worker(db);
+                }
             }
         }
         pending
@@ -968,6 +1026,25 @@ impl ServerState {
             );
             return;
         }
+        if standby::bg_delay_active() {
+            let state = self.clone();
+            let stop = self.panel_events_stop.clone();
+            crate::spawn_task(async move {
+                let ready = tokio::select! {
+                    _ = stop.cancelled() => false,
+                    ok = standby::wait_bg_ready() => ok,
+                };
+                if !ready {
+                    return;
+                }
+                state.run_background_maintenance_now();
+            });
+            return;
+        }
+        self.run_background_maintenance_now();
+    }
+
+    fn run_background_maintenance_now(&self) {
         if let Some(db) = self.db().cloned() {
             core::cloud_sync::auto_sync::spawn_worker(db.clone());
             core::new_api_sync::spawn_peak_scheduler(db);

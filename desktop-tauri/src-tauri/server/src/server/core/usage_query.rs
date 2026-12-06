@@ -379,7 +379,9 @@ pub const SWEEP_TICK_MS: u64 = 10_000;
 pub fn spawn_sweeper(store: AccountStore) {
     crate::spawn_task(async move {
         loop {
-            sweep_due(&store).await;
+            if !crate::server::standby::is_draining() {
+                sweep_due(&store).await;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(SWEEP_TICK_MS)).await;
         }
     });
@@ -474,6 +476,9 @@ async fn sweep_due(store: &AccountStore) {
     }
     due.sort_by_key(|(last, _)| *last);
     for (_, account) in due.into_iter().take(8) {
+        if crate::server::standby::is_draining() {
+            return;
+        }
         run::start(store, &account, false);
     }
 }

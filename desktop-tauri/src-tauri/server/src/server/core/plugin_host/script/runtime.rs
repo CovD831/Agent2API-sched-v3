@@ -497,7 +497,9 @@ pub fn activate(registry: &Registry, prepared: PreparedRuntime) -> Result<(), St
     }
     plugin_host::registry::stage_all(adapters);
     crate::server::core::providers::adapter::restore_cached_catalogs();
-    crate::server::core::checkin_schedules::extend_plugin_providers_once();
+    if !crate::server::standby::bg_delay_active() && !crate::server::standby::is_draining() {
+        crate::server::core::checkin_schedules::extend_plugin_providers_once();
+    }
     plugin_host::schedules::wake();
     loading.finish();
     super::model_catalog::sync();

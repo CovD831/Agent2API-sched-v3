@@ -41,7 +41,88 @@ pub async fn get_routing(State(_state): State<ServerState>) -> Response {
 /// GET /api/routing/scheduler —— 独立调度池宏观波段、健康态、浪涌与 Gini 负载均衡实时探针
 pub async fn get_scheduler_probe(State(state): State<ServerState>) -> Response {
     let now = crate::server::logging::now_ms();
-    ok_json(state.upstream().scheduler_probe(now))
+    let mut probe = state.upstream().scheduler_probe(now);
+    if let Some(obj) = probe.as_object_mut() {
+        obj.insert(
+            "lifecycle".to_string(),
+            json!({
+                "draining": crate::server::standby::is_draining(),
+                "bgDelayActive": crate::server::standby::bg_delay_active(),
+                "bgDelayRemainingSecs": crate::server::standby::bg_delay_remaining_secs(),
+            }),
+        );
+    }
+    ok_json(probe)
+}
+
+/// POST /api/routing/drain —— 蓝绿平滑切换控制面（排空旧槽后台写者 / 放行新槽后台延迟）
+pub async fn post_routing_drain(State(state): State<ServerState>, body: Bytes) -> Response {
+    let payload = if body.is_empty() {
+        json!({})
+    } else {
+        match parse_body(&body) {
+            Ok(value) => value,
+            Err(error) => return errors::management_error(400, error.message),
+        }
+    };
+    let Some(object) = payload.as_object() else {
+        return errors::management_error(400, "请求体必须是 JSON 对象");
+    };
+    if let Some(draining_val) = object.get("draining") {
+        let Some(draining) = draining_val.as_bool() else {
+            return errors::management_error(400, "draining 必须是布尔值");
+        };
+        let prev = crate::server::standby::set_draining(draining);
+        if draining {
+            crate::server::core::auto_checkin::stop_global();
+            if !prev {
+                crate::server::logging::console_line(
+                    "[BlueGreen]",
+                    "🚰 实例进入排空模式：已暂停新启后台写者，在途 /v1 请求继续自然完成",
+                );
+            }
+        } else if prev {
+            if state
+                .auto_checkin()
+                .state()
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                && !crate::server::standby::enabled()
+                && !crate::server::standby::bg_delay_active()
+            {
+                state.auto_checkin().start();
+            }
+            crate::server::logging::console_line(
+                "[BlueGreen]",
+                "🔄 实例退出排空模式：后台循环恢复正常轮询",
+            );
+        }
+    }
+    if let Some(release_val) = object.get("releaseBgDelay") {
+        let Some(release) = release_val.as_bool() else {
+            return errors::management_error(400, "releaseBgDelay 必须是布尔值");
+        };
+        if release && crate::server::standby::release_bg_delay() {
+            crate::server::logging::console_line(
+                "[BlueGreen]",
+                "🚀 收到后台延迟放行信号：立即唤醒延迟的后台写者",
+            );
+        }
+    }
+    let now = crate::server::logging::now_ms();
+    let total_inflight = state
+        .upstream()
+        .scheduler_probe(now)
+        .get("total_inflight")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    ok_json(json!({
+        "draining": crate::server::standby::is_draining(),
+        "bgDelayActive": crate::server::standby::bg_delay_active(),
+        "bgDelayRemainingSecs": crate::server::standby::bg_delay_remaining_secs(),
+        "totalInflight": total_inflight,
+    }))
 }
 
 /// PUT /api/routing —— body 各键全部可选（不给 = 不动）
