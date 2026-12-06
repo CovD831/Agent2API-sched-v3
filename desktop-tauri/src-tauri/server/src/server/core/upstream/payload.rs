@@ -737,6 +737,28 @@ pub(crate) fn estimate_json_bytes(value: &Value) -> usize {
     }
 }
 
+/// 根据请求体大小筛选可承接该请求体的提供商列表；若所有提供商都超限，保留原列表不做空剪裁。
+/// 返回 `(可承接提供商列表, 是否确实过滤掉了部分提供商)`。
+pub(crate) fn body_capable_providers<'a>(
+    candidates: Vec<&'a str>,
+    body_bytes: usize,
+) -> (Vec<&'a str>, bool) {
+    if body_bytes == 0 {
+        return (candidates, false);
+    }
+    let body_ok: Vec<&'a str> = candidates
+        .iter()
+        .copied()
+        .filter(|p| provider_accepts_body_bytes(p, body_bytes))
+        .collect();
+    let body_filtered_out = !body_ok.is_empty() && body_ok.len() < candidates.len();
+    if body_filtered_out {
+        (body_ok, true)
+    } else {
+        (candidates, false)
+    }
+}
+
 /// 根据估算请求体大小前置过滤有硬体积上限的提供商，并在需要承接大包或体积超限回切时
 /// 放行被份额管制拦截的高上限提供商（常规小请求仍严格遵守份额管制，零静默回退）。
 #[allow(clippy::too_many_arguments)]
@@ -750,22 +772,7 @@ pub(crate) fn filter_providers_with_body_and_share<'a>(
     attempt_is_retry: bool,
     now_ms: i64,
 ) -> (Vec<&'a str>, Option<String>, Vec<String>) {
-    let body_ok: Vec<&str> = if body_bytes > 0 {
-        candidates
-            .iter()
-            .copied()
-            .filter(|p| provider_accepts_body_bytes(p, body_bytes))
-            .collect()
-    } else {
-        candidates.clone()
-    };
-    let body_filtered_out =
-        body_bytes > 0 && !body_ok.is_empty() && body_ok.len() < candidates.len();
-    let capable_providers = if body_filtered_out {
-        body_ok
-    } else {
-        candidates
-    };
+    let (capable_providers, body_filtered_out) = body_capable_providers(candidates, body_bytes);
     let effective_sticky = sticky_provider
         .filter(|sp| capable_providers.iter().any(|p| p.eq_ignore_ascii_case(sp)));
 

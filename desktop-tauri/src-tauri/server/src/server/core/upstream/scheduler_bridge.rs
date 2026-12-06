@@ -564,6 +564,11 @@ fn try_select_fast_inner(
         None
     };
 
+    let (body_capable, _) = super::payload::body_capable_providers(
+        scoped_providers.clone(),
+        request_routing.request_body_bytes,
+    );
+
     // Body-size pre-filter + per-provider rolling share gate + sticky preservation.
     let (scoped_providers, share_blocked_provider, share_sticky_only_providers) =
         super::payload::filter_providers_with_body_and_share(
@@ -576,7 +581,41 @@ fn try_select_fast_inner(
             !tried_ids.is_empty(),
             now,
         );
+    let starvation_fallbacks = service.governance.share_regulator.starvation_fallback_providers(
+        keys.request_model(),
+        &body_capable,
+        &scoped_providers,
+        &share_sticky_only_providers,
+        now,
+    );
+
     if scoped_providers.is_empty() {
+        if !starvation_fallbacks.is_empty() {
+            let fallback_result = try_select_fast_from_scoped(
+                service,
+                &snapshot,
+                keys,
+                tried_ids,
+                conv_key,
+                request_routing,
+                commit_probe,
+                now,
+                sticky_ttl_ms,
+                sticky_provider.as_deref(),
+                starvation_fallbacks.clone(),
+                None,
+                Vec::new(),
+            );
+            if matches!(fallback_result, Some(Ok(_))) && commit_probe {
+                service.governance.share_regulator.log_starvation_fallback(
+                    keys.request_model(),
+                    &starvation_fallbacks,
+                    "no_alternative",
+                    now,
+                );
+            }
+            return fallback_result;
+        }
         if let Some(blocked) = share_blocked_provider.as_deref() {
             return Some(Err(
                 crate::server::core::governance::share_regulator::share_capped_error(
@@ -585,7 +624,85 @@ fn try_select_fast_inner(
                 ),
             ));
         }
+        return None;
     }
+
+    let first_result = try_select_fast_from_scoped(
+        service,
+        &snapshot,
+        keys,
+        tried_ids,
+        conv_key,
+        request_routing,
+        commit_probe,
+        now,
+        sticky_ttl_ms,
+        sticky_provider.as_deref(),
+        scoped_providers,
+        share_blocked_provider.as_deref(),
+        share_sticky_only_providers,
+    );
+    if matches!(first_result, Some(Ok(_))) || starvation_fallbacks.is_empty() {
+        return first_result;
+    }
+
+    // All non-capped alternatives failed to produce a routable account (e.g. daily cap,
+    // cooldown, exhaustion, or concurrency saturation); fail-open to providers that
+    // explicitly opted into `allowFallbackWhenStarved` so production traffic stays alive.
+    let fallback_result = try_select_fast_from_scoped(
+        service,
+        &snapshot,
+        keys,
+        tried_ids,
+        conv_key,
+        request_routing,
+        commit_probe,
+        now,
+        sticky_ttl_ms,
+        sticky_provider.as_deref(),
+        starvation_fallbacks.clone(),
+        None,
+        Vec::new(),
+    );
+    if matches!(fallback_result, Some(Ok(_))) {
+        if commit_probe {
+            let trigger = match &first_result {
+                Some(Err(err)) => err.code.as_deref().unwrap_or("selection_error"),
+                None => "no_candidate",
+                Some(Ok(_)) => "ok",
+            };
+            service.governance.share_regulator.log_starvation_fallback(
+                keys.request_model(),
+                &starvation_fallbacks,
+                trigger,
+                now,
+            );
+        }
+        return fallback_result;
+    }
+    if matches!(&fallback_result, Some(Err(err)) if err.code.as_deref() == Some("account_busy")) {
+        return fallback_result;
+    }
+    first_result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_select_fast_from_scoped(
+    service: &UpstreamService,
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    keys: &routing::CooldownKeys<'_>,
+    tried_ids: &[String],
+    conv_key: &str,
+    request_routing: &RequestRouting,
+    commit_probe: bool,
+    now: i64,
+    sticky_ttl_ms: i64,
+    sticky_provider: Option<&str>,
+    scoped_providers: Vec<&str>,
+    share_blocked_provider: Option<&str>,
+    share_sticky_only_providers: Vec<String>,
+) -> Option<Result<(RouteTarget, Option<ConcurrencyLease>), GatewayError>> {
+    let settings = request_routing.settings;
 
     let ungated: Vec<&str> = scoped_providers
         .iter()
@@ -601,7 +718,7 @@ fn try_select_fast_inner(
     let (active_providers, restriction_sticky_only) =
         service.governance.apply_restriction_provider_gate(
             active_providers,
-            sticky_provider.as_deref(),
+            sticky_provider,
             |p| {
                 service
                     .scheduler
@@ -614,13 +731,13 @@ fn try_select_fast_inner(
 
     let (daily_hard, daily_soft) = service
         .governance
-        .partition_daily_cap_for_providers(&snapshot, &active_providers, now);
+        .partition_daily_cap_for_providers(snapshot, &active_providers, now);
     let mut daily_all = daily_hard.clone();
     daily_all.extend(daily_soft.iter().cloned());
 
     let (raccoon_hard, raccoon_soft) = service
         .governance
-        .partition_restriction_account_ids(&snapshot, &active_providers, now);
+        .partition_restriction_account_ids(snapshot, &active_providers, now);
 
     // Match legacy `rotate.rs` scoping: exclude daily-capped, hard-restricted, and per-model
     // excluded accounts from `SleepShift` / `UsageRhythm` eligible denominators (alongside the
@@ -632,7 +749,7 @@ fn try_select_fast_inner(
     }
 
     let (sleep_hard, sleep_soft) = service.governance.partition_sleep_for_providers(
-        &snapshot,
+        snapshot,
         &active_providers,
         &gov_base_excluded,
         now,
@@ -642,7 +759,7 @@ fn try_select_fast_inner(
         rhythm_base.extend(sleep_hard.iter().cloned());
         rhythm_base.extend(sleep_soft.iter().cloned());
         service.governance.partition_rhythm_for_providers(
-            &snapshot,
+            snapshot,
             &active_providers,
             &rhythm_base,
             now,
@@ -655,7 +772,7 @@ fn try_select_fast_inner(
     };
     let rate_capped = service
         .governance
-        .rate_capped_account_ids_for_providers(&snapshot, &active_providers, now);
+        .rate_capped_account_ids_for_providers(snapshot, &active_providers, now);
     let merged_route_excluded: Option<std::collections::HashSet<String>> =
         if daily_hard.is_empty()
             && sleep_hard.is_empty()
@@ -936,9 +1053,42 @@ fn try_select_fast_inner(
                 return Some(Ok((target, Some(lease))));
             }
             Err(RejectReason::AllBusy) => {
+                let mut gov_parts: Vec<String> = Vec::new();
+                if let Some(blocked) = share_blocked_provider {
+                    gov_parts.push(format!("份额阻断={blocked}"));
+                }
+                if !sticky_only_providers.is_empty() {
+                    gov_parts.push(format!("份额仅保粘性={}", sticky_only_providers.join("/")));
+                }
+                if !daily_all.is_empty() {
+                    gov_parts.push(format!("日上限={}", daily_all.len()));
+                }
+                let sleep_cnt = sleep_hard.len().saturating_add(sleep_soft.len());
+                if sleep_cnt > 0 {
+                    gov_parts.push(format!("睡眠={sleep_cnt}"));
+                }
+                let rhythm_cnt = rhythm_hard.len().saturating_add(rhythm_soft.len());
+                if rhythm_cnt > 0 {
+                    gov_parts.push(format!("节律={rhythm_cnt}"));
+                }
+                if !rate_capped.is_empty() {
+                    gov_parts.push(format!("速率上限={}", rate_capped.len()));
+                }
+                let raccoon_cnt = raccoon_hard.len().saturating_add(raccoon_soft.len());
+                if raccoon_cnt > 0 {
+                    gov_parts.push(format!("防封={raccoon_cnt}"));
+                }
+                let msg = if gov_parts.is_empty() {
+                    "当前路由内的账号均已达到并发上限".to_string()
+                } else {
+                    format!(
+                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；治理过滤：{}）",
+                        active_providers.join(","),
+                        gov_parts.join("、")
+                    )
+                };
                 return Some(Err(
-                    GatewayError::with_status(503, "当前路由内的账号均已达到并发上限")
-                        .with_code("account_busy"),
+                    GatewayError::with_status(503, msg).with_code("account_busy"),
                 ));
             }
             Err(RejectReason::AllCoolingDown { earliest_reset_ms }) => {
@@ -967,7 +1117,7 @@ fn try_select_fast_inner(
                 if !commit_probe {
                     return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
                 }
-                if let Some(blocked) = share_blocked_provider.as_deref() {
+                if let Some(blocked) = share_blocked_provider {
                     if active_providers
                         .iter()
                         .all(|p| p.eq_ignore_ascii_case(blocked))
@@ -981,7 +1131,7 @@ fn try_select_fast_inner(
                     }
                 }
                 if all_enabled_accounts_daily_capped(
-                    &snapshot,
+                    snapshot,
                     &active_providers,
                     &daily_all,
                     request_routing.excluded_set.as_deref(),
@@ -1023,7 +1173,7 @@ fn try_select_fast_inner(
                 if !commit_probe {
                     return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
                 }
-                if let Some(blocked) = share_blocked_provider.as_deref() {
+                if let Some(blocked) = share_blocked_provider {
                     if active_providers
                         .iter()
                         .all(|p| p.eq_ignore_ascii_case(blocked))
@@ -1037,7 +1187,7 @@ fn try_select_fast_inner(
                     }
                 }
                 if all_enabled_accounts_daily_capped(
-                    &snapshot,
+                    snapshot,
                     &active_providers,
                     &daily_all,
                     request_routing.excluded_set.as_deref(),
@@ -2174,6 +2324,150 @@ mod tests {
                     1,
                     "confirmed pick must increment total_dispatched by exactly 1"
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn all_busy_exposes_governance_diagnostics_and_starvation_fallback_rescues_busy_pool() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::all_busy_exposes_governance_diagnostics_and_starvation_fallback_rescues_busy_pool"
+            ),
+            || {
+                use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+                use crate::server::core::account_store::AccountStore;
+                use crate::server::core::auth::AuthService;
+                use crate::server::core::routing;
+                use crate::server::core::upstream::route_context::RequestRouting;
+                use crate::server::core::upstream::UpstreamService;
+                use crate::server::db::Db;
+                use serde_json::json;
+
+                let _vis = TestVisibleProvidersGuard::allow(&["codearts", "loomy"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("busy-diag.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+                let ca = store
+                    .plugin_upsert_account(
+                        "ca-idle",
+                        "codearts",
+                        "ca-idle",
+                        &json!({ "uid": "ca-idle", "accessToken": "at-ca" }),
+                        &json!({ "nickname": "ca-idle" }),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let lm = store
+                    .plugin_upsert_account(
+                        "lm-busy",
+                        "loomy",
+                        "lm-busy",
+                        &json!({ "uid": "lm-busy", "accessToken": "at-lm" }),
+                        &json!({ "nickname": "lm-busy" }),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                store
+                    .update_account(&ca, &json!({ "priority": 10, "enabled": true, "maxConcurrent": 2 }))
+                    .unwrap();
+                store
+                    .update_account(&lm, &json!({ "priority": 20, "enabled": true, "maxConcurrent": 1 }))
+                    .unwrap();
+
+                let now = crate::server::logging::now_ms();
+                let gov = std::sync::Arc::new(
+                    crate::server::core::governance::GovernanceEngine::new_at(None, now),
+                );
+                let model = "deepseek-v4.1-flash";
+                for i in 0..8 {
+                    gov.record_primary_pick(model, "codearts", now - 5_000 + i * 100);
+                }
+                for i in 0..2 {
+                    gov.record_primary_pick(model, "loomy", now - 5_000 + i * 100);
+                }
+                gov.share_regulator.set_config_override_for_test(Some(
+                    crate::server::core::governance::share_regulator::ShareTargetConfig::parse_kv_value(
+                        Some(r#"{"enabled":true,"providers":{"codearts":{"default":50}}}"#),
+                    ),
+                ));
+
+                let service = UpstreamService::with_governance(
+                    store.clone(),
+                    AuthService::for_store(store),
+                    gov.clone(),
+                );
+                let routing_cfg =
+                    RequestRouting::capture_request(model, &service.store, &json!({}), None, true)
+                        .unwrap();
+                let keys = routing::CooldownKeys::new(model);
+
+                // First concurrent request occupies loomy's sole concurrency slot.
+                let (picked1, lease1) = super::try_select_fast(
+                    &service,
+                    &["codearts", "loomy"],
+                    &keys,
+                    &[],
+                    None,
+                    "c1",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(picked1.provider, "loomy");
+
+                // Second concurrent request while codearts has allowFallbackWhenStarved=false ->
+                // 503 account_busy with governance diagnostic citing share-blocked codearts.
+                let busy_err = super::try_select_fast(
+                    &service,
+                    &["codearts", "loomy"],
+                    &keys,
+                    &[],
+                    None,
+                    "c2",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .err()
+                .expect("strict share cap must return account_busy when loomy is full");
+                assert_eq!(busy_err.status_code, 503);
+                assert_eq!(busy_err.code.as_deref(), Some("account_busy"));
+                assert!(
+                    busy_err.message.contains("份额阻断=codearts"),
+                    "diagnostic must surface share-blocked provider, got: {}",
+                    busy_err.message
+                );
+
+                // Flip allowFallbackWhenStarved=true -> second concurrent request immediately
+                // fails open onto idle codearts instead of 503 account_busy.
+                gov.share_regulator.set_config_override_for_test(Some(
+                    crate::server::core::governance::share_regulator::ShareTargetConfig::parse_kv_value(
+                        Some(r#"{"enabled":true,"providers":{"codearts":{"default":50,"allowFallbackWhenStarved":true}}}"#),
+                    ),
+                ));
+                let (picked2, lease2) = super::try_select_fast(
+                    &service,
+                    &["codearts", "loomy"],
+                    &keys,
+                    &[],
+                    None,
+                    "c2",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("starvation fallback must rescue concurrent request on idle codearts");
+                assert_eq!(picked2.provider, "codearts");
+                assert_eq!(picked2.account_id.as_deref(), Some(ca.as_str()));
+
+                drop(lease2);
+                drop(lease1);
             },
         );
     }

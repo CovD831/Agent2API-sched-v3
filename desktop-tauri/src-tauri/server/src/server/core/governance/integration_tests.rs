@@ -2439,3 +2439,152 @@ fn channel_routing_prefix_weighted_split_failover_and_upstream_model_override() 
         },
     );
 }
+
+#[test]
+fn share_regulator_starvation_fallback_preserves_traffic_when_alternatives_exhausted() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::share_regulator_starvation_fallback_preserves_traffic_when_alternatives_exhausted"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["codearts", "officeace"]);
+            let model = "deepseek-v4.1-flash";
+            let now = logging::now_ms();
+            let gov = Arc::new(GovernanceEngine::new_at(None, now));
+            let (_dir, service, ids) = setup_store_and_service(
+                None,
+                gov.clone(),
+                &[
+                    ("ca-1", "codearts", 10, true),
+                    ("ca-2", "codearts", 20, true),
+                    ("oa-1", "officeace", 30, true),
+                ],
+            );
+            let ca_1 = ids[0].clone();
+            let ca_2 = ids[1].clone();
+            let oa_1 = ids[2].clone();
+
+            // Seed rolling window so codearts is at 80% (> 50% cap).
+            for i in 0..8 {
+                gov.record_primary_pick(model, "codearts", now - 10_000 + i * 100);
+            }
+            for i in 0..2 {
+                gov.record_primary_pick(model, "officeace", now - 10_000 + i * 100);
+            }
+
+            let keys = routing::CooldownKeys::new(model);
+            let routing_cfg = test_routing(&service, model);
+
+            // 1) Opt-in enabled, but officeace still has capacity: codearts must stay strictly
+            //    capped and officeace must be selected (zero premature leakage).
+            gov.share_regulator.set_config_override_for_test(Some(
+                ShareTargetConfig::parse_kv_value(Some(
+                    r#"{"enabled":true,"providers":{"codearts":{"default":50,"allowFallbackWhenStarved":true,"preserveSticky":true}}}"#,
+                )),
+            ));
+            let picked_alt = service
+                .try_select_fast_for_test(
+                    &["codearts", "officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-healthy-alt",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("must pick uncapped officeace when healthy");
+            assert_eq!(picked_alt.provider, "officeace");
+            assert_eq!(picked_alt.account_id.as_deref(), Some(oa_1.as_str()));
+
+            // Exhaust officeace via daily cap = 1 (hardCut: true).
+            gov.daily_cap.set_config_override_for_test(Some(
+                DailyCapConfig::parse_kv_value(Some(
+                    r#"{"officeace":{"default":1,"hardCut":true},"codearts":{"default":10,"hardCut":true}}"#,
+                )),
+            ));
+            gov.daily_cap.note_settled_usage("officeace", &oa_1, now, 100, now);
+
+            // 2) Default allowFallbackWhenStarved=false preserves strict Zero-fallback contract.
+            gov.share_regulator.set_config_override_for_test(Some(
+                ShareTargetConfig::parse_kv_value(Some(
+                    r#"{"enabled":true,"providers":{"codearts":{"default":50}}}"#,
+                )),
+            ));
+            let blocked_default = service
+                .try_select_fast_for_test(
+                    &["codearts", "officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-strict",
+                    &routing_cfg,
+                )
+                .expect("fast path must return explicit error")
+                .err()
+                .expect("strict mode must reject when officeace is daily-capped and codearts is share-capped");
+            assert_eq!(blocked_default.status_code, 503);
+            assert_eq!(blocked_default.code.as_deref(), Some("daily_cap_reached"));
+
+            // 3) Enable allowFallbackWhenStarved=true: fails open to codearts to protect traffic.
+            gov.share_regulator.set_config_override_for_test(Some(
+                ShareTargetConfig::parse_kv_value(Some(
+                    r#"{"enabled":true,"providers":{"codearts":{"default":50,"allowFallbackWhenStarved":true,"preserveSticky":true}}}"#,
+                )),
+            ));
+            let rescued = service
+                .try_select_fast_for_test(
+                    &["codearts", "officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-starved",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("allowFallbackWhenStarved must fail-open to codearts when officeace is exhausted");
+            assert_eq!(rescued.provider, "codearts");
+            let first_ca = rescued.account_id.clone().expect("must pick a codearts account");
+            assert!(first_ca == ca_1 || first_ca == ca_2);
+            let other_ca = if first_ca == ca_1 { ca_2.clone() } else { ca_1.clone() };
+
+            // 4) Sticky-only starvation: sess-starved is sticky to `first_ca`; cap `first_ca` as
+            //    well so preserveSticky alone would soft-drain `other_ca` -> starvation fallback
+            //    rescues on `other_ca`.
+            for _ in 0..10 {
+                gov.daily_cap.note_settled_usage("codearts", &first_ca, now, 100, now);
+            }
+            let rescued_sticky = service
+                .try_select_fast_for_test(
+                    &["codearts", "officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-starved",
+                    &routing_cfg,
+                )
+                .unwrap()
+                .expect("sticky-only starvation must fail-open to healthy sibling codearts account");
+            assert_eq!(rescued_sticky.provider, "codearts");
+            assert_eq!(rescued_sticky.account_id.as_deref(), Some(other_ca.as_str()));
+
+            // 5) Body-size safety: a 10 MiB payload exceeds codearts's 9 MiB prefilter limit, so
+            //    starvation fallback must NEVER route oversized payloads onto codearts.
+            let mut large_routing = routing_cfg.clone();
+            large_routing.request_body_bytes = 10 * 1024 * 1024;
+            let oversized_err = service
+                .try_select_fast_for_test(
+                    &["codearts", "officeace"],
+                    &keys,
+                    &[],
+                    None,
+                    "sess-oversized",
+                    &large_routing,
+                )
+                .expect("oversized request must not silently bypass codearts body limit")
+                .err()
+                .expect("oversized request must fail on daily-capped officeace rather than hitting codearts");
+            assert_eq!(oversized_err.code.as_deref(), Some("daily_cap_reached"));
+        },
+    );
+}

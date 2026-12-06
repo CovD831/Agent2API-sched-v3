@@ -127,6 +127,9 @@ pub struct ProviderShareConfig {
     schedule: Vec<ShareHourWindow>,
     /// Keep existing sticky sessions on this provider while blocking new sessions once capped.
     preserve_sticky: bool,
+    /// When `true`, allow fail-open fallback to this provider if all non-capped alternatives are
+    /// unavailable/starved, preserving production traffic instead of returning 503. Defaults to `false`.
+    allow_fallback_when_starved: bool,
 }
 
 impl Default for ProviderShareConfig {
@@ -138,18 +141,30 @@ impl Default for ProviderShareConfig {
             models: HashMap::new(),
             schedule: Vec::new(),
             preserve_sticky: false,
+            allow_fallback_when_starved: false,
         }
     }
 }
 
 impl ProviderShareConfig {
-    fn from_map(map: &serde_json::Map<String, Value>, inherited_window_ms: Option<i64>, inherited_sticky: Option<bool>) -> Self {
+    fn from_map(
+        map: &serde_json::Map<String, Value>,
+        inherited_window_ms: Option<i64>,
+        inherited_sticky: Option<bool>,
+        inherited_starve_fallback: Option<bool>,
+    ) -> Self {
         let explicit_enabled = map.get("enabled").and_then(Value::as_bool);
         let preserve_sticky = map
             .get("preserveSticky")
             .or_else(|| map.get("softDrain"))
             .and_then(Value::as_bool)
             .or(inherited_sticky)
+            .unwrap_or(false);
+        let allow_fallback_when_starved = map
+            .get("allowFallbackWhenStarved")
+            .or_else(|| map.get("failOpenOnStarvation"))
+            .and_then(Value::as_bool)
+            .or(inherited_starve_fallback)
             .unwrap_or(false);
         let window_ms = parse_window_ms(map).or(inherited_window_ms).unwrap_or(DEFAULT_WINDOW_MS);
         let mut default_target: Option<f64> = None;
@@ -158,8 +173,16 @@ impl ProviderShareConfig {
 
         for (raw_key, raw_val) in map {
             match raw_key.as_str() {
-                "enabled" | "windowMinutes" | "windowSeconds" | "models" | "preserveSticky"
-                | "softDrain" | "schedule" | "bjHourWindows" => continue,
+                "enabled"
+                | "windowMinutes"
+                | "windowSeconds"
+                | "models"
+                | "preserveSticky"
+                | "softDrain"
+                | "allowFallbackWhenStarved"
+                | "failOpenOnStarvation"
+                | "schedule"
+                | "bjHourWindows" => continue,
                 "default" | "*" => {
                     if let Some(pct) = parse_target_pct(raw_val) {
                         default_target = Some(pct);
@@ -213,11 +236,16 @@ impl ProviderShareConfig {
             models,
             schedule,
             preserve_sticky,
+            allow_fallback_when_starved,
         }
     }
 
     pub fn preserves_sticky(&self) -> bool {
         self.preserve_sticky
+    }
+
+    pub fn allows_fallback_when_starved(&self) -> bool {
+        self.allow_fallback_when_starved
     }
 
     /// Static base target percentage ceiling (`0.0..100.0`) for `model`; `None` means unrestricted or disabled.
@@ -295,6 +323,7 @@ impl ProviderShareConfig {
         serde_json::json!({
             "windowMinutes": (self.window_ms as f64) / 60_000.0,
             "preserveSticky": self.preserve_sticky,
+            "allowFallbackWhenStarved": self.allow_fallback_when_starved,
             "default": self.default_target,
             "models": self.models,
             "scheduleCount": self.schedule.len(),
@@ -346,6 +375,10 @@ impl ShareTargetConfig {
             .get("preserveSticky")
             .or_else(|| map.get("softDrain"))
             .and_then(Value::as_bool);
+        let inherited_starve_fallback = map
+            .get("allowFallbackWhenStarved")
+            .or_else(|| map.get("failOpenOnStarvation"))
+            .and_then(Value::as_bool);
 
         let mut providers = BTreeMap::new();
 
@@ -358,7 +391,12 @@ impl ShareTargetConfig {
                 if prov.is_empty() {
                     continue;
                 }
-                let parsed = ProviderShareConfig::from_map(sub_map, inherited_window, inherited_sticky);
+                let parsed = ProviderShareConfig::from_map(
+                    sub_map,
+                    inherited_window,
+                    inherited_sticky,
+                    inherited_starve_fallback,
+                );
                 if parsed.is_active() {
                     providers.insert(prov, parsed);
                 }
@@ -379,8 +417,12 @@ impl ShareTargetConfig {
                     if prov.is_empty() {
                         continue;
                     }
-                    let parsed =
-                        ProviderShareConfig::from_map(sub_map, inherited_window, inherited_sticky);
+                    let parsed = ProviderShareConfig::from_map(
+                        sub_map,
+                        inherited_window,
+                        inherited_sticky,
+                        inherited_starve_fallback,
+                    );
                     if parsed.is_active() {
                         providers.insert(prov, parsed);
                     }
@@ -389,7 +431,7 @@ impl ShareTargetConfig {
             }
         }
 
-        let single = ProviderShareConfig::from_map(map, None, None);
+        let single = ProviderShareConfig::from_map(map, None, None, None);
         if single.is_active() {
             providers.insert(DEFAULT_PROVIDER.to_string(), single);
         }
@@ -408,6 +450,11 @@ impl ShareTargetConfig {
     pub fn preserves_sticky_for(&self, provider: &str) -> bool {
         self.provider_config(provider)
             .is_some_and(ProviderShareConfig::preserves_sticky)
+    }
+
+    pub fn allows_fallback_when_starved_for(&self, provider: &str) -> bool {
+        self.provider_config(provider)
+            .is_some_and(ProviderShareConfig::allows_fallback_when_starved)
     }
 
     pub fn target_for_provider(&self, provider: &str, model: &str) -> Option<f64> {
@@ -825,6 +872,7 @@ pub fn share_capped_error(model: &str, provider: &str) -> GatewayError {
 pub struct ShareRegulatorController {
     kv: KvHotConfig<ShareTargetConfig>,
     regulator: Mutex<ShareRegulator>,
+    starvation_log_ms: Mutex<HashMap<String, (i64, u64)>>,
 }
 
 impl ShareRegulatorController {
@@ -837,6 +885,7 @@ impl ShareRegulatorController {
                 ShareTargetConfig::parse_from_kv,
             ),
             regulator: Mutex::new(ShareRegulator::new()),
+            starvation_log_ms: Mutex::new(HashMap::new()),
         }
     }
 
@@ -977,6 +1026,85 @@ impl ShareRegulatorController {
             }
         }
         Ok(remaining.into_iter().map(str::to_string).collect())
+    }
+
+    /// Returns providers from `original` that were share-stripped (absent from `remaining`) or
+    /// narrowed to `sticky_only`, AND explicitly opted into `allowFallbackWhenStarved`.
+    ///
+    /// Preserves original provider ordering so fail-open recovery only activates when every
+    /// non-capped alternative fails to produce a routable account.
+    pub fn starvation_fallback_providers<'a>(
+        &self,
+        model: &str,
+        original: &[&'a str],
+        remaining: &[&str],
+        sticky_only: &[String],
+        now_ms: i64,
+    ) -> Vec<&'a str> {
+        if original.is_empty() {
+            return Vec::new();
+        }
+        let cfg = self.current_config(now_ms);
+        if !cfg.is_active() {
+            return Vec::new();
+        }
+        original
+            .iter()
+            .copied()
+            .filter(|&prov| {
+                let was_stripped = !remaining.iter().any(|p| p.eq_ignore_ascii_case(prov));
+                let was_sticky_only = sticky_only.iter().any(|p| p.eq_ignore_ascii_case(prov));
+                (was_stripped || was_sticky_only)
+                    && cfg.provider_config(prov).is_some_and(|pc| {
+                        pc.allows_fallback_when_starved() && pc.target_for_at(model, now_ms).is_some()
+                    })
+            })
+            .collect()
+    }
+
+    /// Emits a 30s-throttled notice when starvation fallback temporarily exempts capped providers.
+    pub fn log_starvation_fallback(
+        &self,
+        model: &str,
+        providers: &[&str],
+        trigger: &str,
+        now_ms: i64,
+    ) {
+        if providers.is_empty() {
+            return;
+        }
+        let key = format!("{}:{}", model.trim().to_ascii_lowercase(), providers.join(","));
+        let emit = {
+            let mut map = self
+                .starvation_log_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match map.get_mut(&key) {
+                Some((last_ts, suppressed))
+                    if now_ms >= *last_ts && now_ms.saturating_sub(*last_ts) < DECISION_LOG_THROTTLE_MS =>
+                {
+                    *suppressed = suppressed.saturating_add(1);
+                    None
+                }
+                entry => {
+                    let suppressed = entry.as_ref().map(|(_, s)| *s).unwrap_or(0);
+                    map.insert(key, (now_ms, 0));
+                    Some(suppressed)
+                }
+            }
+        };
+        if let Some(suppressed) = emit {
+            logging::log(
+                "[ShareRegulator]",
+                &format!(
+                    "model={} 备选渠道已不可用（{}），按 allowFallbackWhenStarved 临时放行受限渠道 [{}] 保生产流量（suppressed={}）",
+                    model.trim().to_ascii_lowercase(),
+                    trigger,
+                    providers.join(", "),
+                    suppressed
+                ),
+            );
+        }
     }
 
     #[cfg(test)]
@@ -1321,5 +1449,44 @@ mod tests {
         assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(5, 59)), Some(20.0));
         assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(6, 0)), Some(50.0));
         assert_eq!(wp.target_for_at("deepseek-v4.1-flash", bj(20, 0)), None);
+    }
+
+    #[test]
+    fn allow_fallback_when_starved_parses_inherits_and_identifies_candidates() {
+        let cfg = ShareTargetConfig::parse_from_kv(
+            Some(
+                r#"{
+                    "enabled": true,
+                    "allowFallbackWhenStarved": true,
+                    "providers": {
+                        "codearts": { "models": { "deepseek-v4.1-flash": 55 } },
+                        "officeace": { "allowFallbackWhenStarved": false, "models": { "deepseek-v4.1-flash": 25 } }
+                    }
+                }"#,
+            ),
+            false,
+        );
+        assert!(cfg.allows_fallback_when_starved_for("codearts"));
+        assert!(!cfg.allows_fallback_when_starved_for("officeace"));
+
+        let ctrl = ShareRegulatorController::new(None);
+        ctrl.set_config_override_for_test(Some(cfg));
+        let t0 = 1_700_000_000_000i64;
+        let orig = ["officeace", "codearts", "loomy"];
+        let rem = ["loomy"];
+        let fallbacks = ctrl.starvation_fallback_providers("deepseek-v4.1-flash", &orig, &rem, &[], t0);
+        assert_eq!(fallbacks, vec!["codearts"]);
+
+        // Sticky-only provider with allowFallbackWhenStarved=true is also eligible for starvation fallback.
+        let sticky_rem = ["codearts", "loomy"];
+        let sticky_only = vec!["codearts".to_string()];
+        let fallbacks_sticky = ctrl.starvation_fallback_providers(
+            "deepseek-v4.1-flash",
+            &orig,
+            &sticky_rem,
+            &sticky_only,
+            t0,
+        );
+        assert_eq!(fallbacks_sticky, vec!["codearts"]);
     }
 }

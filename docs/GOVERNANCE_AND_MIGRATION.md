@@ -89,6 +89,7 @@
 
 - 时间窗口支持 `windowMinutes` 或 `windowSeconds`（各自截断约束在内部最小/最大范围之内）。
 - `preserveSticky`（兼容别名 `softDrain`）开启后，当触发封顶时仅拦截新会话冷启动，已存在 Sticky 粘性的老会话继续放行直至过期或切换。
+- `allowFallbackWhenStarved`（兼容别名 `failOpenOnStarvation`，默认 `false`）：支持顶层默认值与单提供商覆盖；设为 `true` 时，正常情况下仍严格执行滚动占比拦截，但当所有未被份额拦截的备选渠道均不可用（如日上限耗尽、冷却、熔断、并发槽占满或粘性目标失效）时，自动临时放行被份额拦截且满足请求体体积限制的渠道以保生产流量（每 30 秒节流打印一条 `[ShareRegulator]` 放行日志）；默认 `false` 保持零静默回退契约。
 - 支持可选的按北京时间（UTC+8）分时段份额覆盖数组 `schedule`（别名 `bjHourWindows`），每项含 `startBjHour`（`0..=23`）、`endBjHour`（`0..=24`，支持跨零点如 `22..6`）以及 `default` / `models`；匹配时优先覆盖基础份额（`>= 100` 表示该时段临时不封顶），典型用途为凌晨压低主力渠道占比留存日上限、白天/晚高峰放开承接主力。
 - 旧键 `officeaceShareTarget` 默认映射至单提供商 `"officeace"` 的扁平结构。
 

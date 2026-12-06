@@ -16,6 +16,7 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
     let wait_started = Instant::now();
     let deadline = wait_started + Duration::from_secs(wait_seconds);
     let mut excluded = tried.to_vec();
+    let mut last_busy_detail: Option<String> = None;
     let notify = service.connections().changed_notify();
     loop {
         let wake = notify.notified();
@@ -67,12 +68,22 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
             {
                 return Err(error);
             }
-            Err(error) if error.code.as_deref() == Some("account_busy") || excluded.len() > tried.len() => {},
+            Err(error) if error.code.as_deref() == Some("account_busy") || excluded.len() > tried.len() => {
+                if error.code.as_deref() == Some("account_busy") && !error.message.is_empty() {
+                    last_busy_detail = Some(error.message);
+                }
+            },
             Err(error) => return Err(error),
         }
         connection.rebind(None);
         if Instant::now() >= deadline {
-            return Err(busy_timeout(providers, tried.len(), wait_started.elapsed(), wait_seconds));
+            return Err(busy_timeout(
+                providers,
+                tried.len(),
+                wait_started.elapsed(),
+                wait_seconds,
+                last_busy_detail.as_deref(),
+            ));
         }
         let token = telemetry.cancel_token();
         tokio::select! {
@@ -81,7 +92,13 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
                 return Err(cancellation::cancelled_error());
             }
             _ = tokio::time::sleep_until(deadline) => {
-                return Err(busy_timeout(providers, tried.len(), wait_started.elapsed(), wait_seconds));
+                return Err(busy_timeout(
+                    providers,
+                    tried.len(),
+                    wait_started.elapsed(),
+                    wait_seconds,
+                    last_busy_detail.as_deref(),
+                ));
             }
             _ = &mut wake => {},
             _ = tokio::time::sleep(Duration::from_millis(100)) => {},
@@ -91,15 +108,26 @@ pub(super) async fn select(service: &UpstreamService, providers: &[&str], keys: 
     }
 }
 
-fn busy_timeout(providers: &[&str], tried_count: usize, waited: Duration, wait_seconds: u64) -> GatewayError {
+fn busy_timeout(
+    providers: &[&str],
+    tried_count: usize,
+    waited: Duration,
+    wait_seconds: u64,
+    detail: Option<&str>,
+) -> GatewayError {
+    let detail_suffix = detail
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" 诊断={d}"))
+        .unwrap_or_default();
     crate::server::logging::log_with_level(
         "[Upstream]",
         &format!(
-            "⚠️ 路由内可用账号均忙，排队超时 (503 account_busy): 提供商=[{}] 已尝试排除={} 等待={}ms 上限={}s",
+            "⚠️ 路由内可用账号均忙，排队超时 (503 account_busy): 提供商=[{}] 已尝试排除={} 等待={}ms 上限={}s{}",
             providers.join(","),
             tried_count,
             waited.as_millis(),
             wait_seconds,
+            detail_suffix,
         ),
         "warn",
     );

@@ -1637,10 +1637,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             } else {
                 meta.max_concurrent
             };
-            if effective_cap > 0 && inflight_now >= effective_cap {
-                signals.saw_busy = true;
-                continue;
-            }
+            let is_at_capacity = effective_cap > 0 && inflight_now >= effective_cap;
 
             let (band, ratio, weight, shadow) = {
                 let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
@@ -1650,6 +1647,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             if !band.allows_new_flow() {
                 signals.saw_quota_exhausted = true;
                 let allow_drain = matches!(band, QuotaBand::DrainOnly)
+                    && !is_at_capacity
                     && !matches!(
                         ch_disp,
                         ChannelDisposition::Open | ChannelDisposition::HalfOpenProbeCandidate
@@ -1749,6 +1747,15 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             },
                         ));
                     }
+                }
+                continue;
+            }
+
+            if is_at_capacity {
+                // Do not let an already circuit-Open channel mask healthy-tier exhaustion/soft-drain/cooldown
+                // as `AllBusy` (which would force callers to sit through the full queue_wait timeout).
+                if !(ch_disp == ChannelDisposition::Open && has_non_open_backup) {
+                    signals.saw_busy = true;
                 }
                 continue;
             }
@@ -5216,5 +5223,112 @@ mod tests {
         assert_eq!(dec_other.node_id, "ac-1");
         assert_eq!(dec_other.telemetry.health_state, HealthState::Active);
         drop(lease_other);
+    }
+
+    #[test]
+    fn exhausted_node_with_inflight_does_not_mask_quota_exhausted_as_all_busy() {
+        let scheduler = Scheduler::default();
+        let mut n_full = NodeDescriptor::new("oa-1", "officeace");
+        n_full.max_concurrent = 1;
+        n_full.initial_remaining_quota = Some(100.0);
+        n_full.initial_total_quota = Some(100.0);
+        scheduler.sync_nodes(&[n_full], 1_000);
+
+        let providers = ["officeace"];
+        let req = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+        let (_dec, lease) = scheduler.schedule(&req).unwrap();
+        // While the in-flight request is still open, balance drops to Exhausted.
+        scheduler.update_quota("oa-1", 0.0, Some(100.0));
+
+        assert_eq!(
+            scheduler.schedule(&req).unwrap_err(),
+            RejectReason::AllQuotaExhausted,
+            "an Exhausted slot with an active in-flight stream must report AllQuotaExhausted, not AllBusy"
+        );
+        drop(lease);
+    }
+
+    #[test]
+    fn open_channel_busy_probe_does_not_mask_soft_drained_healthy_tier_as_all_busy() {
+        let mut cfg = SchedulerConfig::default();
+        cfg.channel_health.outage_min_samples = 3;
+        cfg.channel_health.outage_fail_pct = 50.0;
+        cfg.channel_health.outage_min_distinct_accounts = 3;
+        let scheduler = Scheduler::new(HysteresisLoadBalancePolicy::default(), cfg);
+
+        let mut oa = NodeDescriptor::new("oa-1", "officeace");
+        oa.priority_tier = 0;
+        oa.max_concurrent = 2;
+        let mut lm = NodeDescriptor::new("lm-1", "loomy");
+        lm.priority_tier = 1;
+        lm.max_concurrent = 1;
+        scheduler.sync_nodes(&[oa, lm], 1_000);
+
+        // Hold lm-1 at capacity and trip loomy's channel breaker to Open.
+        let lm_only = ["loomy"];
+        let req_lm = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &lm_only,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+        let (_dec_lm, lease_lm) = scheduler.schedule(&req_lm).unwrap();
+        for step in 0..3 {
+            scheduler.channel_health().record_outage_failure(
+                "loomy",
+                "deepseek-v4.1-flash",
+                &format!("lm-fail-{step}"),
+                2_100 + step * 10,
+            );
+        }
+        assert!(scheduler
+            .channel_health()
+            .is_open_or_half_open("loomy", "deepseek-v4.1-flash", 2_500));
+
+        // Now officeace (healthy non-open channel) is soft-drained (e.g., dailyCapSoft).
+        let providers = ["officeace", "loomy"];
+        let mut soft = std::collections::HashSet::new();
+        soft.insert("oa-1".to_string());
+        let req_both = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: Some(&soft),
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_500,
+        };
+        assert_eq!(
+            scheduler.schedule(&req_both).unwrap_err(),
+            RejectReason::AllSoftDrained,
+            "busy slot inside circuit-Open loomy must not mask soft-drained healthy officeace as AllBusy"
+        );
+        drop(lease_lm);
     }
 }
