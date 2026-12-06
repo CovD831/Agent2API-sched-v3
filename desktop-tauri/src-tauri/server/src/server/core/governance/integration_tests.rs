@@ -2588,3 +2588,117 @@ fn share_regulator_starvation_fallback_preserves_traffic_when_alternatives_exhau
         },
     );
 }
+
+#[test]
+fn channel_routing_dynamic_weight_adapts_when_daily_cap_shrinks_primary_pool() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::channel_routing_dynamic_weight_adapts_when_daily_cap_shrinks_primary_pool"
+        ),
+        || {
+            let _vis = TestVisibleProvidersGuard::allow(&["officeace", "codearts"]);
+            let model = "deepseek-v4.1-flash";
+            let now = logging::now_ms();
+            let gov = Arc::new(GovernanceEngine::new_at(None, now));
+            gov.channel_routing.set_test_override(Some(
+                super::channel_routing::ChannelRoutingConfig::parse_kv_value(Some(
+                    r#"{
+                      "enabled": true,
+                      "rules": [{
+                        "id": "ds-dynamic",
+                        "matchType": "exact",
+                        "pattern": "deepseek-v4.1-flash",
+                        "channels": [
+                          { "provider": "officeace", "priority": 0, "weight": 80, "enabled": true },
+                          { "provider": "codearts",  "priority": 0, "weight": 20, "enabled": true }
+                        ]
+                      }]
+                    }"#,
+                )),
+            ));
+            let (_dir, service, ids) = setup_store_and_service(
+                None,
+                gov.clone(),
+                &[
+                    ("oa-1", "officeace", 10, true),
+                    ("oa-2", "officeace", 11, true),
+                    ("oa-3", "officeace", 12, true),
+                    ("oa-4", "officeace", 13, true),
+                    ("oa-5", "officeace", 14, true),
+                    ("ca-1", "codearts", 20, true),
+                    ("ca-2", "codearts", 21, true),
+                    ("ca-3", "codearts", 22, true),
+                    ("ca-4", "codearts", 23, true),
+                    ("ca-5", "codearts", 24, true),
+                ],
+            );
+
+            // Daily-cap 4 of 5 officeace accounts -> only 20% of officeace pool remains routable.
+            gov.daily_cap.set_config_override_for_test(Some(
+                DailyCapConfig::parse_kv_value(Some(
+                    r#"{"officeace":{"default":1,"hardCut":true},"codearts":{"default":100,"hardCut":true}}"#,
+                )),
+            ));
+            for oa_id in &ids[0..4] {
+                gov.daily_cap.note_settled_usage("officeace", oa_id, now, 100, now);
+            }
+
+            let matched = gov.match_channel_route(model, now).unwrap();
+            let mut routing_cfg = test_routing(&service, model);
+            routing_cfg.set_channel_rule(Some(matched));
+            let keys = routing::CooldownKeys::new(model);
+
+            let mut oa_picks = 0usize;
+            let mut ca_picks = 0usize;
+            let mut saw_attenuated_telemetry = false;
+            for _ in 0..20 {
+                let target = service
+                    .try_select_fast_for_test(
+                        &["officeace", "codearts"],
+                        &keys,
+                        &[],
+                        None,
+                        "",
+                        &routing_cfg,
+                    )
+                    .unwrap()
+                    .unwrap();
+                if target.provider == "officeace" {
+                    oa_picks += 1;
+                    if let Some(factor) = target
+                        .decision
+                        .as_ref()
+                        .and_then(|d| d.pointer("/scheduler/channelWeightFactor"))
+                        .and_then(Value::as_f64)
+                    {
+                        if factor < 0.5 {
+                            saw_attenuated_telemetry = true;
+                        }
+                    }
+                } else if target.provider == "codearts" {
+                    ca_picks += 1;
+                }
+            }
+            assert!(
+                ca_picks >= 8 && oa_picks <= 12,
+                "daily-capped officeace (1/5 avail) must yield weight to idle codearts: oa={oa_picks}, ca={ca_picks}"
+            );
+            assert!(
+                saw_attenuated_telemetry,
+                "decision telemetry must surface attenuated channelWeightFactor for officeace"
+            );
+
+            let probe = service.scheduler_probe(logging::now_ms());
+            let cw = probe["channel_weights"]
+                .as_array()
+                .expect("scheduler_probe must expose channel_weights");
+            let oa_row = cw
+                .iter()
+                .find(|w| w["provider"].as_str() == Some("officeace") && w["model"].as_str() == Some(model))
+                .expect("channel_weights must contain officeace row");
+            assert!(oa_row["f_avail"].as_f64().unwrap_or(1.0) < 0.35);
+            assert!(oa_row["effective_weight"].as_u64().unwrap_or(80) < 35);
+        },
+    );
+}

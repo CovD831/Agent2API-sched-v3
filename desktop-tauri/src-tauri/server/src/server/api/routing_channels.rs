@@ -233,11 +233,31 @@ pub(crate) fn resolve_channel_json(state: &ServerState, model: &str) -> Value {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let probe_weights = probe
+        .get("channel_weights")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let probe_providers = probe
         .get("providers")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+
+    let weight_for = |provider: &str| -> Value {
+        probe_weights
+            .iter()
+            .find(|w| {
+                w.get("provider")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                    && w.get("model")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case(model))
+            })
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
 
     let health_for = |provider: &str| -> Value {
         probe_channels
@@ -304,6 +324,7 @@ pub(crate) fn resolve_channel_json(state: &ServerState, model: &str) -> Value {
                     "accountCount": account_count,
                     "routableAccounts": routable_accounts,
                     "channelHealth": health_for(&ch.provider),
+                    "dynamicWeight": weight_for(&ch.provider),
                 })
             })
             .collect();

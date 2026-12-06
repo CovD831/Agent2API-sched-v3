@@ -205,6 +205,8 @@ pub struct UpstreamService {
     route: std::sync::Arc<route_state::RouteState>,
     /// 独立通用调度器（`llm-pool-scheduler`）运行期句柄：承载 O(1)/O(k) 选路、四波段积分滞回与浪涌保护。
     pub(super) scheduler: std::sync::Arc<scheduler_bridge::GatewayScheduler>,
+    /// 账号准入饱和背压追踪器（按模型跟踪排队深度与持续饱和态，驱动自适应快溢）。
+    admission: Arc<account_admission::AdmissionPressureTracker>,
     pub(crate) governance: std::sync::Arc<crate::server::core::governance::GovernanceEngine>,
 }
 
@@ -348,6 +350,7 @@ impl UpstreamService {
             connections: Connections::new(),
             route: std::sync::Arc::new(route_state::RouteState::new()),
             scheduler: scheduler_bridge::GatewayScheduler::new_registered(),
+            admission: Arc::new(account_admission::AdmissionPressureTracker::new()),
             governance,
         }
     }
@@ -370,6 +373,13 @@ impl UpstreamService {
                 "governance".to_string(),
                 self.governance.probe_summary(&snapshot, now_ms),
             );
+            let pressure = self.admission.probe_json(now_ms);
+            if !pressure.is_empty() {
+                obj.insert(
+                    "admissionBackpressure".to_string(),
+                    Value::Array(pressure),
+                );
+            }
         }
         out
     }

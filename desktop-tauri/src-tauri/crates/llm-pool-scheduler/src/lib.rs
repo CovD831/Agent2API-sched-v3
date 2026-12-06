@@ -13,6 +13,7 @@
 //!   without mass-disabling pools during upstream or proxy outages.
 
 pub mod channel_health;
+pub mod dynamic_weight;
 pub mod health;
 pub mod hysteresis;
 pub mod policy;
@@ -29,6 +30,7 @@ pub use channel_health::{
     ChannelDisposition, ChannelHealthConfig, ChannelHealthController, ChannelTransition,
     DemoteReason,
 };
+pub use dynamic_weight::{DynamicWeightConfig, UtilBand};
 pub use health::{HealthConfig, HealthState, WaveGuard};
 pub use hysteresis::{QuotaBand, QuotaHysteresisConfig};
 pub use policy::{
@@ -37,10 +39,10 @@ pub use policy::{
 };
 pub use sticky::{build_isolated_sticky_key, ShardedStickyTable, StickyEntrySnapshot};
 pub use types::{
-    AttemptFeedback, AttemptFeedbackKind, ChannelHealthProbeSummary, DecisionTelemetry, HostAction,
-    NodeDescriptor, NodeRuntimeView, PoolProbeSummary, ProviderProbeSummary, ProviderRouteSpec,
-    ProviderRuntimeView, ProxyGroupProbeSummary, RejectReason, ScheduleDecision, ScheduleRequest,
-    SlotId, SwrrCommit,
+    AttemptFeedback, AttemptFeedbackKind, ChannelHealthProbeSummary, ChannelWeightProbeSummary,
+    DecisionTelemetry, HostAction, NodeDescriptor, NodeRuntimeView, PoolProbeSummary,
+    ProviderProbeSummary, ProviderRouteSpec, ProviderRuntimeView, ProxyGroupProbeSummary,
+    RejectReason, ScheduleDecision, ScheduleRequest, SlotId, SwrrCommit,
 };
 
 #[derive(Debug)]
@@ -360,6 +362,7 @@ pub struct SchedulerConfig {
     pub quota: QuotaHysteresisConfig,
     pub health: HealthConfig,
     pub channel_health: ChannelHealthConfig,
+    pub dynamic_weight: DynamicWeightConfig,
     pub sticky_capacity: usize,
     /// Step size $\eta \ge 0$ for online dual shadow price pacing (`0.01` default).
     pub dual_step_size: f64,
@@ -377,6 +380,7 @@ pub struct Scheduler<P: SchedulingPolicy = HysteresisLoadBalancePolicy> {
     config: RwLock<SchedulerConfig>,
     rr_cursor: AtomicU64,
     swrr: Mutex<swrr::SwrrTable>,
+    dynamic_weights: Mutex<dynamic_weight::DynamicWeightTable>,
 }
 
 impl Default for Scheduler<HysteresisLoadBalancePolicy> {
@@ -387,6 +391,7 @@ impl Default for Scheduler<HysteresisLoadBalancePolicy> {
                 quota: QuotaHysteresisConfig::default(),
                 health: HealthConfig::default(),
                 channel_health: ChannelHealthConfig::default(),
+                dynamic_weight: DynamicWeightConfig::default(),
                 sticky_capacity: 131_072,
                 dual_step_size: 0.01,
             },
@@ -413,6 +418,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             config: RwLock::new(config),
             rr_cursor: AtomicU64::new(0),
             swrr: Mutex::new(swrr::SwrrTable::default()),
+            dynamic_weights: Mutex::new(dynamic_weight::DynamicWeightTable::default()),
         }
     }
 
@@ -429,12 +435,47 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             .commit(commit);
     }
 
-    /// Resets Smooth-WRR state globally (`None`) or for a single model (`Some(model)`).
+    /// Resets Smooth-WRR and dynamic effective-weight state globally (`None`) or for a single model (`Some(model)`).
     pub fn clear_swrr(&self, model: Option<&str>) {
         self.swrr
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear(model);
+        self.dynamic_weights
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(model);
+    }
+
+    /// Returns aggregate currently routable concurrency slots and active in-flight count
+    /// `(avail_slots, avail_inflight)` across `providers` for `model`, excluding governance-blocked,
+    /// soft-drained, cooling, quarantined, and `DrainOnly`/`Exhausted` accounts.
+    pub fn active_capacity_summary(
+        &self,
+        providers: &[&str],
+        model: &str,
+        route_excluded_ids: Option<&std::collections::HashSet<String>>,
+        soft_drain_ids: Option<&std::collections::HashSet<String>>,
+        now_ms: i64,
+    ) -> (u32, u32) {
+        let arena = self.arena.read().unwrap_or_else(|e| e.into_inner());
+        let mut avail_slots = 0u32;
+        let mut avail_inflight = 0u32;
+        for &prov in providers {
+            let sample = measure_provider_capacity(
+                &arena,
+                prov,
+                model,
+                &[],
+                route_excluded_ids,
+                None,
+                soft_drain_ids,
+                now_ms,
+            );
+            avail_slots = avail_slots.saturating_add(sample.avail_slots);
+            avail_inflight = avail_inflight.saturating_add(sample.avail_inflight);
+        }
+        (avail_slots, avail_inflight)
     }
 
     /// Incrementally synchronizes the node registry while preserving live in-flight counts,
@@ -973,9 +1014,10 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             tiers.sort_unstable();
 
             for tier in tiers {
-                let mut primary_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+                let mut healthy_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+                let mut soft_demoted_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
                 let mut half_open_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
-                let mut fallback_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
+                let mut hard_fallback_specs: Vec<ProviderRouteSpec<'_>> = Vec::new();
 
                 for &spec in &route_specs {
                     if spec.priority_tier != tier {
@@ -997,10 +1039,38 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         .copied()
                         .unwrap_or(false);
                     match disp {
-                        ChannelDisposition::Healthy if !is_slow => primary_specs.push(spec),
+                        ChannelDisposition::Healthy if !is_slow => healthy_specs.push(spec),
+                        ChannelDisposition::SoftDemoted(_) if !is_slow => {
+                            soft_demoted_specs.push(spec)
+                        }
                         ChannelDisposition::HalfOpenProbeCandidate => half_open_specs.push(spec),
-                        _ => fallback_specs.push(spec),
+                        _ => hard_fallback_specs.push(spec),
                     }
+                }
+
+                // When this tier has at least one Healthy anchor, keep intra-tier SoftDemoted
+                // siblings in the SWRR pool with attenuated f_health (smooth band instead of a
+                // 100%->0% cliff). When NO provider in this tier is Healthy (including single-
+                // provider tiers), move SoftDemoted to fallback_specs so healthy lower tiers take over.
+                let mut primary_specs: Vec<(ProviderRouteSpec<'_>, ChannelDisposition)> = Vec::new();
+                let mut fallback_specs: Vec<ProviderRouteSpec<'_>> = hard_fallback_specs;
+                if !healthy_specs.is_empty() {
+                    for &spec in &route_specs {
+                        if spec.priority_tier != tier {
+                            continue;
+                        }
+                        if healthy_specs.iter().any(|s| s.provider == spec.provider) {
+                            primary_specs.push((spec, ChannelDisposition::Healthy));
+                        } else if soft_demoted_specs.iter().any(|s| s.provider == spec.provider) {
+                            let disp = channel_evals
+                                .get(spec.provider)
+                                .copied()
+                                .unwrap_or(ChannelDisposition::Healthy);
+                            primary_specs.push((spec, disp));
+                        }
+                    }
+                } else {
+                    fallback_specs.extend(soft_demoted_specs);
                 }
 
                 // 2.1 Single-flight half-open recovery probes for recovering channels in this tier.
@@ -1015,7 +1085,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             &cfg,
                             req,
                             &slices,
-                            Some((tier, spec.weight)),
+                            Some(RouteWeightOverride::static_weight(tier, spec.weight)),
                             &channel_evals,
                             has_non_open_backup,
                             &prov_views,
@@ -1041,23 +1111,67 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     }
                 }
 
-                // 2.2 Stage 1 (Provider SWRR by configured weight) -> Stage 2 (Power-of-k within provider).
+                // 2.2 Stage 1 (Dynamic Effective-Weight SWRR: w_base * f_cap * f_health)
+                //     -> Stage 2 (Power-of-k within chosen provider).
                 if !primary_specs.is_empty() {
-                    let eligible_weights: Vec<(String, u32)> = primary_specs
-                        .iter()
-                        .map(|s| (s.provider.to_string(), s.weight))
-                        .collect();
-                    let order = if primary_specs.len() >= 2 {
-                        self.swrr
+                    let (order, effective_results, eligible_weights) = if primary_specs.len() >= 2 {
+                        let mut results = Vec::with_capacity(primary_specs.len());
+                        let mut weights = Vec::with_capacity(primary_specs.len());
+                        {
+                            let mut dw = self
+                                .dynamic_weights
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            for &(spec, disp) in &primary_specs {
+                                let sample = measure_provider_capacity(
+                                    &arena,
+                                    spec.provider,
+                                    req.model,
+                                    req.excluded_node_ids,
+                                    req.route_excluded_ids,
+                                    req.route_allowed_ids,
+                                    req.soft_drain_ids,
+                                    req.now_ms,
+                                );
+                                let wave_deg = prov_views
+                                    .get(spec.provider)
+                                    .is_some_and(|v| v.wave_degraded);
+                                let f_health = cfg.dynamic_weight.health_factor(disp, wave_deg);
+                                let res = dw.evaluate_and_update(
+                                    req.model,
+                                    spec.provider,
+                                    spec.weight,
+                                    sample,
+                                    f_health,
+                                    req.now_ms,
+                                    &cfg.dynamic_weight,
+                                );
+                                weights.push((spec.provider.to_string(), res.scaled_weight));
+                                results.push(res);
+                            }
+                        }
+                        let ranked = self
+                            .swrr
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .rank_providers(req.model, tier, &eligible_weights)
+                            .rank_providers(req.model, tier, &weights);
+                        (ranked, results, weights)
                     } else {
-                        vec![0]
+                        let (spec, _) = primary_specs[0];
+                        let single = dynamic_weight::EffectiveWeightResult {
+                            scaled_weight: spec
+                                .weight
+                                .saturating_mul(dynamic_weight::SWRR_WEIGHT_SCALE),
+                            effective_weight: spec.weight,
+                            factor: 1.0,
+                            util_band: UtilBand::Normal,
+                        };
+                        (vec![0], vec![single], Vec::new())
                     };
                     let mut dummy_half_open = HashMap::new();
                     for idx in order {
-                        let spec = primary_specs[idx];
+                        let (spec, disp) = primary_specs[idx];
+                        let w_res = effective_results[idx];
                         let slices = provider_all_slices(&arena, spec.provider);
                         let mut best_candidates = self.sample_slices(
                             &arena,
@@ -1065,7 +1179,16 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             &cfg,
                             req,
                             &slices,
-                            Some((tier, spec.weight)),
+                            Some(RouteWeightOverride {
+                                tier,
+                                base_weight: spec.weight,
+                                effective_weight: w_res.effective_weight,
+                                factor: w_res.factor,
+                                allow_soft_demoted_primary: matches!(
+                                    disp,
+                                    ChannelDisposition::SoftDemoted(_)
+                                ),
+                            }),
                             &channel_evals,
                             has_non_open_backup,
                             &prov_views,
@@ -1146,7 +1269,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             &cfg,
                             req,
                             &slices,
-                            Some((tier, spec.weight)),
+                            Some(RouteWeightOverride::static_weight(tier, spec.weight)),
                             &channel_evals,
                             has_non_open_backup,
                             &prov_views,
@@ -1395,7 +1518,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         cfg: &SchedulerConfig,
         req: &ScheduleRequest<'_>,
         tier_slices: &[&[SlotId]],
-        route_override: Option<(i32, u32)>,
+        route_override: Option<RouteWeightOverride>,
         channel_evals: &HashMap<String, ChannelDisposition>,
         has_non_open_backup: bool,
         prov_views: &HashMap<&str, ProviderRuntimeView>,
@@ -1457,9 +1580,18 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 continue;
             }
 
-            let (effective_tier, channel_weight) = route_override
-                .map(|(t, w)| (t, w))
-                .unwrap_or((meta.priority_tier, 0));
+            let (effective_tier, channel_weight, eff_channel_weight, weight_factor, allow_soft_demoted_primary) =
+                route_override
+                    .map(|ov| {
+                        (
+                            ov.tier,
+                            ov.base_weight,
+                            ov.effective_weight,
+                            ov.factor,
+                            ov.allow_soft_demoted_primary,
+                        )
+                    })
+                    .unwrap_or((meta.priority_tier, 0, 0, 1.0, false));
 
             let ch_disp = channel_evals
                 .get(meta.provider.as_str())
@@ -1600,6 +1732,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             picked_provider: meta.provider.clone(),
                             priority_tier: effective_tier,
                             channel_weight,
+                            effective_channel_weight: eff_channel_weight,
+                            channel_weight_factor: weight_factor,
                             sticky_requested: !req.sticky_key.is_empty(),
                             sticky_hit: false,
                             sticky_migrated,
@@ -1719,6 +1853,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                             picked_provider: meta.provider.clone(),
                             priority_tier: effective_tier,
                             channel_weight,
+                            effective_channel_weight: eff_channel_weight,
+                            channel_weight_factor: weight_factor,
                             sticky_requested: !req.sticky_key.is_empty(),
                             sticky_hit: false,
                             sticky_migrated,
@@ -1807,6 +1943,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         total_in_tier,
                         1,
                         channel_weight,
+                        eff_channel_weight,
+                        weight_factor,
                         pg_counter,
                     );
                     let (streak, fail_pct_60s) = self.channel_health.outage_severity(
@@ -1838,6 +1976,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         total_in_tier,
                         1,
                         channel_weight,
+                        eff_channel_weight,
+                        weight_factor,
                         pg_counter,
                     );
                     half_open_candidates
@@ -1874,6 +2014,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         total_in_tier,
                         1,
                         channel_weight,
+                        eff_channel_weight,
+                        weight_factor,
                         pg_counter,
                     );
                     update_ranked_fallback(&mut fallbacks.slow_wave, cost, cand);
@@ -1881,10 +2023,12 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 continue;
             }
 
-            if matches!(
-                ch_disp,
-                ChannelDisposition::SoftDemoted(_) | ChannelDisposition::SevereSlow
-            ) {
+            let soft_demoted_as_fallback = match ch_disp {
+                ChannelDisposition::SevereSlow => true,
+                ChannelDisposition::SoftDemoted(_) => !allow_soft_demoted_primary,
+                _ => false,
+            };
+            if soft_demoted_as_fallback {
                 if let Some(cost) = policy.evaluate_cost(&view, &prov_view, req, false) {
                     let deadline = policy.attempt_ttft_deadline_ms(&view, &prov_view, req);
                     let cand = build_pick_candidate(
@@ -1898,6 +2042,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         total_in_tier,
                         1,
                         channel_weight,
+                        eff_channel_weight,
+                        weight_factor,
                         pg_counter,
                     );
                     let rank_cost = cost
@@ -1932,6 +2078,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     total_in_tier,
                     evaluated,
                     channel_weight,
+                    eff_channel_weight,
+                    weight_factor,
                     pg_counter,
                 ));
                 if evaluated >= sample_k || (evaluated > 0 && step + 1 >= (sample_k * 8).max(64)) {
@@ -2456,6 +2604,11 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             active_sticky_sessions: self.sticky.active_count(now_ms),
             providers,
             channels: self.channel_health.probe_summaries(now_ms),
+            channel_weights: self
+                .dynamic_weights
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .probe_summaries(now_ms),
         }
     }
 
@@ -2653,6 +2806,134 @@ fn provider_all_slices<'a>(arena: &'a ArenaIndex, provider: &str) -> Vec<&'a [Sl
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct RouteWeightOverride {
+    tier: i32,
+    base_weight: u32,
+    effective_weight: u32,
+    factor: f64,
+    allow_soft_demoted_primary: bool,
+}
+
+impl RouteWeightOverride {
+    fn static_weight(tier: i32, weight: u32) -> Self {
+        Self {
+            tier,
+            base_weight: weight,
+            effective_weight: weight,
+            factor: 1.0,
+            allow_soft_demoted_primary: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_provider_capacity(
+    arena: &ArenaIndex,
+    provider: &str,
+    model: &str,
+    excluded_node_ids: &[String],
+    route_excluded_ids: Option<&std::collections::HashSet<String>>,
+    route_allowed_ids: Option<&std::collections::HashSet<String>>,
+    soft_drain_ids: Option<&std::collections::HashSet<String>>,
+    now_ms: i64,
+) -> dynamic_weight::ProviderCapacitySample {
+    let mut sample = dynamic_weight::ProviderCapacitySample::default();
+    let Some(tier_map) = arena.by_provider_tiers.get(provider) else {
+        return sample;
+    };
+    for slot_ids in tier_map.values() {
+        for &slot_id in slot_ids {
+            let slot = &arena.slots[slot_id.0 as usize];
+            if let Some(allow) = route_allowed_ids {
+                if !allow.contains(&slot.id) {
+                    continue;
+                }
+            }
+            let (enabled, has_creds, cooldown_until, max_concurrent) = {
+                let meta = slot.meta.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    meta.enabled,
+                    meta.has_credentials,
+                    meta.cooldown_until_ms,
+                    meta.max_concurrent,
+                )
+            };
+            if !enabled || !has_creds {
+                continue;
+            }
+            let conf_cap = if max_concurrent > 0 {
+                max_concurrent
+            } else {
+                dynamic_weight::UNCAPPED_REF_SLOTS
+            };
+            sample.configured_slots = sample.configured_slots.saturating_add(conf_cap);
+
+            if route_excluded_ids.is_some_and(|set| set.contains(&slot.id))
+                || soft_drain_ids.is_some_and(|set| set.contains(&slot.id))
+                || cooldown_until > now_ms
+            {
+                continue;
+            }
+            let (effective_health, model_cooling) = {
+                let h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+                let st = if matches!(h.state, HealthState::SlowCooldown | HealthState::TempBackoff)
+                    && now_ms >= h.state_until_ms
+                {
+                    HealthState::Probation
+                } else {
+                    h.state
+                };
+                (st, h.model_cooling_until(model, now_ms).is_some())
+            };
+            if model_cooling
+                || matches!(
+                    effective_health,
+                    HealthState::Quarantined | HealthState::SlowCooldown | HealthState::TempBackoff
+                )
+            {
+                continue;
+            }
+            let allows_new = {
+                let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
+                q.band.allows_new_flow()
+            };
+            if !allows_new {
+                continue;
+            }
+
+            let is_prob = matches!(effective_health, HealthState::Probation);
+            let inflight = slot.inflight.load(Ordering::Relaxed);
+            let req_excluded = !excluded_node_ids.is_empty()
+                && excluded_node_ids.iter().any(|id| id == &slot.id);
+
+            if !is_prob && max_concurrent == 0 {
+                let ref_cap = dynamic_weight::UNCAPPED_REF_SLOTS;
+                sample.avail_slots = sample.avail_slots.saturating_add(ref_cap);
+                sample.avail_inflight = sample.avail_inflight.saturating_add(inflight.min(ref_cap));
+                let free = ref_cap.saturating_sub(inflight).max(1);
+                sample.free_slots_pool = sample.free_slots_pool.saturating_add(free);
+                sample.has_uncapped_avail_pool = true;
+                if !req_excluded {
+                    sample.free_slots_req = sample.free_slots_req.saturating_add(free);
+                    sample.has_uncapped_avail_req = true;
+                }
+            } else {
+                let cap = if is_prob { 1 } else { max_concurrent };
+                let clamped_inf = inflight.min(cap);
+                let free = cap.saturating_sub(clamped_inf);
+                sample.avail_slots = sample.avail_slots.saturating_add(cap);
+                sample.avail_inflight = sample.avail_inflight.saturating_add(clamped_inf);
+                sample.free_slots_pool = sample.free_slots_pool.saturating_add(free);
+                if !req_excluded {
+                    sample.free_slots_req = sample.free_slots_req.saturating_add(free);
+                }
+            }
+        }
+    }
+    sample
+}
+
 #[derive(Clone)]
 struct PickCandidate {
     cost: f64,
@@ -2675,6 +2956,8 @@ fn build_pick_candidate(
     pool_candidates: usize,
     sampled_k: usize,
     channel_weight: u32,
+    effective_channel_weight: u32,
+    channel_weight_factor: f64,
     pg_counter: Option<Arc<ProxyGroupCounter>>,
 ) -> PickCandidate {
     let tel = DecisionTelemetry {
@@ -2682,6 +2965,8 @@ fn build_pick_candidate(
         picked_provider: meta.provider.clone(),
         priority_tier: view.priority_tier,
         channel_weight,
+        effective_channel_weight,
+        channel_weight_factor,
         sticky_requested,
         sticky_hit: false,
         sticky_migrated,
@@ -2814,6 +3099,8 @@ fn build_decision(
             picked_provider: view.provider.to_string(),
             priority_tier: view.priority_tier,
             channel_weight,
+            effective_channel_weight: channel_weight,
+            channel_weight_factor: 1.0,
             sticky_requested: sticky_hit || sticky_migrated,
             sticky_hit,
             sticky_migrated,
@@ -5330,5 +5617,281 @@ mod tests {
             "busy slot inside circuit-Open loomy must not mask soft-drained healthy officeace as AllBusy"
         );
         drop(lease_lm);
+    }
+
+    #[test]
+    fn dynamic_swrr_yields_weight_on_pool_shrink_and_saturation_without_catchup_burst() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        for i in 0..10 {
+            let mut oa = NodeDescriptor::new(format!("oa-{i}"), "officeace");
+            oa.max_concurrent = 1;
+            nodes.push(oa);
+            let mut ca = NodeDescriptor::new(format!("ca-{i}"), "codearts");
+            ca.max_concurrent = 1;
+            nodes.push(ca);
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        let providers = ["officeace", "codearts"];
+        let routes = [
+            ProviderRouteSpec {
+                provider: "officeace",
+                priority_tier: 0,
+                weight: 80,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 0,
+                weight: 20,
+                ignore_low_cache: false,
+            },
+        ];
+
+        // 1) Both pools 100% available and idle -> exact 80:20 (16:4 over 20 picks).
+        let base_req = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 2_000,
+        };
+        let mut idle_oa = 0usize;
+        let mut idle_ca = 0usize;
+        for _ in 0..20 {
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&base_req, Some(&routes), true)
+                .unwrap();
+            assert!((dec.telemetry.channel_weight_factor - 1.0).abs() < 1e-6);
+            if dec.provider == "officeace" {
+                idle_oa += 1;
+            } else {
+                idle_ca += 1;
+            }
+            drop(lease);
+        }
+        assert_eq!((idle_oa, idle_ca), (16, 4));
+
+        // 2) Afternoon daily cap removes 8/10 officeace accounts (20% availability vs codearts 100%).
+        let mut daily_capped: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for i in 0..8 {
+            daily_capped.insert(format!("oa-{i}"));
+        }
+        scheduler.clear_swrr(Some("deepseek-v4.1-flash"));
+        let shrunk_req = ScheduleRequest {
+            route_excluded_ids: Some(&daily_capped),
+            now_ms: 10_000,
+            ..base_req
+        };
+        let mut shrunk_oa = 0usize;
+        let mut shrunk_ca = 0usize;
+        for step in 0..20 {
+            let req_t = ScheduleRequest {
+                now_ms: 10_000 + step * 500,
+                ..shrunk_req
+            };
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&req_t, Some(&routes), true)
+                .unwrap();
+            if dec.provider == "officeace" {
+                shrunk_oa += 1;
+                assert!(dec.telemetry.effective_channel_weight < 35);
+            } else {
+                shrunk_ca += 1;
+            }
+            drop(lease);
+        }
+        assert!(
+            shrunk_ca >= 8 && shrunk_oa < 13,
+            "shrunk officeace (20% avail) must yield weight to idle codearts: oa={shrunk_oa}, ca={shrunk_ca}"
+        );
+
+        let probe = scheduler.probe_summary(20_000);
+        let oa_w = probe
+            .channel_weights
+            .iter()
+            .find(|w| w.provider == "officeace" && w.model == "deepseek-v4.1-flash")
+            .expect("probe must include officeace dynamic weight");
+        assert!(oa_w.f_avail < 0.35, "expected low f_avail, got {}", oa_w.f_avail);
+        assert_eq!(oa_w.avail_slots, 2);
+        assert_eq!(oa_w.configured_slots, 10);
+
+        // 3) Saturate both remaining officeace slots (oa-8, oa-9) -> 100% instant spill to codearts!
+        let oa_only = ["officeace"];
+        let oa_fill_req = ScheduleRequest {
+            allowed_providers: &oa_only,
+            route_excluded_ids: Some(&daily_capped),
+            now_ms: 25_000,
+            ..base_req
+        };
+        let (_d1, l_oa1) = scheduler.schedule(&oa_fill_req).unwrap();
+        let (_d2, l_oa2) = scheduler.schedule(&oa_fill_req).unwrap();
+
+        let mut held_ca = Vec::new();
+        for i in 0..5 {
+            let req_sat = ScheduleRequest {
+                route_excluded_ids: Some(&daily_capped),
+                now_ms: 25_100 + i * 50,
+                ..base_req
+            };
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&req_sat, Some(&routes), true)
+                .unwrap();
+            assert_eq!(dec.provider, "codearts", "saturated officeace must bypass straight to codearts");
+            held_ca.push(lease);
+        }
+        drop(held_ca);
+        drop(l_oa1);
+        drop(l_oa2);
+
+        // 4) Immediately after release (26_000ms), officeace is still in slow recovery (no catch-up burst).
+        let mut post_ca = 0usize;
+        for i in 0..6 {
+            let req_rec = ScheduleRequest {
+                route_excluded_ids: Some(&daily_capped),
+                now_ms: 26_000 + i * 100,
+                ..base_req
+            };
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&req_rec, Some(&routes), true)
+                .unwrap();
+            if dec.provider == "codearts" {
+                post_ca += 1;
+            }
+            drop(lease);
+        }
+        assert!(
+            post_ca >= 4,
+            "recovering officeace must ramp smoothly without catch-up burst: post_ca={post_ca}/6"
+        );
+    }
+
+    #[test]
+    fn intra_tier_soft_demoted_attenuates_smoothly_while_all_demoted_tier_diverts_cross_tier() {
+        let scheduler = Scheduler::default();
+        let mut nodes = Vec::new();
+        for i in 0..3 {
+            nodes.push(NodeDescriptor::new(format!("oa-{i}"), "officeace"));
+            nodes.push(NodeDescriptor::new(format!("ca-{i}"), "codearts"));
+            nodes.push(NodeDescriptor::new(format!("lm-{i}"), "loomy"));
+        }
+        scheduler.sync_nodes(&nodes, 1_000);
+
+        // Trigger SlowTail soft-demote on officeace for deepseek-v4.1-flash.
+        for i in 0..8 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("oa-{}", i % 3),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(23_000),
+                    total_ms: 25_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + i * 500,
+            });
+        }
+
+        let providers = ["officeace", "codearts", "loomy"];
+        let routes = [
+            ProviderRouteSpec {
+                provider: "officeace",
+                priority_tier: 0,
+                weight: 80,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "codearts",
+                priority_tier: 0,
+                weight: 20,
+                ignore_low_cache: false,
+            },
+            ProviderRouteSpec {
+                provider: "loomy",
+                priority_tier: 1,
+                weight: 100,
+                ignore_low_cache: false,
+            },
+        ];
+        let req = ScheduleRequest {
+            model: "deepseek-v4.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 20_000,
+        };
+
+        // 1) Healthy sibling codearts exists in Tier 0 -> officeace stays in Tier 0 with f_health=0.20
+        //    (80*0.2=16 vs 20 -> ~44% oa / ~56% ca, 0% Tier-1 loomy; smooth attenuation instead of 0% cliff).
+        let mut oa_cnt = 0usize;
+        let mut ca_cnt = 0usize;
+        let mut lm_cnt = 0usize;
+        for _ in 0..20 {
+            let (dec, lease) = scheduler
+                .schedule_with_routes(&req, Some(&routes), true)
+                .unwrap();
+            match dec.provider.as_str() {
+                "officeace" => oa_cnt += 1,
+                "codearts" => ca_cnt += 1,
+                "loomy" => lm_cnt += 1,
+                _ => {}
+            }
+            drop(lease);
+        }
+        assert_eq!(lm_cnt, 0, "healthy Tier-0 sibling must serve before Tier-1 loomy");
+        assert!(
+            ca_cnt >= 10 && oa_cnt >= 4 && oa_cnt <= 10,
+            "expected smooth intra-tier attenuation (~44% oa / ~56% ca), got oa={oa_cnt}, ca={ca_cnt}"
+        );
+
+        // 2) Now codearts ALSO becomes SlowTail -> Tier 0 has NO healthy anchor -> diverts cleanly to Tier-1 loomy!
+        for i in 0..8 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: format!("ca-{}", i % 3),
+                model: "deepseek-v4.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(23_000),
+                    total_ms: 25_000,
+                    prompt_tokens: 500,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 25_000 + i * 500,
+            });
+        }
+        let req_both_slow = ScheduleRequest {
+            now_ms: 30_000,
+            ..req
+        };
+        let (dec_tier1, lease_tier1) = scheduler
+            .schedule_with_routes(&req_both_slow, Some(&routes), true)
+            .unwrap();
+        assert_eq!(
+            dec_tier1.provider, "loomy",
+            "when all Tier-0 channels are SoftDemoted, traffic must divert to healthy Tier-1 backup"
+        );
+        drop(lease_tier1);
     }
 }

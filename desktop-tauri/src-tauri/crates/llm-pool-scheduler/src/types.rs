@@ -161,6 +161,10 @@ pub struct ScheduleRequest<'a> {
     pub now_ms: i64,
 }
 
+fn default_weight_factor() -> f64 {
+    1.0
+}
+
 /// High-dimensional telemetry emitted on every scheduling decision for Phase-1 monitoring & Phase-2 thesis fitting.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecisionTelemetry {
@@ -169,6 +173,10 @@ pub struct DecisionTelemetry {
     pub priority_tier: i32,
     #[serde(default)]
     pub channel_weight: u32,
+    #[serde(default)]
+    pub effective_channel_weight: u32,
+    #[serde(default = "default_weight_factor")]
+    pub channel_weight_factor: f64,
     pub sticky_requested: bool,
     pub sticky_hit: bool,
     pub sticky_migrated: bool,
@@ -352,6 +360,27 @@ pub struct ChannelHealthProbeSummary {
     pub cache_telemetry_observed: bool,
 }
 
+/// Per-`(model, provider)` dynamic effective SWRR weight telemetry snapshot.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChannelWeightProbeSummary {
+    pub model: String,
+    pub provider: String,
+    pub base_weight: u32,
+    pub effective_weight: u32,
+    pub factor: f64,
+    pub f_cap: f64,
+    pub f_util: f64,
+    pub f_avail: f64,
+    pub f_health: f64,
+    pub util_band: String,
+    pub ewma_util: f64,
+    pub ewma_avail: f64,
+    pub avail_slots: u32,
+    pub configured_slots: u32,
+    pub inflight: u32,
+    pub updated_at_ms: i64,
+}
+
 /// Global scheduler pool snapshot returned by `GET /api/routing/scheduler`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PoolProbeSummary {
@@ -364,4 +393,6 @@ pub struct PoolProbeSummary {
     pub providers: Vec<ProviderProbeSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<ChannelHealthProbeSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channel_weights: Vec<ChannelWeightProbeSummary>,
 }

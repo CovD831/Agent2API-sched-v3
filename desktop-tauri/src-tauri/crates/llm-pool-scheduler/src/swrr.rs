@@ -30,6 +30,8 @@ impl SwrrTable {
     }
 
     /// Returns indices into `eligible` sorted by descending effective SWRR score (`cw + w`).
+    /// Entries with `w == 0` (instantaneously saturated / bypassed) are placed after all positive-
+    /// weight providers in their original input order so callers can still collect fallback signals.
     /// Does NOT mutate state (safe for read-only peeks and rejected post-checks).
     pub(crate) fn rank_providers(
         &self,
@@ -41,18 +43,28 @@ impl SwrrTable {
         if n <= 1 {
             return (0..n).collect();
         }
-        let total_w: i64 = eligible
-            .iter()
-            .map(|(_, w)| i64::from((*w).max(1)))
-            .sum();
+        let mut active: Vec<(usize, &str, u32)> = Vec::with_capacity(n);
+        let mut zero_indices: Vec<usize> = Vec::new();
+        let mut total_w: i64 = 0;
+        for (idx, (prov, w)) in eligible.iter().enumerate() {
+            if *w == 0 {
+                zero_indices.push(idx);
+            } else {
+                total_w = total_w.saturating_add(i64::from(*w));
+                active.push((idx, prov.as_str(), *w));
+            }
+        }
+        if active.len() <= 1 {
+            let mut order: Vec<usize> = active.into_iter().map(|(idx, _, _)| idx).collect();
+            order.extend(zero_indices);
+            return order;
+        }
         let key = (Self::normalize_model(model), tier);
         let bucket = self.buckets.get(&key);
 
-        let mut scored: Vec<(usize, i64, u32)> = eligible
-            .iter()
-            .enumerate()
-            .map(|(idx, (prov, w))| {
-                let eff_w = (*w).max(1);
+        let mut scored: Vec<(usize, i64, u32)> = active
+            .into_iter()
+            .map(|(idx, prov, eff_w)| {
                 let prev = bucket
                     .and_then(|b| b.current_weights.get(prov))
                     .copied()
@@ -68,10 +80,14 @@ impl SwrrTable {
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        scored.into_iter().map(|(idx, _, _)| idx).collect()
+        let mut order: Vec<usize> = scored.into_iter().map(|(idx, _, _)| idx).collect();
+        order.extend(zero_indices);
+        order
     }
 
     /// Commits a successful weighted provider pick, advancing the bucket's smooth WRR state.
+    /// Zero-weight (saturated/bypassed) entries have their stored weight cleared to `0` so
+    /// recovering channels never accumulate or retain phantom catch-up credit.
     pub(crate) fn commit(&mut self, commit: &SwrrCommit) {
         if commit.eligible_weights.len() <= 1 {
             return;
@@ -92,30 +108,45 @@ impl SwrrTable {
         let bucket = self.buckets.entry(key).or_default();
         bucket.last_used_seq = seq;
 
-        let total_w: i64 = commit
-            .eligible_weights
-            .iter()
-            .map(|(_, w)| i64::from((*w).max(1)))
-            .sum();
+        let mut total_w: i64 = 0;
+        let mut active_count: usize = 0;
+        for (_, w) in &commit.eligible_weights {
+            if *w > 0 {
+                total_w = total_w.saturating_add(i64::from(*w));
+                active_count += 1;
+            }
+        }
         if total_w <= 0 {
             return;
         }
 
-        for (prov, w) in &commit.eligible_weights {
-            let eff_w = i64::from((*w).max(1));
-            let prev = bucket
-                .current_weights
-                .get(prov)
-                .copied()
-                .unwrap_or(0)
-                .clamp(-total_w, total_w);
-            let mut next = prev.saturating_add(eff_w);
-            if prov == &commit.picked_provider {
-                next = next.saturating_sub(total_w);
+        if active_count <= 1 {
+            // Single active survivor while siblings are bypassed at weight 0: reset bucket weights
+            // to 0 so subsequent recovery starts cleanly without a catch-up burst.
+            for (prov, _) in &commit.eligible_weights {
+                bucket.current_weights.insert(prov.clone(), 0);
             }
-            bucket
-                .current_weights
-                .insert(prov.clone(), next.clamp(-total_w, total_w));
+        } else {
+            for (prov, w) in &commit.eligible_weights {
+                if *w == 0 {
+                    bucket.current_weights.insert(prov.clone(), 0);
+                    continue;
+                }
+                let eff_w = i64::from(*w);
+                let prev = bucket
+                    .current_weights
+                    .get(prov)
+                    .copied()
+                    .unwrap_or(0)
+                    .clamp(-total_w, total_w);
+                let mut next = prev.saturating_add(eff_w);
+                if prov == &commit.picked_provider {
+                    next = next.saturating_sub(total_w);
+                }
+                bucket
+                    .current_weights
+                    .insert(prov.clone(), next.clamp(-total_w, total_w));
+            }
         }
 
         if bucket.current_weights.len() > MAX_PROVIDERS_PER_BUCKET {
@@ -226,5 +257,46 @@ mod tests {
         assert_eq!(table.buckets.len(), 1);
         table.clear(None);
         assert!(table.buckets.is_empty());
+    }
+
+    #[test]
+    fn zero_weight_provider_is_ranked_last_and_accrues_no_catchup_credit() {
+        let mut table = SwrrTable::default();
+        // Start with 80:20 and let officeace accumulate negative/positive state.
+        let normal = vec![
+            ("officeace".to_string(), 8000),
+            ("codearts".to_string(), 2000),
+        ];
+        table.commit(&SwrrCommit {
+            model: "deepseek-v4.1-flash".to_string(),
+            tier: 0,
+            picked_provider: "codearts".to_string(),
+            eligible_weights: normal.clone(),
+        });
+
+        // Now officeace saturates (weight = 0) while codearts absorbs 5 requests.
+        let saturated = vec![
+            ("officeace".to_string(), 0),
+            ("codearts".to_string(), 2000),
+        ];
+        for _ in 0..5 {
+            let order = table.rank_providers("deepseek-v4.1-flash", 0, &saturated);
+            assert_eq!(order, vec![1, 0], "zero-weight provider must be ranked last");
+            table.commit(&SwrrCommit {
+                model: "deepseek-v4.1-flash".to_string(),
+                tier: 0,
+                picked_provider: "codearts".to_string(),
+                eligible_weights: saturated.clone(),
+            });
+        }
+
+        // When officeace recovers at low initial ramp weight (500 vs 2000 = 20%:80%),
+        // codearts must win first (proving officeace did not hoard positive catch-up credit).
+        let recovering = vec![
+            ("officeace".to_string(), 500),
+            ("codearts".to_string(), 2000),
+        ];
+        let order = table.rank_providers("deepseek-v4.1-flash", 0, &recovering);
+        assert_eq!(order[0], 1, "recovering low-weight provider must not burst ahead of healthy sibling");
     }
 }

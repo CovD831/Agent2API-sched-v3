@@ -1015,6 +1015,8 @@ fn try_select_fast_from_scoped(
                         "slot": decision.telemetry.picked_slot,
                         "priorityTier": decision.telemetry.priority_tier,
                         "channelWeight": decision.telemetry.channel_weight,
+                        "effectiveChannelWeight": decision.telemetry.effective_channel_weight,
+                        "channelWeightFactor": decision.telemetry.channel_weight_factor,
                         "channelRuleId": request_routing.channel_rule.as_deref().map(|r| r.rule_id.as_str()),
                         "channelRuleName": request_routing.channel_rule.as_deref().map(|r| r.rule_name.as_str()),
                         "stickyRequested": decision.telemetry.sticky_requested,
@@ -1053,6 +1055,16 @@ fn try_select_fast_from_scoped(
                 return Some(Ok((target, Some(lease))));
             }
             Err(RejectReason::AllBusy) => {
+                let (avail_slots, _) = service.scheduler.inner.active_capacity_summary(
+                    &active_providers,
+                    keys.request_model(),
+                    route_excluded,
+                    soft_drain_set.as_ref(),
+                    now,
+                );
+                service
+                    .admission
+                    .note_busy_capacity(keys.request_model(), avail_slots, now);
                 let mut gov_parts: Vec<String> = Vec::new();
                 if let Some(blocked) = share_blocked_provider {
                     gov_parts.push(format!("份额阻断={blocked}"));
@@ -1079,10 +1091,13 @@ fn try_select_fast_from_scoped(
                     gov_parts.push(format!("防封={raccoon_cnt}"));
                 }
                 let msg = if gov_parts.is_empty() {
-                    "当前路由内的账号均已达到并发上限".to_string()
+                    format!(
+                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}）",
+                        active_providers.join(",")
+                    )
                 } else {
                     format!(
-                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；治理过滤：{}）",
+                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}；治理过滤：{}）",
                         active_providers.join(","),
                         gov_parts.join("、")
                     )
