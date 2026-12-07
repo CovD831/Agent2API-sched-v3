@@ -37,18 +37,19 @@ impl HealthState {
 
 /// Parameters governing TTFT slow-cooldown, backoff, probation, and wave guard.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HealthConfig {
     /// EWMA smoothing factor $\alpha \in (0, 1]$ for TTFT updates (default `0.25`).
     pub ttft_ewma_alpha: f64,
-    /// Soft TTFT threshold (ms) above which an attempt increments `slow_streak` (default `15_000`).
+    /// Soft TTFT threshold (ms) above which a non-large attempt increments slow streak (default `25_000`).
     pub slow_ttft_threshold_ms: u64,
-    /// Consecutive slow responses before entering `SlowCooldown` (default `2`).
+    /// Consecutive slow responses before entering slow cooldown (default `3`).
     pub slow_streak_trigger: u32,
-    /// Base cooldown duration (ms) on `SlowCooldown` entry (default `30_000`, exponential up to `max_cooldown_ms`).
+    /// Base cooldown duration (ms) on slow cooldown entry (default `20_000`, exponential up to `max_cooldown_ms`).
     pub base_slow_cooldown_ms: i64,
     /// Base backoff duration (ms) on transient/429 without explicit `reset_at` (default `15_000`).
     pub base_transient_backoff_ms: i64,
-    /// Maximum automatic cooldown duration (ms) (default `600_000` = 10 min).
+    /// Maximum automatic cooldown duration (ms) (default `180_000` = 3 min).
     pub max_cooldown_ms: i64,
     /// Sliding window (ms) for `WaveGuard` mass-failure detection (default `30_000`).
     pub wave_window_ms: i64,
@@ -60,6 +61,9 @@ pub struct HealthConfig {
     pub slow_wave_window_ms: i64,
     /// Distinct accounts triggering `ttft_deadline_exceeded` within `slow_wave_window_ms` to trip slow-wave mode (default `2`).
     pub slow_wave_distinct_accounts_trigger: usize,
+    /// Prompt token threshold at or above which slow TTFT is treated as normal prefill physics
+    /// rather than a degraded account/model (default `64_000`).
+    pub large_prompt_slow_guard_tokens: u64,
 }
 
 impl Default for HealthConfig {
@@ -76,6 +80,7 @@ impl Default for HealthConfig {
             wave_protective_backoff_ms: 45_000,
             slow_wave_window_ms: 180_000,
             slow_wave_distinct_accounts_trigger: 2,
+            large_prompt_slow_guard_tokens: 64_000,
         }
     }
 }
@@ -89,8 +94,14 @@ pub struct NodeHealthRuntime {
     pub slow_streak: u32,
     pub failure_streak: u32,
     pub quarantine_reason: Option<String>,
-    /// Per-model rate-limit reset timestamps (`model -> reset_at_ms`).
+    /// Per-model rate-limit / quota-reset timestamps (`model -> reset_at_ms`).
     pub model_cooldowns: HashMap<String, i64>,
+    /// Per-model consecutive slow-response streaks (`model -> streak`).
+    pub model_slow_streaks: HashMap<String, u32>,
+    /// Per-model slow-cooldown expiration timestamps (`model -> until_ms`).
+    /// Expired entries (`<= now_ms`) remain until a fast success clears them, acting as
+    /// model-scoped half-open probation so repeated slowness immediately re-cools with backoff.
+    pub model_slow_cooldowns: HashMap<String, i64>,
 }
 
 impl NodeHealthRuntime {
@@ -109,10 +120,43 @@ impl NodeHealthRuntime {
         if model.is_empty() {
             return None;
         }
-        self.model_cooldowns
+        let rate_until = self
+            .model_cooldowns
             .get(model)
             .copied()
-            .filter(|until| *until > now_ms)
+            .filter(|until| *until > now_ms);
+        let slow_until = self
+            .model_slow_cooldowns
+            .get(model)
+            .copied()
+            .filter(|until| *until > now_ms);
+        match (rate_until, slow_until) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub fn is_model_slow_cooling(&self, model: &str, now_ms: i64) -> bool {
+        !model.is_empty()
+            && self
+                .model_slow_cooldowns
+                .get(model)
+                .copied()
+                .is_some_and(|until| until > now_ms)
+    }
+
+    pub fn has_active_model_slow_cooldown(&self, now_ms: i64) -> bool {
+        self.model_slow_cooldowns.values().any(|&until| until > now_ms)
+    }
+
+    pub fn slow_streak_for(&self, model: &str) -> u32 {
+        if model.is_empty() {
+            self.slow_streak
+        } else {
+            self.model_slow_streaks.get(model).copied().unwrap_or(0)
+        }
     }
 
     pub fn record_fast_success(&mut self, ttft_ms: Option<u64>, model: &str, cfg: &HealthConfig) {
@@ -125,10 +169,16 @@ impl NodeHealthRuntime {
                     (1.0 - cfg.ttft_ewma_alpha) * self.ewma_ttft_ms + cfg.ttft_ewma_alpha * sample;
             }
         }
-        self.slow_streak = 0;
         self.failure_streak = 0;
         if !model.is_empty() {
             self.model_cooldowns.remove(model);
+            self.model_slow_cooldowns.remove(model);
+            self.model_slow_streaks.remove(model);
+            self.slow_streak = self.model_slow_streaks.values().copied().max().unwrap_or(0);
+        } else {
+            self.slow_streak = 0;
+            self.model_slow_streaks.clear();
+            self.model_slow_cooldowns.clear();
         }
         if !matches!(self.state, HealthState::Quarantined) {
             self.state = HealthState::Active;
@@ -136,20 +186,67 @@ impl NodeHealthRuntime {
         }
     }
 
-    pub fn record_slow_event(&mut self, elapsed_ms: u64, is_timeout: bool, now_ms: i64, cfg: &HealthConfig) {
-        let sample = elapsed_ms as f64;
-        if self.ewma_ttft_ms <= 0.0 {
-            self.ewma_ttft_ms = sample;
-        } else {
-            self.ewma_ttft_ms =
-                (1.0 - cfg.ttft_ewma_alpha) * self.ewma_ttft_ms + cfg.ttft_ewma_alpha * sample;
+    pub fn record_slow_event(
+        &mut self,
+        model: &str,
+        elapsed_ms: u64,
+        is_timeout: bool,
+        trigger_override: Option<u32>,
+        now_ms: i64,
+        cfg: &HealthConfig,
+    ) {
+        if elapsed_ms > 0 {
+            let sample = elapsed_ms as f64;
+            if self.ewma_ttft_ms <= 0.0 {
+                self.ewma_ttft_ms = sample;
+            } else {
+                self.ewma_ttft_ms =
+                    (1.0 - cfg.ttft_ewma_alpha) * self.ewma_ttft_ms + cfg.ttft_ewma_alpha * sample;
+            }
         }
-        self.slow_streak = self.slow_streak.saturating_add(1);
-        if is_timeout || self.slow_streak >= cfg.slow_streak_trigger || matches!(self.state, HealthState::Probation) {
-            let shift = self.slow_streak.saturating_sub(1).min(5);
-            let dur = (cfg.base_slow_cooldown_ms.saturating_mul(1i64 << shift)).min(cfg.max_cooldown_ms);
-            self.state = HealthState::SlowCooldown;
-            self.state_until_ms = now_ms.saturating_add(dur);
+        let trigger = trigger_override.unwrap_or(cfg.slow_streak_trigger).max(1);
+        if !model.is_empty() {
+            let streak = {
+                let entry = self.model_slow_streaks.entry(model.to_string()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                *entry
+            };
+            self.slow_streak = self.model_slow_streaks.values().copied().max().unwrap_or(streak);
+            let in_model_probation = self.model_slow_cooldowns.contains_key(model);
+            if is_timeout
+                || streak >= trigger
+                || in_model_probation
+                || matches!(self.state, HealthState::Probation)
+            {
+                let shift = streak.saturating_sub(1).min(5);
+                let dur = (cfg.base_slow_cooldown_ms.saturating_mul(1i64 << shift))
+                    .min(cfg.max_cooldown_ms);
+                let until = now_ms.saturating_add(dur);
+                self.model_slow_cooldowns.insert(model.to_string(), until);
+                if self.model_slow_cooldowns.len() > 32 {
+                    let stale_cutoff = now_ms.saturating_sub(3_600_000);
+                    self.model_slow_cooldowns.retain(|_, u| *u > stale_cutoff);
+                    self.model_slow_streaks.retain(|k, _| {
+                        k == model || self.model_slow_cooldowns.contains_key(k)
+                    });
+                }
+                if matches!(self.state, HealthState::Probation) {
+                    self.state = HealthState::SlowCooldown;
+                    self.state_until_ms = until;
+                }
+            }
+        } else {
+            self.slow_streak = self.slow_streak.saturating_add(1);
+            if is_timeout
+                || self.slow_streak >= trigger
+                || matches!(self.state, HealthState::Probation)
+            {
+                let shift = self.slow_streak.saturating_sub(1).min(5);
+                let dur = (cfg.base_slow_cooldown_ms.saturating_mul(1i64 << shift))
+                    .min(cfg.max_cooldown_ms);
+                self.state = HealthState::SlowCooldown;
+                self.state_until_ms = now_ms.saturating_add(dur);
+            }
         }
     }
 

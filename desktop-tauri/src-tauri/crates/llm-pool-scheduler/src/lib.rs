@@ -639,15 +639,25 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             Some(m) => {
                 // Remove exact model key; if absent (e.g. request used a model alias while store cleared wire_model),
                 // clear cached model cooldowns so host store remains authoritative on subsequent picks.
-                if h.model_cooldowns.remove(m).is_none() {
+                let removed_rate = h.model_cooldowns.remove(m).is_some();
+                let removed_slow = h.model_slow_cooldowns.remove(m).is_some();
+                h.model_slow_streaks.remove(m);
+                if !removed_rate && !removed_slow {
                     h.model_cooldowns.clear();
+                    h.model_slow_cooldowns.clear();
+                    h.model_slow_streaks.clear();
                 }
+                h.slow_streak = h.model_slow_streaks.values().copied().max().unwrap_or(0);
             }
             None => {
                 h.model_cooldowns.clear();
+                h.model_slow_cooldowns.clear();
+                h.model_slow_streaks.clear();
+                h.slow_streak = 0;
             }
         }
         if h.model_cooldowns.is_empty()
+            && h.model_slow_cooldowns.is_empty()
             && matches!(h.state, HealthState::TempBackoff | HealthState::SlowCooldown)
         {
             h.state = HealthState::Active;
@@ -669,11 +679,13 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 let slot = &arena.slots[slot_id.0 as usize];
                 let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
                 h.model_cooldowns.clear();
+                h.model_slow_cooldowns.clear();
+                h.model_slow_streaks.clear();
+                h.slow_streak = 0;
                 if matches!(h.state, HealthState::TempBackoff | HealthState::SlowCooldown) {
                     h.state = HealthState::Active;
                     h.state_until_ms = 0;
                     h.failure_streak = 0;
-                    h.slow_streak = 0;
                 }
             }
         }
@@ -1627,11 +1639,19 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 }
             }
 
-            let (health_state, state_until, ewma_ttft, slow_streak, model_until) = {
+            let (health_state, state_until, ewma_ttft, slow_streak, model_until, model_slow_cooling) = {
                 let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
                 let st = h.refresh_clock(req.now_ms);
                 let m_until = h.model_cooling_until(req.model, req.now_ms);
-                (st, h.state_until_ms, h.ewma_ttft_ms, h.slow_streak, m_until)
+                let m_slow = h.is_model_slow_cooling(req.model, req.now_ms);
+                (
+                    st,
+                    h.state_until_ms,
+                    h.ewma_ttft_ms,
+                    h.slow_streak_for(req.model),
+                    m_until,
+                    m_slow,
+                )
             };
             if matches!(health_state, HealthState::Quarantined) {
                 continue;
@@ -1669,7 +1689,8 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 let allow_soft_probe = !channel_blocks_soft_probe
                     && !(is_slow_degraded
                         && (req.attempt_index > 0
-                            || matches!(health_state, HealthState::SlowCooldown)));
+                            || matches!(health_state, HealthState::SlowCooldown)
+                            || model_slow_cooling));
                 if allow_soft_probe
                     && inflight_now == 0
                     && (meta.max_concurrent == 0 || inflight_now < meta.max_concurrent)
@@ -2112,7 +2133,16 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 credit_used,
                 ..
             } => {
-                if let Some(ms) = ttft_ms.filter(|&ms| ms > 0) {
+                // Large prompts (>= 64k tokens by default) naturally incur long prefill TTFT;
+                // never penalize a healthy account or poison EWMA/channel slow-tail for physics.
+                let is_large_prompt = prompt_tokens >= cfg.health.large_prompt_slow_guard_tokens;
+                let slow_ttft = ttft_ms.filter(|&ms| ms >= cfg.health.slow_ttft_threshold_ms);
+                let ttft_for_health = if is_large_prompt && slow_ttft.is_some() {
+                    None
+                } else {
+                    ttft_ms
+                };
+                if let Some(ms) = ttft_for_health.filter(|&ms| ms > 0) {
                     self.update_provider_ttft(&provider, ms as f64, cfg.health.ttft_ewma_alpha);
                 }
                 let was_sticky_hit = !feedback.sticky_key.is_empty()
@@ -2124,7 +2154,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                     &provider,
                     &feedback.model,
                     &slot.id,
-                    ttft_ms,
+                    ttft_for_health,
                     prompt_tokens,
                     cached_tokens,
                     was_sticky_hit,
@@ -2132,11 +2162,18 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 );
                 {
                     let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(ms) = ttft_ms.filter(|&ms| ms >= cfg.health.slow_ttft_threshold_ms) {
-                        // Succeeded, but TTFT exceeded slow threshold -> track streak
-                        h.record_slow_event(ms, false, feedback.now_ms, &cfg.health);
+                    if let Some(ms) = slow_ttft.filter(|_| !is_large_prompt) {
+                        // Succeeded on a non-large prompt, but TTFT exceeded slow threshold -> track per-model streak
+                        h.record_slow_event(
+                            &feedback.model,
+                            ms,
+                            false,
+                            None,
+                            feedback.now_ms,
+                            &cfg.health,
+                        );
                     } else {
-                        h.record_fast_success(ttft_ms, &feedback.model, &cfg.health);
+                        h.record_fast_success(ttft_for_health, &feedback.model, &cfg.health);
                         self.wave_guard.clear_slow_wave(&provider);
                     }
                 }
@@ -2208,7 +2245,14 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                 );
                 {
                     let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
-                    h.record_slow_event(elapsed_ms, true, feedback.now_ms, &cfg.health);
+                    h.record_slow_event(
+                        &feedback.model,
+                        elapsed_ms,
+                        true,
+                        None,
+                        feedback.now_ms,
+                        &cfg.health,
+                    );
                 }
                 self.sticky.remove(&feedback.sticky_key, &feedback.model);
                 if let Some(recent_failures) = wave {
@@ -2227,6 +2271,25 @@ impl<P: SchedulingPolicy> Scheduler<P> {
                         reason: t.reason,
                     };
                 }
+                HostAction::None
+            }
+
+            AttemptFeedbackKind::StreamStallAbort { elapsed_ms } => {
+                // Zero-token stream stall abort on a non-large prompt: break sticky binding so
+                // retries immediately move off a stuck account, and advance per-(account, model)
+                // slow streak (cooling on 2 consecutive stalls) without tripping provider-wide
+                // WaveGuard or ChannelHealth outage breakers.
+                self.sticky.remove(&feedback.sticky_key, &feedback.model);
+                let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
+                let trigger = cfg.health.slow_streak_trigger.min(2).max(1);
+                h.record_slow_event(
+                    &feedback.model,
+                    elapsed_ms,
+                    false,
+                    Some(trigger),
+                    feedback.now_ms,
+                    &cfg.health,
+                );
                 HostAction::None
             }
 
@@ -2514,16 +2577,17 @@ impl<P: SchedulingPolicy> Scheduler<P> {
             entry.0.enabled_routable += 1;
             entry.1.push(disp);
 
-            let (h_state, ewma) = {
+            let (h_state, ewma, has_model_slow) = {
                 let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
                 let st = h.refresh_clock(now_ms);
-                (st, h.ewma_ttft_ms)
+                (st, h.ewma_ttft_ms, h.has_active_model_slow_cooldown(now_ms))
             };
             if ewma > 0.0 {
                 entry.2 += ewma;
                 entry.3 += 1;
             }
             match h_state {
+                HealthState::Active if has_model_slow => entry.0.health_slow_cooldown += 1,
                 HealthState::Active => entry.0.health_active += 1,
                 HealthState::SlowCooldown => entry.0.health_slow_cooldown += 1,
                 HealthState::TempBackoff => entry.0.health_temp_backoff += 1,
@@ -2710,7 +2774,7 @@ impl<P: SchedulingPolicy> Scheduler<P> {
         let (health_state, ewma_ttft, slow_streak) = {
             let mut h = slot.health.lock().unwrap_or_else(|e| e.into_inner());
             let st = h.refresh_clock(now_ms);
-            (st, h.ewma_ttft_ms, h.slow_streak)
+            (st, h.ewma_ttft_ms, h.slow_streak_for(model))
         };
         let (band, ratio, weight, shadow) = {
             let q = slot.quota.lock().unwrap_or_else(|e| e.into_inner());
@@ -5893,5 +5957,299 @@ mod tests {
             "when all Tier-0 channels are SoftDemoted, traffic must divert to healthy Tier-1 backup"
         );
         drop(lease_tier1);
+    }
+
+    #[test]
+    fn model_scoped_slow_cooldown_isolates_slow_model_without_blocking_siblings() {
+        let scheduler = Scheduler::default();
+        scheduler.sync_nodes(
+            &[
+                NodeDescriptor::new("mm-0", "minimax-code"),
+                NodeDescriptor::new("mm-1", "minimax-code"),
+            ],
+            1_000,
+        );
+
+        // 3 consecutive slow TTFT responses (>= 25s) on small prompts for minimax-m3.1-flash
+        for i in 0..3 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: "mm-0".into(),
+                model: "minimax-m3.1-flash".into(),
+                sticky_key: String::new(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(27_000),
+                    total_ms: 30_000,
+                    prompt_tokens: 400,
+                    completion_tokens: 50,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + i * 1_000,
+            });
+        }
+
+        // mm-0 is now in model-level slow cooldown ONLY for minimax-m3.1-flash
+        let providers = ["minimax-code"];
+        let req_flash = ScheduleRequest {
+            model: "minimax-m3.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 15_000,
+        };
+        let (dec_flash, lease_flash) = scheduler.schedule(&req_flash).unwrap();
+        assert_eq!(
+            dec_flash.node_id, "mm-1",
+            "minimax-m3.1-flash must route away from slow-cooled mm-0"
+        );
+        drop(lease_flash);
+
+        // Telemetry reflects 1 slow-cooling account while keeping total == enabled_routable
+        let probe = scheduler.probe_summary(15_000);
+        let mm_probe = probe
+            .providers
+            .iter()
+            .find(|p| p.provider == "minimax-code")
+            .unwrap();
+        assert_eq!(mm_probe.health_slow_cooldown, 1);
+        assert_eq!(mm_probe.health_active, 1);
+
+        // Sibling model minimax-m3 can still pick mm-0 immediately (account-wide state stayed Active)
+        let excluded_mm1 = ["mm-1".to_string()];
+        let req_m3 = ScheduleRequest {
+            model: "minimax-m3",
+            excluded_node_ids: &excluded_mm1,
+            ..req_flash
+        };
+        let (dec_m3, lease_m3) = scheduler.schedule(&req_m3).unwrap();
+        assert_eq!(
+            dec_m3.node_id, "mm-0",
+            "model-scoped slow cooldown must not block unrelated models on mm-0"
+        );
+        drop(lease_m3);
+
+        // After cooldown expires (model-level probation), a single slow event immediately re-cools
+        // with exponential backoff; then a fast success clears it completely.
+        // At 12_000 with streak=3, dur = 20_000 << 2 = 80_000 -> until = 92_000.
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-0".into(),
+            model: "minimax-m3.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(26_000),
+                total_ms: 28_000,
+                prompt_tokens: 400,
+                completion_tokens: 50,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 95_000,
+        });
+        // Re-cooled immediately (streak=4 -> 160_000ms -> until = 255_000)
+        let req_flash_recool = ScheduleRequest {
+            now_ms: 100_000,
+            ..req_flash
+        };
+        let (dec_recool, lease_recool) = scheduler.schedule(&req_flash_recool).unwrap();
+        assert_eq!(dec_recool.node_id, "mm-1");
+        drop(lease_recool);
+
+        // Fast success clears model-level slow cooldown & streak
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-0".into(),
+            model: "minimax-m3.1-flash".into(),
+            sticky_key: String::new(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(2_000),
+                total_ms: 4_000,
+                prompt_tokens: 400,
+                completion_tokens: 50,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 260_000,
+        });
+        let probe_after = scheduler.probe_summary(260_500);
+        let mm_after = probe_after
+            .providers
+            .iter()
+            .find(|p| p.provider == "minimax-code")
+            .unwrap();
+        assert_eq!(mm_after.health_slow_cooldown, 0);
+        assert_eq!(mm_after.health_active, 2);
+    }
+
+    #[test]
+    fn large_prompt_slow_ttft_does_not_penalize_healthy_account_or_channel() {
+        let scheduler = Scheduler::default();
+        scheduler.sync_nodes(
+            &[
+                NodeDescriptor::new("mm-0", "minimax-code"),
+                NodeDescriptor::new("mm-1", "minimax-code"),
+            ],
+            1_000,
+        );
+
+        // 10 consecutive 29s TTFT responses from a 484k-token prompt session
+        for i in 0..10 {
+            scheduler.record_feedback(AttemptFeedback {
+                node_id: "mm-0".into(),
+                model: "minimax-m3.1-flash".into(),
+                sticky_key: "huge-ctx".into(),
+                sticky_ttl_ms: 60_000,
+                kind: AttemptFeedbackKind::Success {
+                    ttft_ms: Some(29_000),
+                    total_ms: 32_000,
+                    prompt_tokens: 484_000,
+                    completion_tokens: 120,
+                    cached_tokens: 0,
+                    credit_used: None,
+                },
+                now_ms: 10_000 + i * 2_000,
+            });
+        }
+
+        let probe = scheduler.probe_summary(35_000);
+        let mm = probe
+            .providers
+            .iter()
+            .find(|p| p.provider == "minimax-code")
+            .unwrap();
+        assert_eq!(
+            mm.health_slow_cooldown, 0,
+            "large-prompt prefill latency must never put healthy account into slow cooldown"
+        );
+        assert_eq!(
+            mm.mean_ewma_ttft_ms, 0.0,
+            "large-prompt slow TTFT must not poison account EWMA"
+        );
+        let ch_disp = scheduler.channel_health().evaluate_providers(
+            &["minimax-code"],
+            "minimax-m3.1-flash",
+            35_000,
+        );
+        assert_eq!(
+            ch_disp.get("minimax-code"),
+            Some(&ChannelDisposition::Healthy),
+            "large-prompt prefill latency must not soft-demote channel"
+        );
+    }
+
+    #[test]
+    fn stream_stall_abort_breaks_sticky_and_cools_model_on_second_stall() {
+        let scheduler = Scheduler::default();
+        scheduler.sync_nodes(
+            &[
+                NodeDescriptor::new("mm-0", "minimax-code"),
+                NodeDescriptor::new("mm-1", "minimax-code"),
+            ],
+            1_000,
+        );
+
+        // Bind sticky session to mm-0
+        scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-0".into(),
+            model: "minimax-m3.1-flash".into(),
+            sticky_key: "sess-1688".into(),
+            sticky_ttl_ms: 60_000,
+            kind: AttemptFeedbackKind::Success {
+                ttft_ms: Some(2_000),
+                total_ms: 4_000,
+                prompt_tokens: 206,
+                completion_tokens: 14,
+                cached_tokens: 0,
+                credit_used: None,
+            },
+            now_ms: 10_000,
+        });
+        assert!(scheduler
+            .sticky_snapshot(Some("minimax-m3.1-flash"), 11_000)
+            .iter()
+            .any(|s| s.node_id == "mm-0"));
+
+        // 1st zero-token stall abort breaks sticky immediately, without cooling on a single blip
+        let act1 = scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-0".into(),
+            model: "minimax-m3.1-flash".into(),
+            sticky_key: "sess-1688".into(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::StreamStallAbort { elapsed_ms: 30_200 },
+            now_ms: 15_000,
+        });
+        assert_eq!(act1, HostAction::None);
+        assert!(
+            scheduler
+                .sticky_snapshot(Some("minimax-m3.1-flash"), 15_500)
+                .is_empty(),
+            "first StreamStallAbort must break sticky binding"
+        );
+        let p1 = scheduler.probe_summary(15_500);
+        let mm1 = p1
+            .providers
+            .iter()
+            .find(|p| p.provider == "minimax-code")
+            .unwrap();
+        assert_eq!(mm1.health_slow_cooldown, 0);
+        assert!(!mm1.wave_degraded);
+
+        // 2nd consecutive stall abort puts (mm-0, minimax-m3.1-flash) into model slow cooldown
+        // without tripping provider WaveGuard or poisoning minimax-m3.
+        let act2 = scheduler.record_feedback(AttemptFeedback {
+            node_id: "mm-0".into(),
+            model: "minimax-m3.1-flash".into(),
+            sticky_key: "sess-1688".into(),
+            sticky_ttl_ms: 0,
+            kind: AttemptFeedbackKind::StreamStallAbort { elapsed_ms: 32_100 },
+            now_ms: 20_000,
+        });
+        assert_eq!(act2, HostAction::None);
+        let p2 = scheduler.probe_summary(21_000);
+        let mm2 = p2
+            .providers
+            .iter()
+            .find(|p| p.provider == "minimax-code")
+            .unwrap();
+        assert_eq!(mm2.health_slow_cooldown, 1);
+        assert!(!mm2.wave_degraded);
+
+        let providers = ["minimax-code"];
+        let req_flash = ScheduleRequest {
+            model: "minimax-m3.1-flash",
+            allowed_providers: &providers,
+            sticky_key: "",
+            sticky_ttl_ms: 0,
+            excluded_node_ids: &[],
+            route_excluded_ids: None,
+            route_allowed_ids: None,
+            soft_drain_ids: None,
+            pinned_node_id: None,
+            attempt_index: 0,
+            request_body_bytes: 0,
+            now_ms: 21_000,
+        };
+        let (dec_flash, lease_flash) = scheduler.schedule(&req_flash).unwrap();
+        assert_eq!(dec_flash.node_id, "mm-1");
+        drop(lease_flash);
+
+        // Sibling model minimax-m3 still routes to mm-0 cleanly
+        let ex = ["mm-1".to_string()];
+        let req_m3 = ScheduleRequest {
+            model: "minimax-m3",
+            excluded_node_ids: &ex,
+            ..req_flash
+        };
+        let (dec_m3, lease_m3) = scheduler.schedule(&req_m3).unwrap();
+        assert_eq!(dec_m3.node_id, "mm-0");
+        drop(lease_m3);
     }
 }

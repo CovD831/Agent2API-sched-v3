@@ -1611,9 +1611,11 @@ pub struct SchedulerSettleContext {
     pub request_model: String,
     pub sticky_key: String,
     pub sticky_ttl_ms: i64,
+    pub request_body_bytes: usize,
 }
 
 impl SchedulerSettleContext {
+    #[allow(clippy::too_many_arguments)]
     pub fn settle(
         &self,
         account_id: &str,
@@ -1624,23 +1626,37 @@ impl SchedulerSettleContext {
         completion_tokens: i64,
         cached_tokens: i64,
         credit: Option<f64>,
+        error: Option<&str>,
         now_ms: i64,
     ) {
         if account_id.is_empty() {
             return;
         }
+        const LARGE_BODY_SLOW_GUARD_BYTES: usize = 256 * 1024;
+        const LARGE_PROMPT_SLOW_GUARD_TOKENS: i64 = 64_000;
+        const STREAM_STALL_ABORT_MIN_MS: i64 = 25_000;
+
+        let has_error = error.is_some_and(|e| !e.trim().is_empty());
+        let is_hung = error.is_some_and(super::stall::is_hung_verdict);
+        let is_large_request = self.request_body_bytes >= LARGE_BODY_SLOW_GUARD_BYTES
+            || prompt_tokens >= LARGE_PROMPT_SLOW_GUARD_TOKENS;
+
         // NOTE: a bare 402 must NOT zero the account quota in this settle callback.
         // 每次失败 attempt 都已先经 `report_attempt_failure`（带完整上游文案）分级，settle 只是
         // 整请求收尾回调；账号耗尽的判定以那里的文案分级为准（账号级才清零，模型级只记模型退避）。
         // 仅凭状态码、无文案的清零会绕过该分级，让模型级 402 在收尾时毒化整个账号。
-        if (200..300).contains(&status) {
+        if (200..300).contains(&status) && !has_error {
+            let effective_ttft = ttft_ms
+                .filter(|&v| v >= 0)
+                .map(|v| v as u64)
+                .filter(|&ms| !(is_large_request && ms >= STREAM_STALL_ABORT_MIN_MS as u64));
             let action = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
                 sticky_key: self.sticky_key.clone(),
                 sticky_ttl_ms: self.sticky_ttl_ms,
                 kind: AttemptFeedbackKind::Success {
-                    ttft_ms: ttft_ms.filter(|&v| v >= 0).map(|v| v as u64),
+                    ttft_ms: effective_ttft,
                     total_ms: duration_ms.max(0) as u64,
                     prompt_tokens: prompt_tokens.max(0) as u64,
                     completion_tokens: completion_tokens.max(0) as u64,
@@ -1650,6 +1666,39 @@ impl SchedulerSettleContext {
                 now_ms,
             });
             log_channel_state_change(&action);
+        } else if (200..300).contains(&status) && has_error {
+            // 响应头已发 2xx 但流未完整下发（如 STREAM_ABORTED）：绝不得记为 Success（否则会清零
+            // slow_streak、误把 Probation 洗白或继续粘性绑定）。中小请求 0 输出且卡死 >=25s 才记
+            // StreamStallAbort（破粘性 + 推进模型级慢冷却），其余（客户端秒取消 / 大上下文 / 已有输出）记 NeutralAbort。
+            let kind = if completion_tokens == 0
+                && duration_ms >= STREAM_STALL_ABORT_MIN_MS
+                && !is_large_request
+            {
+                AttemptFeedbackKind::StreamStallAbort {
+                    elapsed_ms: duration_ms.max(0) as u64,
+                }
+            } else {
+                AttemptFeedbackKind::NeutralAbort
+            };
+            let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
+                node_id: account_id.to_string(),
+                model: self.request_model.clone(),
+                sticky_key: self.sticky_key.clone(),
+                sticky_ttl_ms: 0,
+                kind,
+                now_ms,
+            });
+        } else if status == 408 && is_hung && !is_large_request && duration_ms >= STREAM_STALL_ABORT_MIN_MS {
+            let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
+                node_id: account_id.to_string(),
+                model: self.request_model.clone(),
+                sticky_key: self.sticky_key.clone(),
+                sticky_ttl_ms: 0,
+                kind: AttemptFeedbackKind::StreamStallAbort {
+                    elapsed_ms: duration_ms.max(0) as u64,
+                },
+                now_ms,
+            });
         } else if status == 408 && ttft_ms.is_none() && duration_ms >= 15_000 {
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
@@ -2484,6 +2533,166 @@ mod tests {
                 drop(lease2);
                 drop(lease1);
             },
+        );
+    }
+
+    #[test]
+    fn settle_guards_stream_aborted_and_large_payload_without_false_success_or_punishment() {
+        use super::{GatewayScheduler, SchedulerSettleContext};
+        use crate::server::api::pipeline::STREAM_ABORTED;
+        use llm_pool_scheduler::NodeDescriptor;
+
+        let sched = GatewayScheduler::new_registered();
+        sched.inner.sync_nodes(
+            &[
+                NodeDescriptor::new("mm-0", "minimax-code"),
+                NodeDescriptor::new("mm-1", "minimax-code"),
+            ],
+            1_000,
+        );
+
+        let small_ctx = SchedulerSettleContext {
+            scheduler: sched.clone(),
+            request_model: "minimax-m3.1-flash".into(),
+            sticky_key: "sess-1688".into(),
+            sticky_ttl_ms: 60_000,
+            request_body_bytes: 2_048,
+        };
+        // Seed sticky + clean fast baseline
+        small_ctx.settle("mm-0", 200, Some(2_000), 3_000, 206, 14, 0, None, None, 10_000);
+        assert_eq!(
+            sched.inner.sticky_snapshot(Some("minimax-m3.1-flash"), 10_500).len(),
+            1
+        );
+
+        // 1) Quick client cancel (< 25s) with STREAM_ABORTED -> NeutralAbort (no slow cooldown)
+        small_ctx.settle(
+            "mm-0",
+            200,
+            Some(2_000),
+            2_500,
+            0,
+            0,
+            0,
+            None,
+            Some(STREAM_ABORTED),
+            12_000,
+        );
+        assert_eq!(
+            sched
+                .inner
+                .probe_summary(12_500)
+                .providers
+                .iter()
+                .find(|p| p.provider == "minimax-code")
+                .unwrap()
+                .health_slow_cooldown,
+            0
+        );
+
+        // 2) Large-body (>= 256 KiB) abort at 58s -> NeutralAbort (never punishes healthy account)
+        let large_ctx = SchedulerSettleContext {
+            scheduler: sched.clone(),
+            request_model: "minimax-m3.1-flash".into(),
+            sticky_key: "sess-huge".into(),
+            sticky_ttl_ms: 60_000,
+            request_body_bytes: 1_500_000,
+        };
+        for i in 0..3 {
+            large_ctx.settle(
+                "mm-0",
+                200,
+                Some(58_000),
+                58_000,
+                0,
+                0,
+                0,
+                None,
+                Some(STREAM_ABORTED),
+                15_000 + i * 1_000,
+            );
+        }
+        assert_eq!(
+            sched
+                .inner
+                .probe_summary(18_500)
+                .providers
+                .iter()
+                .find(|p| p.provider == "minimax-code")
+                .unwrap()
+                .health_slow_cooldown,
+            0
+        );
+
+        // 3) Two consecutive small-body zero-token 30s STREAM_ABORTED stalls ->
+        //    1st breaks sticky, 2nd puts (mm-0, minimax-m3.1-flash) into model slow cooldown,
+        //    and a subsequent quick client cancel MUST NOT wipe the cooldown via fake Success!
+        small_ctx.settle(
+            "mm-0",
+            200,
+            Some(30_200),
+            30_200,
+            0,
+            0,
+            0,
+            None,
+            Some(STREAM_ABORTED),
+            20_000,
+        );
+        assert!(
+            sched
+                .inner
+                .sticky_snapshot(Some("minimax-m3.1-flash"), 20_500)
+                .is_empty(),
+            "first 30s zero-token STREAM_ABORTED must break sticky"
+        );
+        small_ctx.settle(
+            "mm-0",
+            200,
+            Some(31_500),
+            31_500,
+            0,
+            0,
+            0,
+            None,
+            Some(STREAM_ABORTED),
+            25_000,
+        );
+        assert_eq!(
+            sched
+                .inner
+                .probe_summary(26_000)
+                .providers
+                .iter()
+                .find(|p| p.provider == "minimax-code")
+                .unwrap()
+                .health_slow_cooldown,
+            1
+        );
+        // Quick abort with low TTFT must NOT wipe the slow cooldown via fake Success
+        small_ctx.settle(
+            "mm-0",
+            200,
+            Some(1_500),
+            2_000,
+            0,
+            0,
+            0,
+            None,
+            Some(STREAM_ABORTED),
+            27_000,
+        );
+        assert_eq!(
+            sched
+                .inner
+                .probe_summary(27_500)
+                .providers
+                .iter()
+                .find(|p| p.provider == "minimax-code")
+                .unwrap()
+                .health_slow_cooldown,
+            1,
+            "STREAM_ABORTED must never be settled as fast Success"
         );
     }
 }

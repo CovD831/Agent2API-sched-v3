@@ -39,6 +39,7 @@ impl RequestTelemetry {
         completion_tokens: i64,
         cached_tokens: i64,
         credit: Option<f64>,
+        error: Option<&str>,
         now_ms: i64,
     ) {
         let ctx = self
@@ -56,6 +57,7 @@ impl RequestTelemetry {
                 completion_tokens,
                 cached_tokens,
                 credit,
+                error,
                 now_ms,
             );
         }

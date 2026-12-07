@@ -242,6 +242,13 @@ pub enum AttemptFeedbackKind {
     TtftTimeout {
         elapsed_ms: u64,
     },
+    /// Stream aborted after HTTP 2xx headers with zero completion tokens after stalling
+    /// (`duration_ms >= slow_ttft_threshold_ms`) on a non-large prompt, or killed by hung-stream guard.
+    /// Clears sticky affinity and advances per-`(account, model)` slow streak without tripping
+    /// provider-wide `WaveGuard` or `ChannelHealth` outage breakers.
+    StreamStallAbort {
+        elapsed_ms: u64,
+    },
     /// Upstream rate limited (`429` or soft concurrency/window cap).
     RateLimited {
         reset_at_ms: Option<i64>,

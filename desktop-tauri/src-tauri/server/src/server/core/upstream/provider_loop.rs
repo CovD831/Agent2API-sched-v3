@@ -574,6 +574,7 @@ async fn attempt_queue<'a>(
             request_model: model.clone(),
             sticky_key: conv_key.clone(),
             sticky_ttl_ms,
+            request_body_bytes: ctx.routing.request_body_bytes,
         }));
     if !conv_key.is_empty() {
         let mut decision = json!({

@@ -98,7 +98,7 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
         entry.cache_read_tokens = 0;
         entry.credit = None;
     }
-    // 闭环回传真实客户端视角 TTFT、Token 命中、积分消耗到独立调度器（更新 EWMA、四波段滞回及对偶影子价格）
+    // 闭环回传真实客户端视角 TTFT、Token 命中、积分消耗与流错误到独立调度器（更新 EWMA、四波段滞回、模型级慢冷却及对偶影子价格）
     context.telemetry.settle_scheduler(
         &entry.account_id,
         entry.status,
@@ -108,6 +108,7 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
         entry.completion_tokens,
         entry.cache_read_tokens,
         entry.credit,
+        entry.error.as_deref(),
         finished_at,
     );
 
