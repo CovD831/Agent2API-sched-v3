@@ -78,20 +78,26 @@ impl RetentionBounds {
     }
 }
 
+/// 单次事务裁剪 `requests` / `request_raw` 的最大行数上限。
+/// 实测百万行库单次删 5,000 行约占写锁 1.8s；分批限制在 2,000 行以内，
+/// 避免在线下调 `requestLogRetentionCount` / `requestLogRetentionDays` 时长时间阻塞整个网关。
+pub(super) const MAX_RETENTION_DELETE_BATCH: i64 = 2_000;
+
 // 调用方持有事务；正文先于明细删除，按天聚合不受数量裁剪影响。
 pub(super) fn trim_requests(conn: &Connection, max: i64) -> rusqlite::Result<usize> {
     let overflow = (sql::count_all(conn)? as i64 - max).max(0);
     if overflow == 0 {
         return Ok(0);
     }
+    let batch = overflow.min(MAX_RETENTION_DELETE_BATCH);
     conn.execute(
         "DELETE FROM request_raw WHERE id IN \
          (SELECT id FROM requests ORDER BY ts ASC, row_id ASC LIMIT ?1)",
-        params![overflow],
+        params![batch],
     )?;
     conn.execute(
         "DELETE FROM requests WHERE row_id IN \
          (SELECT row_id FROM requests ORDER BY ts ASC, row_id ASC LIMIT ?1)",
-        params![overflow],
+        params![batch],
     )
 }

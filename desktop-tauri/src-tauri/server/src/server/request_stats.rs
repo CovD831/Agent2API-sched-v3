@@ -478,6 +478,14 @@ impl RequestStats {
     ///
     /// 计数与时间都取原子读，不必进数据库锁；返回值只影响「是否多跑几条
     /// DELETE/COUNT」，并发下偶尔多跑一次没有副作用。
+    /// 当分批裁剪打满单次上限（仍有积压行）时，将下次维护节拍提前至 10s 后，
+    /// 保证在线下调保留阈值后既不长时间锁库，又能在数十分钟内平稳追平。
+    pub(super) fn schedule_fast_maintenance(&self, now: i64) {
+        const FAST_CATCHUP_COOLDOWN_MS: i64 = 10_000;
+        let backdated = now.saturating_sub(MAINTENANCE_INTERVAL_MS.saturating_sub(FAST_CATCHUP_COOLDOWN_MS));
+        self.last_maintenance_ms.store(backdated, Ordering::Relaxed);
+    }
+
     fn should_maintain(&self) -> bool {
         let writes = self.maintenance_writes.fetch_add(1, Ordering::Relaxed) + 1;
         let now = now_ms();
@@ -887,12 +895,19 @@ impl RequestStats {
     pub fn prune(&self) {
         let bounds = self.retention_bounds();
         let guard = self.guard();
+        let mut has_backlog = false;
         let ok = self.with_conn_mut(&guard, |conn| {
             let tx = conn.transaction()?;
             self.flush_daily_in_conn(&tx)?;
-            sql::delete_expired_requests(&tx, bounds.requests_ms)?;
+            let exp_deleted = sql::delete_expired_requests(
+                &tx,
+                bounds.requests_ms,
+                retention::MAX_RETENTION_DELETE_BATCH,
+            )?;
             self.prune_request_details_in_tx(&tx, now_ms(), true)?;
-            retention::trim_requests(&tx, bounds.request_count)?;
+            let trim_deleted = retention::trim_requests(&tx, bounds.request_count)?;
+            has_backlog = exp_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH
+                || trim_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH;
             daily::delete_daily_before(&tx, &bounds.daily_key)?;
             self.evict_daily_buffer_before(&bounds.daily_key);
             tx.commit()
@@ -902,9 +917,13 @@ impl RequestStats {
             self.summary_cache.invalidate();
             crate::server::core::panel_events::notify_requests();
         }
-        // 显式裁剪（启动 / 改保留期）之后重置节拍：下一次记账从新的一批开始。
+        // 显式裁剪（启动 / 改保留期）之后重置节拍：仍有积压则 10s 后继续分批追平，否则从新的一批开始。
         self.maintenance_writes.store(0, Ordering::Relaxed);
-        self.last_maintenance_ms.store(now_ms(), Ordering::Relaxed);
+        if has_backlog {
+            self.schedule_fast_maintenance(now_ms());
+        } else {
+            self.last_maintenance_ms.store(now_ms(), Ordering::Relaxed);
+        }
     }
 
     /// 见 `file_path` 的说明）。`firstTs` / `lastTs` 取明细 `ts` 的最小 / 最大值，

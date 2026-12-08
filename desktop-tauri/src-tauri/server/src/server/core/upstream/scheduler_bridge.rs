@@ -1640,6 +1640,10 @@ impl SchedulerSettleContext {
         let is_hung = error.is_some_and(super::stall::is_hung_verdict);
         let is_large_request = self.request_body_bytes >= LARGE_BODY_SLOW_GUARD_BYTES
             || prompt_tokens >= LARGE_PROMPT_SLOW_GUARD_TOKENS;
+        // 只有未在阈值前吐出首包（ttft_ms 缺失或 >= 25s）才算首包前卡死；
+        // 流式渠道（如 autoclaw）仅在末包携带 usage，正常秒回首包后中途断流时 completion_tokens==0
+        // 但 ttft_ms 远小于 25s，绝不可误判为 StreamStallAbort 毒化 EWMA 或误破粘性。
+        let no_fast_ttft = ttft_ms.map_or(true, |ms| ms >= STREAM_STALL_ABORT_MIN_MS);
 
         // NOTE: a bare 402 must NOT zero the account quota in this settle callback.
         // 每次失败 attempt 都已先经 `report_attempt_failure`（带完整上游文案）分级，settle 只是
@@ -1668,9 +1672,11 @@ impl SchedulerSettleContext {
             log_channel_state_change(&action);
         } else if (200..300).contains(&status) && has_error {
             // 响应头已发 2xx 但流未完整下发（如 STREAM_ABORTED）：绝不得记为 Success（否则会清零
-            // slow_streak、误把 Probation 洗白或继续粘性绑定）。中小请求 0 输出且卡死 >=25s 才记
-            // StreamStallAbort（破粘性 + 推进模型级慢冷却），其余（客户端秒取消 / 大上下文 / 已有输出）记 NeutralAbort。
+            // slow_streak、误把 Probation 洗白或继续粘性绑定）。仅当未快速首响且 0 输出、卡死 >=25s
+            // 的中小请求才记 StreamStallAbort（破粘性 + 推进模型级慢冷却），其余（客户端中途取消 /
+            // 快速首响后断流 / 大上下文 / 已有输出）记 NeutralAbort。
             let kind = if completion_tokens == 0
+                && no_fast_ttft
                 && duration_ms >= STREAM_STALL_ABORT_MIN_MS
                 && !is_large_request
             {
@@ -1689,13 +1695,15 @@ impl SchedulerSettleContext {
                 now_ms,
             });
         } else if status == 408 && is_hung && !is_large_request && duration_ms >= STREAM_STALL_ABORT_MIN_MS {
+            // 真实挂死流（streamIdle / maxLifetime）：始终破粘性并累计模型慢冷却；
+            // 但若已快速吐出首包（no_fast_ttft == false），传 elapsed_ms=0 避免把整段流时长写入 ewma_ttft_ms。
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
                 sticky_key: self.sticky_key.clone(),
                 sticky_ttl_ms: 0,
                 kind: AttemptFeedbackKind::StreamStallAbort {
-                    elapsed_ms: duration_ms.max(0) as u64,
+                    elapsed_ms: if no_fast_ttft { duration_ms.max(0) as u64 } else { 0 },
                 },
                 now_ms,
             });
@@ -2693,6 +2701,85 @@ mod tests {
                 .health_slow_cooldown,
             1,
             "STREAM_ABORTED must never be settled as fast Success"
+        );
+    }
+
+    #[test]
+    fn settle_fast_ttft_midstream_abort_does_not_poison_ewma_or_break_sticky() {
+        use super::{GatewayScheduler, SchedulerSettleContext};
+        use crate::server::api::pipeline::STREAM_ABORTED;
+        use crate::server::core::upstream::stall::IDLE_TIMEOUT_PREFIX;
+        use llm_pool_scheduler::NodeDescriptor;
+
+        let sched = GatewayScheduler::new_registered();
+        sched.inner.sync_nodes(&[NodeDescriptor::new("ac-0", "autoclaw")], 1_000);
+
+        let ctx = SchedulerSettleContext {
+            scheduler: sched.clone(),
+            request_model: "glm-5.3".into(),
+            sticky_key: "sess-autoclaw".into(),
+            sticky_ttl_ms: 120_000,
+            request_body_bytes: 8_192,
+        };
+        // Seed fast baseline (~900ms TTFT) + sticky session
+        ctx.settle("ac-0", 200, Some(900), 4_000, 1_000, 200, 800, None, None, 10_000);
+        assert_eq!(sched.inner.sticky_snapshot(Some("glm-5.3"), 10_500).len(), 1);
+
+        // 5 consecutive mid-stream aborts where TTFT was fast (950ms) and final usage chunk
+        // never arrived (completion_tokens == 0, duration == 35s): MUST settle as NeutralAbort!
+        for i in 0..5 {
+            ctx.settle(
+                "ac-0",
+                200,
+                Some(950),
+                35_000,
+                0,
+                0,
+                0,
+                None,
+                Some(STREAM_ABORTED),
+                15_000 + i * 2_000,
+            );
+        }
+        assert_eq!(
+            sched.inner.sticky_snapshot(Some("glm-5.3"), 26_000).len(),
+            1,
+            "fast-TTFT mid-stream STREAM_ABORTED must preserve sticky binding"
+        );
+        let summary_mid = sched.inner.probe_summary(26_000);
+        let ac_mid = summary_mid.providers.iter().find(|p| p.provider == "autoclaw").unwrap();
+        assert_eq!(ac_mid.health_slow_cooldown, 0, "must not slow-cool healthy fast-TTFT node");
+        assert!(
+            ac_mid.mean_ewma_ttft_ms < 2_000.0,
+            "ewma_ttft_ms must stay near 900ms, got {}",
+            ac_mid.mean_ewma_ttft_ms
+        );
+
+        // True server-detected mid-stream hang (408 IDLE_TIMEOUT after fast 950ms TTFT):
+        // MUST break sticky binding, MUST NOT poison ewma_ttft_ms with 95_000ms total duration!
+        let hung_err = format!("{IDLE_TIMEOUT_PREFIX}(90秒)");
+        ctx.settle(
+            "ac-0",
+            408,
+            Some(950),
+            95_000,
+            0,
+            0,
+            0,
+            None,
+            Some(&hung_err),
+            30_000,
+        );
+        assert!(
+            sched.inner.sticky_snapshot(Some("glm-5.3"), 30_500).is_empty(),
+            "408 hung stream must break sticky binding"
+        );
+        let summary_hung = sched.inner.probe_summary(30_500);
+        let ac_hung = summary_hung.providers.iter().find(|p| p.provider == "autoclaw").unwrap();
+        assert!(
+            ac_hung.mean_ewma_ttft_ms < 2_000.0,
+            "408 mid-stream hang after fast TTFT must not pollute ewma_ttft_ms, got {}",
+            ac_hung.mean_ewma_ttft_ms
         );
     }
 }

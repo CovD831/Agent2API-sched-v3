@@ -1298,13 +1298,22 @@ pub(super) fn delete_all_requests(conn: &Connection) -> rusqlite::Result<usize> 
 /// 过期行通常为 0～少量，`ts` 索引让子查询的代价可以忽略 —— 记账热路径上
 /// 多一条带子查询的 DELETE，代价可忽略（明细默认按 99999 天近似全量保留，
 /// 真正频繁触发删除的是用户把天数改小的那段时间窗）。
-pub(super) fn delete_expired_requests(conn: &Connection, cutoff: i64) -> rusqlite::Result<usize> {
+pub(super) fn delete_expired_requests(
+    conn: &Connection,
+    cutoff: i64,
+    batch_limit: i64,
+) -> rusqlite::Result<usize> {
+    let limit = batch_limit.max(1);
     conn.execute(
         "DELETE FROM request_raw WHERE id IN \
-         (SELECT id FROM requests WHERE ts < ?1 AND id <> '')",
-        params![cutoff],
+         (SELECT id FROM requests WHERE ts < ?1 AND id <> '' ORDER BY ts ASC, row_id ASC LIMIT ?2)",
+        params![cutoff, limit],
     )?;
-    conn.execute("DELETE FROM requests WHERE ts < ?1", params![cutoff])
+    conn.execute(
+        "DELETE FROM requests WHERE row_id IN \
+         (SELECT row_id FROM requests WHERE ts < ?1 ORDER BY ts ASC, row_id ASC LIMIT ?2)",
+        params![cutoff, limit],
+    )
 }
 
 /// 分批清理超过独立保留期的冷详情（`request_details`），保留父表 `requests` 行用于列表与统计。

@@ -546,11 +546,73 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                         }
                     }
                 }
+                let report_failure_and_relogin = |err: &GatewayError, class: &UpstreamErrorClass| {
+                    let sched_action = super::super::scheduler_bridge::report_attempt_failure(
+                        service,
+                        target.account_id.as_deref(),
+                        &state.model,
+                        &wire_model,
+                        &state.conv_key,
+                        state.sticky_ttl_ms,
+                        target.attempt_deadline_ms,
+                        err,
+                    );
+                    if matches!(class, UpstreamErrorClass::TokenExpired { .. })
+                        && !adapter.supports_refresh()
+                        && !matches!(sched_action, llm_pool_scheduler::HostAction::WaveAlert { .. })
+                    {
+                        if let Some(account_id) = target.account_id.clone() {
+                            if !crate::server::core::blocking::in_place(|| {
+                                service.store.needs_relogin(&account_id)
+                            }) {
+                                crate::server::core::blocking::in_place(|| {
+                                    service.store.set_needs_relogin(
+                                        &account_id,
+                                        Some("上游拒绝了这个登录态（会话已失效）"),
+                                    )
+                                });
+                                logging::log(
+                                    "[Upstream]",
+                                    &format!(
+                                        "账号 {account_id} 的登录态已被上游注销（该家无续期手段），\
+                                         已标记为「需要重新登录」"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                };
+
                 if ctx.telemetry.replay_guard().blocked() || failure.stop {
+                    // 即便命中 hard_stop（如 account banned / 凭据吊销 / 402 耗尽），也必须先向
+                    // 调度器汇报失败以隔离坏号并清除粘性绑定，绝不可跳过隔离直接返回导致死号反复命中。
+                    report_failure_and_relogin(&failure.error, &failure.class);
                     ctx.telemetry.finish_last_attempt(
                         Some(i64::from(failure.error.status_code)),
                         Some(&failure.error.message),
                     );
+                    let dead_account_switchable = !ctx.telemetry.replay_guard().blocked()
+                        && !ctx.telemetry.response_started()
+                        && !failure.policy.stop_switching
+                        && (failure.policy.suspend_account
+                            || super::super::scheduler_bridge::is_dead_account_error(
+                                failure.error.status_code,
+                                &failure.error.message,
+                            ));
+                    if dead_account_switchable {
+                        let error = failure.error;
+                        if !state.tried_ids.iter().any(|id| id == attempt_key) {
+                            state.tried_ids.push(attempt_key.to_string());
+                        }
+                        if ctx.pinned_account.is_none()
+                            && take_switch(&mut state.switches_left, state.switch_total)
+                        {
+                            ctx.telemetry.note_attempt_notice("命中封禁/失效账号，已隔离并切换健康账号");
+                            state.last_error = Some(error);
+                            return Ok(StatelessOutcome::SwitchAccount);
+                        }
+                        return Err(error);
+                    }
                     return Err(failure.error);
                 }
                 let host_rule = failure.error.routing_error.clone().unwrap_or_else(|| {
@@ -598,6 +660,11 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                         {
                             let delay = host_rule.retry_delay(0);
                             if !state.budget.take_retry(delay) {
+                                report_failure_and_relogin(&failure.error, &failure.class);
+                                ctx.telemetry.finish_last_attempt(
+                                    Some(i64::from(failure.error.status_code)),
+                                    Some(&failure.error.message),
+                                );
                                 return Err(failure.error);
                             }
                             ctx.telemetry.note_attempt_retry(
@@ -620,40 +687,7 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                         );
                     }
                 }
-                let sched_action = super::super::scheduler_bridge::report_attempt_failure(
-                    service,
-                    target.account_id.as_deref(),
-                    &state.model,
-                    &wire_model,
-                    &state.conv_key,
-                    state.sticky_ttl_ms,
-                    target.attempt_deadline_ms,
-                    &failure.error,
-                );
-                if matches!(failure.class, UpstreamErrorClass::TokenExpired { .. })
-                    && !adapter.supports_refresh()
-                    && !matches!(sched_action, llm_pool_scheduler::HostAction::WaveAlert { .. })
-                {
-                    if let Some(account_id) = target.account_id.clone() {
-                        if !crate::server::core::blocking::in_place(|| {
-                            service.store.needs_relogin(&account_id)
-                        }) {
-                            crate::server::core::blocking::in_place(|| {
-                                service.store.set_needs_relogin(
-                                    &account_id,
-                                    Some("上游拒绝了这个登录态（会话已失效）"),
-                                )
-                            });
-                            logging::log(
-                                "[Upstream]",
-                                &format!(
-                                    "账号 {account_id} 的登录态已被上游注销（该家无续期手段），\
-                                     已标记为「需要重新登录」"
-                                ),
-                            );
-                        }
-                    }
-                }
+                report_failure_and_relogin(&failure.error, &failure.class);
                 ctx.telemetry.finish_last_attempt(
                     Some(i64::from(failure.error.status_code)),
                     Some(&failure.error.message),

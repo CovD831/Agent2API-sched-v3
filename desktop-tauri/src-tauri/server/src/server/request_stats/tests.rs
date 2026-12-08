@@ -1123,3 +1123,38 @@ fn schema_v32_perf_indexes_are_selected_without_temp_sort() {
         })
         .unwrap();
 }
+
+#[test]
+fn trim_requests_is_capped_per_batch_and_drains_incrementally() {
+    let (_dir, db, stats) = temp_stats_with_db();
+    let total_insert = super::retention::MAX_RETENTION_DELETE_BATCH + 250;
+    let base_ts = crate::server::logging::now_ms() - 10_000_000;
+    db.with_mut(|conn| {
+        let tx = conn.transaction().unwrap();
+        for i in 0..total_insert {
+            tx.execute(
+                "INSERT INTO requests (id, ts, model, status) VALUES (?1, ?2, 'glm-5.3', 200)",
+                rusqlite::params![format!("bulk-{i}"), base_ts + i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    });
+
+    // First trim call must delete at most MAX_RETENTION_DELETE_BATCH rows (bounded write lock!)
+    let deleted_1 = db
+        .with_mut(|conn| super::retention::trim_requests(conn, 100).unwrap())
+        .unwrap();
+    assert_eq!(deleted_1 as i64, super::retention::MAX_RETENTION_DELETE_BATCH);
+
+    // Second trim call finishes the remaining 150 overflow rows down to exactly 100
+    let deleted_2 = db
+        .with_mut(|conn| super::retention::trim_requests(conn, 100).unwrap())
+        .unwrap();
+    assert_eq!(deleted_2, 150);
+
+    let remain: i64 = stats
+        .with_read_conn(|conn| conn.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get(0)))
+        .unwrap();
+    assert_eq!(remain, 100);
+}

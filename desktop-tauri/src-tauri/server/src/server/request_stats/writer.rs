@@ -58,9 +58,18 @@ impl RequestStats {
                         sql::insert_request(&tx, &record)?;
                     }
                     if maintain {
-                        sql::delete_expired_requests(&tx, bounds.requests_ms)?;
+                        let exp_deleted = sql::delete_expired_requests(
+                            &tx,
+                            bounds.requests_ms,
+                            retention::MAX_RETENTION_DELETE_BATCH,
+                        )?;
                         self.prune_request_details_in_tx(&tx, now_ms(), false)?;
-                        retention::trim_requests(&tx, bounds.request_count)?;
+                        let trim_deleted = retention::trim_requests(&tx, bounds.request_count)?;
+                        if exp_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH
+                            || trim_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH
+                        {
+                            self.schedule_fast_maintenance(now_ms());
+                        }
                     }
                     if !record.is_test {
                         self.add_to_daily_buffered(&tx, &record, now_ms())?;
@@ -159,8 +168,17 @@ impl RequestStats {
                 lifecycle::finish_stale(&tx, stale_cutoff(), now_ms())?;
             }
             if maintain {
-                sql::delete_expired_requests(&tx, bounds.requests_ms)?;
-                retention::trim_requests(&tx, bounds.request_count)?;
+                let exp_deleted = sql::delete_expired_requests(
+                    &tx,
+                    bounds.requests_ms,
+                    retention::MAX_RETENTION_DELETE_BATCH,
+                )?;
+                let trim_deleted = retention::trim_requests(&tx, bounds.request_count)?;
+                if exp_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH
+                    || trim_deleted as i64 >= retention::MAX_RETENTION_DELETE_BATCH
+                {
+                    self.schedule_fast_maintenance(now_ms());
+                }
             }
             tx.commit()
         }).is_some();
