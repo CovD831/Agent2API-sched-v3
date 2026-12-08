@@ -16,6 +16,7 @@ pub use legacy::{
     token_disable_hit, token_usage_rows, describe_period,
 };
 
+use std::borrow::Borrow;
 use serde_json::Value;
 use crate::server::{core::account_store::AccountStore, db::Db, logging};
 
@@ -29,13 +30,14 @@ pub fn note_request_tokens(account_id: &str, tokens: i64, now_ms: i64) {
     legacy::note_request_tokens(account_id, tokens, now_ms);
 }
 
-pub fn refresh(accounts: &[Value]) { counter::refresh(accounts); }
+pub fn refresh<V: Borrow<Value>>(accounts: &[V]) { counter::refresh(accounts); }
 
-pub fn enforce_disable(store: &AccountStore, accounts: &[Value]) {
+pub fn enforce_disable<V: Borrow<Value>>(store: &AccountStore, accounts: &[V]) {
     let sources = sources::facts();
     let counts = counter::facts();
     let now = logging::now_ms();
     for account in accounts {
+        let account = account.borrow();
         if account.get("enabled").and_then(Value::as_bool) == Some(false) { continue; }
         if !evaluate::disable_hit(account, &sources, &counts, now) { continue; }
         let Some(id) = account.get("id").and_then(Value::as_str) else { continue };

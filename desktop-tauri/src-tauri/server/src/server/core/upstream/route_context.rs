@@ -126,7 +126,13 @@ impl RequestRouting {
             .map(|account| account_order::SortAccount::from_value(account.as_ref()))
             .collect();
         let sorting = account_order::sorting_lightweight(&entries, now);
-        let next_expiry_ms = sorting.credit_expires_at.values().flatten().copied().filter(|&exp| exp > now).min();
+        let mut next_expiry_ms = sorting.credit_expires_at.values().flatten().copied().filter(|&exp| exp > now).min();
+        // raccoon 组内排序依赖治理引擎的动态 candidate_key_for（余额新鲜度与当日模型种数），
+        // 在保留 projected_routes 跨非排序变更复用的同时，将含 raccoon 路由的刷新上限锚定在 30 秒内。
+        if sorting.account_order.contains_key("raccoon") {
+            let gov_refresh = now.saturating_add(30_000);
+            next_expiry_ms = Some(next_expiry_ms.map_or(gov_refresh, |exp| exp.min(gov_refresh)));
+        }
         let mut position_map: HashMap<String, usize> = HashMap::with_capacity(entries.len());
         let mut next_index = 0usize;
         if let Some(profile) = profiles.model_profile(model) {
@@ -591,6 +597,34 @@ mod tests {
                 assert!(
                     !Arc::ptr_eq(&r8.positions, &r9.positions),
                     "account_order::revision() bump must invalidate ProjectedRoute cache"
+                );
+
+                // 非排序字段变更（限流/冷却/启用状态）应保留 ProjectedRoute 缓存
+                store
+                    .update_account(
+                        &id1,
+                        &json!({
+                            "enabled": false,
+                            "rateLimits": { "gpt-test": { "resetAt": i64::MAX / 2 } }
+                        }),
+                    )
+                    .unwrap();
+                let r10 = RequestRouting::capture_request("gpt-test", &store, &json!({}), None, false)
+                    .unwrap();
+                assert!(
+                    Arc::ptr_eq(&r9.positions, &r10.positions),
+                    "non-sort-key account mutation must preserve ProjectedRoute cache"
+                );
+
+                // 排序字段（priority）变更必须立刻失效 ProjectedRoute 缓存
+                store
+                    .update_account(&id1, &json!({ "priority": 999 }))
+                    .unwrap();
+                let r11 = RequestRouting::capture_request("gpt-test", &store, &json!({}), None, false)
+                    .unwrap();
+                assert!(
+                    !Arc::ptr_eq(&r10.positions, &r11.positions),
+                    "priority change must invalidate ProjectedRoute cache"
                 );
             },
         );

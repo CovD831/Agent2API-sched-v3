@@ -136,14 +136,12 @@ pub async fn refresh_selected_accounts(store: &AccountStore, selected: Option<&[
 
 pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>, forced: &[String]) -> Vec<Value> {
     let before = crate::server::core::maintenance::types::accounts(store);
-    let snapshot = store.list_accounts();
-    let accounts: Vec<Value> = snapshot
-        .get("accounts")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+    let snapshot = store.routing_snapshot_fresh();
+    let accounts: Vec<std::sync::Arc<Value>> = snapshot
+        .public_accounts
+        .iter()
         .filter(|account| selected.is_none_or(|ids| account.get("id").and_then(Value::as_str).is_some_and(|id| ids.iter().any(|allowed| allowed == id))))
+        .cloned()
         .collect();
 
     // 第一遍：分拣出「待刷新」的清单，其余当场落 skipped 结果。

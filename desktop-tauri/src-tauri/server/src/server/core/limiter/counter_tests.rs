@@ -337,3 +337,67 @@ fn should_record_event_gates_non_windowed_accounts_and_tracks_windowed_updates()
         },
     );
 }
+
+#[test]
+fn paced_prune_batches_respects_max_batches_and_early_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("limiter-prune-paced.db")).unwrap();
+    let now = 2_000_000_000_000i64;
+    let old_ts = now - 30 * 86_400_000;
+    db.with_mut(|conn| -> rusqlite::Result<()> {
+        let tx = conn.transaction()?;
+        for i in 0..25 {
+            insert_event(&tx, "acc-1", &format!("ev-{i}"), "m", "", 10, old_ts + i)?;
+        }
+        tx.commit()
+    })
+    .unwrap()
+    .unwrap();
+
+    let accounts = vec![std::sync::Arc::new(serde_json::json!({
+        "id": "acc-1",
+        "limiterGroups": [{
+            "enabled": true,
+            "conditions": [{
+                "metric": "tokens",
+                "comparison": "gte",
+                "threshold": 1000,
+                "window": { "reset": "rolling", "seconds": 86400 }
+            }]
+        }]
+    }))];
+    let snapshot = PruneSnapshot::from_accounts(&accounts);
+
+    // 限制每轮 2 批 × 4 行 = 最多删 8 行，验证不会被单轮打满
+    let deleted = run_paced_prune_batches(
+        &db,
+        &snapshot,
+        now,
+        4,
+        2,
+        std::time::Duration::ZERO,
+        || false,
+    );
+    assert_eq!(deleted, 8);
+
+    // 触发提前停止（模拟蓝绿切流 draining）后立刻中止，不再删后续批次
+    let stop_after = std::sync::atomic::AtomicUsize::new(0);
+    let deleted_draining = run_paced_prune_batches(
+        &db,
+        &snapshot,
+        now,
+        4,
+        5,
+        std::time::Duration::ZERO,
+        || stop_after.fetch_add(1, Ordering::Relaxed) >= 1,
+    );
+    assert_eq!(deleted_draining, 4);
+
+    let remaining: i64 = db
+        .with_read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM account_limiter_events", [], |r| r.get(0))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining, 13);
+}

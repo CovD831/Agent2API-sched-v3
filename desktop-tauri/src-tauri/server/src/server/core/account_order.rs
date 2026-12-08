@@ -288,7 +288,11 @@ pub fn ordered_accounts(accounts: &[Value], sorting: &AccountSorting) -> Vec<Val
 }
 
 pub fn enrich_snapshot(snapshot: &mut Value) {
-    let accounts = routing::accounts_of(snapshot);
-    let sorting = sorting(&accounts, crate::server::logging::now_ms());
+    let now = crate::server::logging::now_ms();
+    let sorting = snapshot
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|accounts| sorting(accounts, now))
+        .unwrap_or_else(|| sorting(&[], now));
     snapshot["sorting"] = json!(sorting);
 }

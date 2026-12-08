@@ -95,16 +95,11 @@ pub fn resolve_batch_targets(
         };
         return Ok((vec![(**found).clone()], 0));
     }
-    let accounts: Vec<Value> = snapshot
-        .public_accounts
-        .iter()
-        .map(|account| (**account).clone())
-        .collect();
-    resolve_batch_targets_from_values(&accounts, provider, None)
+    resolve_batch_targets_from_values(&snapshot.public_accounts, provider, None)
 }
 
-fn resolve_batch_targets_from_values(
-    accounts: &[Value],
+fn resolve_batch_targets_from_values<V: std::borrow::Borrow<Value>>(
+    accounts: &[V],
     provider: Option<&str>,
     id: Option<&str>,
 ) -> Result<(Vec<Value>, usize), TargetError> {
@@ -126,6 +121,7 @@ fn resolve_batch_targets_from_values(
     if let Some(id) = id.filter(|value| !value.is_empty()) {
         let found: Vec<Value> = accounts
             .iter()
+            .map(std::borrow::Borrow::borrow)
             .filter(|account| account.get("id").and_then(Value::as_str) == Some(id))
             .cloned()
             .collect();
@@ -137,7 +133,11 @@ fn resolve_batch_targets_from_values(
     // 目标集合 = 范围内全部**可用**账号（不看 enabled，见函数头）；
     // skipped 记的是范围内不可用的数量，供界面说清「为什么少了几行」
     let (mut targets, mut skipped) = (Vec::new(), 0usize);
-    for account in accounts.iter().filter(|account| in_scope(account)) {
+    for account in accounts
+        .iter()
+        .map(std::borrow::Borrow::borrow)
+        .filter(|account| in_scope(account))
+    {
         if is_available(account) {
             targets.push(account.clone());
         } else {
@@ -325,9 +325,10 @@ pub async fn query_all(store: &AccountStore, id: Option<&str>) -> Result<Value, 
 /// 禁用走 `update_account` 既有写路径（与手动禁用同一入口，「已禁用」的变更
 /// 日志照常出现），再补一条说明原因的日志。**不自动恢复**：窗口重置也保持
 /// 禁用，需手动启用 —— 与余额禁用档同一语义（原型评审定的口径）。
-fn enforce_token_disable(store: &AccountStore, accounts: &[Value], now: i64) {
+fn enforce_token_disable<V: std::borrow::Borrow<Value>>(store: &AccountStore, accounts: &[V], now: i64) {
     let facts = limiter::token_facts();
     for account in accounts {
+        let account = account.borrow();
         if account.get("limiterGroups").is_some() { continue; }
         if matches!(account.get("enabled"), Some(Value::Bool(false))) {
             continue;
@@ -425,52 +426,49 @@ fn is_persistent_usage_error(rec: &usage_records::UsageRecord) -> bool {
 async fn sweep_due(store: &AccountStore) {
     usage_records::prune_orphans();
     let now = logging::now_ms();
-    // 全量账号快照（不看启用 / 可用）：Token 事实表要覆盖所有配了规则的账号，
-    // 包括禁用的 —— 用户重新启用时读数已经在，不用等下一轮刷新才生效
+    // 全量账号快照（不看启用 / 可用）：零深拷贝直接借用 Arc<Value> 切片，
+    // 同步 SQLite 读取与限制器评估统一通过 blocking::in_place 执行，避免阻塞 Tokio worker。
     let snapshot = store.routing_snapshot_fresh();
-    let all_accounts: Vec<Value> = snapshot
-        .public_accounts
-        .iter()
-        .map(|account| (**account).clone())
-        .collect();
-    limiter::refresh(&all_accounts);
-    limiter::enforce_disable(store, &all_accounts);
-    let kinds = limiter::enabled_token_kinds(&all_accounts);
-    if !kinds.is_empty() {
-        limiter::refresh_token_facts(&kinds);
-        enforce_token_disable(store, &all_accounts, now);
-    }
+    let all_accounts = &snapshot.public_accounts;
+    crate::server::core::blocking::in_place(|| {
+        limiter::refresh(all_accounts);
+        limiter::enforce_disable(store, all_accounts);
+        let kinds = limiter::enabled_token_kinds(all_accounts);
+        if !kinds.is_empty() {
+            limiter::refresh_token_facts(&kinds);
+            enforce_token_disable(store, all_accounts, now);
+        }
+    });
     let records = usage_records::cached_snapshot();
     let sleeping_background =
-        crate::server::core::governance::global().sleeping_account_ids_for_background(&all_accounts, now);
-    let mut due: Vec<(i64, Value)> = match resolve_batch_targets_from_values(&all_accounts, None, None) {
-        Ok((targets, _skipped)) => targets,
-        Err(_) => return, // 目标集合解析失败（库不可用等）：这一轮什么都不做
-    }
-    .into_iter()
-    .filter(|account| account.get("enabled").and_then(Value::as_bool) != Some(false))
-    .filter(supports_usage)
-    .filter(|account| !crate::server::core::plugin_host::operations::active_for_provider(
-        account.get("provider").and_then(Value::as_str).unwrap_or("")))
-    .filter(|account| account.get("needsRelogin").and_then(Value::as_bool) != Some(true))
-    .filter_map(|account| {
-        let interval = usage_records::query_interval_of(&account)?;
-        let id = account.get("id").and_then(Value::as_str)?;
-        if sleeping_background.contains(id) { return None; }
-        if recovery::waiting_for_change(store, id) { return None; }
-        let rec = records.get(id).map(std::sync::Arc::as_ref);
-        let last_attempt_at = rec.map(|r| r.last_attempt_at).unwrap_or(0);
-        let effective_interval = if rec.is_some_and(is_persistent_usage_error) {
-            interval.max(1800)
-        } else if rec.is_some_and(|r| !r.unlimited && r.remaining.is_some_and(|rem| rem <= 0.0)) {
-            interval.max(900)
-        } else {
-            interval
-        };
-        let due_at = last_attempt_at + effective_interval * 1000;
-        (due_at <= now).then_some((last_attempt_at, account))
-    })
-    .collect();
+        crate::server::core::governance::global().sleeping_account_ids_for_background(all_accounts, now);
+    let mut due: Vec<(i64, &Value)> = all_accounts
+        .iter()
+        .map(std::sync::Arc::as_ref)
+        .filter(|account| account.get("available").and_then(Value::as_bool).unwrap_or(true))
+        .filter(|account| account.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter(|account| supports_usage(account))
+        .filter(|account| !crate::server::core::plugin_host::operations::active_for_provider(
+            account.get("provider").and_then(Value::as_str).unwrap_or("")))
+        .filter(|account| account.get("needsRelogin").and_then(Value::as_bool) != Some(true))
+        .filter_map(|account| {
+            let interval = usage_records::query_interval_of(account)?;
+            let id = account.get("id").and_then(Value::as_str)?;
+            if sleeping_background.contains(id) { return None; }
+            if recovery::waiting_for_change(store, id) { return None; }
+            let rec = records.get(id).map(std::sync::Arc::as_ref);
+            let last_attempt_at = rec.map(|r| r.last_attempt_at).unwrap_or(0);
+            let effective_interval = if rec.is_some_and(is_persistent_usage_error) {
+                interval.max(1800)
+            } else if rec.is_some_and(|r| !r.unlimited && r.remaining.is_some_and(|rem| rem <= 0.0)) {
+                interval.max(900)
+            } else {
+                interval
+            };
+            let due_at = last_attempt_at + effective_interval * 1000;
+            (due_at <= now).then_some((last_attempt_at, account))
+        })
+        .collect();
     if due.is_empty() {
         return;
     }
@@ -479,7 +477,7 @@ async fn sweep_due(store: &AccountStore) {
         if crate::server::standby::is_draining() {
             return;
         }
-        run::start(store, &account, false);
+        run::start(store, account, false);
     }
 }
 

@@ -34,14 +34,25 @@ pub(crate) struct RoutingSnapshot {
     pub public_by_id: HashMap<String, Arc<Value>>,
     pub available_providers: HashSet<String>,
     pub forwarding_providers: HashSet<String>,
-    pub(crate) projected_build: std::sync::Mutex<()>,
-    pub(crate) projected_routes: std::sync::Mutex<HashMap<String, Arc<crate::server::core::upstream::route_context::ProjectedRoute>>>,
+    pub(crate) projected_build: Arc<std::sync::Mutex<()>>,
+    pub(crate) projected_routes: Arc<std::sync::Mutex<HashMap<String, Arc<crate::server::core::upstream::route_context::ProjectedRoute>>>>,
 }
 
 impl RoutingSnapshot {
     fn from_rows(
         rows: &BTreeMap<i64, Arc<Value>>,
         route_rows: &BTreeMap<i64, Arc<Value>>,
+    ) -> Self {
+        Self::from_rows_with_projected(rows, route_rows, None)
+    }
+
+    fn from_rows_with_projected(
+        rows: &BTreeMap<i64, Arc<Value>>,
+        route_rows: &BTreeMap<i64, Arc<Value>>,
+        inherited: Option<(
+            Arc<std::sync::Mutex<()>>,
+            Arc<std::sync::Mutex<HashMap<String, Arc<crate::server::core::upstream::route_context::ProjectedRoute>>>>,
+        )>,
     ) -> Self {
         let public_accounts: Vec<_> = rows.values().cloned().collect();
         let public_by_id = public_accounts.iter().filter_map(|account| {
@@ -64,6 +75,12 @@ impl RoutingSnapshot {
             let provider = crate::server::core::routing::provider_of(account);
             by_provider.entry(provider.to_string()).or_default().push(account.clone());
         }
+        let (projected_build, projected_routes) = inherited.unwrap_or_else(|| {
+            (
+                Arc::new(std::sync::Mutex::new(())),
+                Arc::new(std::sync::Mutex::new(HashMap::new())),
+            )
+        });
         Self {
             snapshot_id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             accounts,
@@ -73,8 +90,8 @@ impl RoutingSnapshot {
             public_by_id,
             available_providers,
             forwarding_providers,
-            projected_build: std::sync::Mutex::new(()),
-            projected_routes: std::sync::Mutex::new(HashMap::new()),
+            projected_build,
+            projected_routes,
         }
     }
 }
@@ -133,14 +150,15 @@ impl AccountStore {
                 cached.beijing_day.clone(),
                 cached.rows.clone(),
                 cached.route_rows.clone(),
+                cached.snapshot.clone(),
             )
         }));
         // 0027：不再依赖全库 PRAGMA data_version（requests 表写入会令其持续失效导致反复全量解密），
         // 仅依赖 accounts 表专属的 account_revision + 行级 update_hook journal。
         let batch = db.with(|conn| -> rusqlite::Result<_> {
-            let since = previous.as_ref().filter(|(_, old_metadata, old_day, _, _)| {
+            let since = previous.as_ref().filter(|(_, old_metadata, old_day, _, _, _)| {
                 *old_metadata == metadata && *old_day == today_day
-            }).map(|(revision, _, _, _, _)| *revision);
+            }).map(|(revision, _, _, _, _, _)| *revision);
             let changes = db.account_changes(since);
             let (replace, rows, unchanged) = match changes.rows {
                 Some(ids) => {
@@ -161,33 +179,55 @@ impl AccountStore {
                 }
             }
         }
+        let previous_projected = (!replace).then_some(()).and_then(|()| {
+            previous.as_ref().filter(|(_, old_metadata, old_day, _, _, _)| {
+                *old_metadata == metadata && *old_day == today_day
+            }).map(|(_, _, _, _, _, snap)| (snap.projected_build.clone(), snap.projected_routes.clone()))
+        });
         let (mut rows, mut route_rows) = if replace {
             (BTreeMap::new(), BTreeMap::new())
         } else {
             previous
-                .map(|(_, _, _, rows, route_rows)| ((*rows).clone(), (*route_rows).clone()))
+                .map(|(_, _, _, rows, route_rows, _)| ((*rows).clone(), (*route_rows).clone()))
                 .unwrap_or_default()
         };
+        // 若增量变更未新增/删除账号且未改动任何排序键（OAuth 刷新、冷却、代理、启用状态等），
+        // 直接复用上一份快照的 projected_routes，避免每秒多次对数千账号重跑全量排序。
+        let mut sort_keys_changed = replace || previous_projected.is_none();
         let mut failed = 0;
         for (rowid, raw) in changes {
             rows.remove(&rowid);
-            route_rows.remove(&rowid);
+            let old_route = route_rows.remove(&rowid);
             if let Some(raw) = raw {
                 match read_rows::decode(raw) {
                     Ok((_, record)) => {
                         let public = Arc::new(self.public_account(&record));
                         let route = Arc::new(route_account(&public));
+                        if !sort_keys_changed {
+                            match old_route.as_deref() {
+                                Some(prev) if same_sort_key(prev, &route) => {}
+                                _ => sort_keys_changed = true,
+                            }
+                        }
                         rows.insert(rowid, public);
                         route_rows.insert(rowid, route);
                     }
-                    Err(_) => failed += 1,
+                    Err(_) => {
+                        failed += 1;
+                        if old_route.is_some() {
+                            sort_keys_changed = true;
+                        }
+                    }
                 }
+            } else if old_route.is_some() {
+                sort_keys_changed = true;
             }
         }
         if failed > 0 {
             super::sql::warn_load_failure("读取选路账号", &format!("{failed} 条账号记录解密或解析失败，已跳过；原始数据未修改"));
         }
-        let snapshot = Arc::new(RoutingSnapshot::from_rows(&rows, &route_rows));
+        let inherited = (!sort_keys_changed).then_some(()).and(previous_projected);
+        let snapshot = Arc::new(RoutingSnapshot::from_rows_with_projected(&rows, &route_rows, inherited));
         // 0027：按构建取数时的 revision 入缓存，不再因构建期间新到变更作废整批成果。
         if let Ok(mut state) = cache.state.write() {
             *state = Some(CachedSnapshot {
@@ -241,6 +281,15 @@ fn cached_snapshot(cache: &SnapshotCache) -> Option<Arc<RoutingSnapshot>> {
 
 fn empty() -> Arc<RoutingSnapshot> {
     Arc::new(RoutingSnapshot::from_rows(&BTreeMap::new(), &BTreeMap::new()))
+}
+
+fn same_sort_key(a: &Value, b: &Value) -> bool {
+    a.get("id") == b.get("id")
+        && a.get("provider") == b.get("provider")
+        && a.get("priority") == b.get("priority")
+        && a.get("addedAt") == b.get("addedAt")
+        && a.get("isGuest") == b.get("isGuest")
+        && a.get("usageConfigKey") == b.get("usageConfigKey")
 }
 
 // 选路只消费所需字段；完整公开投影复用同一份按账号增量更新的缓存。

@@ -1,5 +1,6 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use chrono::{Datelike, Duration, Local, TimeZone};
@@ -239,18 +240,24 @@ pub fn window_for(condition: &Condition) -> Option<Window> {
     condition.window.clone().or_else(|| condition.source.as_ref()?.window.clone())
 }
 
-pub fn refresh(accounts: &[serde_json::Value]) { refresh_inner(accounts, true); }
+pub fn refresh<V: Borrow<serde_json::Value>>(accounts: &[V]) {
+    refresh_inner(accounts, true);
+}
 
 pub fn refresh_account(account: &serde_json::Value) {
     refresh_inner(std::slice::from_ref(account), false);
 }
 
-fn refresh_inner(accounts: &[serde_json::Value], replace: bool) {
+fn refresh_inner<V: Borrow<serde_json::Value>>(accounts: &[V], replace: bool) {
     let now = logging::now_ms();
     let mut queries = HashMap::new();
     let mut tracked_ids = HashSet::new();
-    let ids: Vec<&str> = accounts.iter().filter_map(|account| account.get("id").and_then(serde_json::Value::as_str)).collect();
+    let ids: Vec<&str> = accounts
+        .iter()
+        .filter_map(|account| account.borrow().get("id").and_then(serde_json::Value::as_str))
+        .collect();
     for account in accounts {
+        let account = account.borrow();
         let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else { continue };
         for group in super::groups::effective_groups(account) {
             for condition in group.conditions {
@@ -325,11 +332,85 @@ pub const KEY_LIMITER_EVENT_RETENTION_DAYS: &str = "limiterEventRetentionDays";
 const DEFAULT_PRUNE_RETENTION_DAYS: i64 = 14;
 const MIN_PRUNE_RETENTION_DAYS: i64 = 1;
 const MAX_PRUNE_RETENTION_DAYS: i64 = 365;
-const PRUNE_INTERVAL_MS: i64 = 3_600_000;
-const PRUNE_BATCH_SIZE: usize = 5_000;
-const PRUNE_MAX_BATCHES: usize = 40;
+/// 5 分钟小步快跑：单次持锁仅删 500 行、批次间让出 250ms 给线上请求写入，
+/// 每轮上限 5,000 行（60,000 行/小时），彻底消除整点连续删 20 万行导致的写锁饿死。
+const PRUNE_INTERVAL_MS: i64 = 300_000;
+const PRUNE_BATCH_SIZE: usize = 500;
+const PRUNE_MAX_BATCHES: usize = 10;
+const PRUNE_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 
 static LAST_PRUNE_MS: AtomicI64 = AtomicI64::new(0);
+static PRUNE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct PruneRunningGuard;
+impl Drop for PruneRunningGuard {
+    fn drop(&mut self) {
+        PRUNE_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// 仅提取后台清理所需的最小元数据，避免把数千账号 JSON 克隆进后台线程。
+#[derive(Debug, Clone)]
+pub(crate) struct PruneSnapshot {
+    min_window_ms: i64,
+    total_windows: Vec<(String, i64, i64)>,
+}
+
+impl PruneSnapshot {
+    fn from_accounts<V: Borrow<serde_json::Value>>(accounts: &[V]) -> Self {
+        let mut min_window_ms = 0i64;
+        let mut total_windows = Vec::new();
+        for account in accounts {
+            let account = account.borrow();
+            let id = account.get("id").and_then(serde_json::Value::as_str);
+            for group in super::groups::effective_groups(account) {
+                for condition in group.conditions {
+                    if !matches!(condition.metric, Metric::Tokens | Metric::Requests) {
+                        continue;
+                    }
+                    let Some(window) = window_for(&condition) else {
+                        continue;
+                    };
+                    let span_ms = match window.reset {
+                        Reset::Monthly => 35 * 86_400_000,
+                        Reset::Weekly => 10 * 86_400_000,
+                        Reset::Daily => 3 * 86_400_000,
+                        Reset::Rolling | Reset::Fixed => {
+                            window.seconds.max(0).saturating_mul(1000).saturating_add(86_400_000)
+                        }
+                        Reset::Total => {
+                            if let Some(account_id) = id {
+                                total_windows.push((
+                                    account_id.to_string(),
+                                    window.starts_at,
+                                    window.ends_at,
+                                ));
+                            }
+                            0
+                        }
+                    };
+                    if span_ms > min_window_ms {
+                        min_window_ms = span_ms;
+                    }
+                }
+            }
+        }
+        Self {
+            min_window_ms,
+            total_windows,
+        }
+    }
+
+    fn protected_total_accounts(&self, cutoff: i64, now: i64) -> HashSet<String> {
+        let mut protected = HashSet::new();
+        for (id, starts_at, ends_at) in &self.total_windows {
+            if *starts_at < cutoff && (*ends_at == 0 || *ends_at > now) {
+                protected.insert(id.clone());
+            }
+        }
+        protected
+    }
+}
 
 fn configured_retention_days(conn: &rusqlite::Connection) -> i64 {
     let raw: Option<String> = conn
@@ -356,67 +437,27 @@ fn configured_retention_days(conn: &rusqlite::Connection) -> i64 {
     }
 }
 
-fn min_required_window_ms(accounts: &[serde_json::Value]) -> i64 {
-    let mut required = 0i64;
-    for account in accounts {
-        for group in super::groups::effective_groups(account) {
-            for condition in group.conditions {
-                if !matches!(condition.metric, Metric::Tokens | Metric::Requests) {
-                    continue;
-                }
-                let Some(window) = window_for(&condition) else {
-                    continue;
-                };
-                let span_ms = match window.reset {
-                    Reset::Monthly => 35 * 86_400_000,
-                    Reset::Weekly => 10 * 86_400_000,
-                    Reset::Daily => 3 * 86_400_000,
-                    Reset::Rolling | Reset::Fixed => {
-                        window.seconds.max(0).saturating_mul(1000).saturating_add(86_400_000)
-                    }
-                    Reset::Total => 0,
-                };
-                if span_ms > required {
-                    required = span_ms;
-                }
-            }
-        }
-    }
-    required
-}
-
-fn protected_total_accounts(accounts: &[serde_json::Value], cutoff: i64, now: i64) -> HashSet<String> {
-    let mut protected = HashSet::new();
-    for account in accounts {
-        let Some(id) = account.get("id").and_then(serde_json::Value::as_str) else { continue };
-        for group in super::groups::effective_groups(account) {
-            for condition in group.conditions {
-                if !matches!(condition.metric, Metric::Tokens | Metric::Requests) { continue; }
-                let Some(window) = window_for(&condition) else { continue };
-                if window.reset == Reset::Total
-                    && window.starts_at < cutoff
-                    && (window.ends_at == 0 || window.ends_at > now)
-                {
-                    protected.insert(id.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    protected
-}
-
 pub(crate) fn prune_expired_in_conn(
     conn: &rusqlite::Connection,
     accounts: &[serde_json::Value],
     now: i64,
     batch_limit: usize,
 ) -> rusqlite::Result<usize> {
+    let snapshot = PruneSnapshot::from_accounts(accounts);
+    prune_expired_with_snapshot(conn, &snapshot, now, batch_limit)
+}
+
+pub(crate) fn prune_expired_with_snapshot(
+    conn: &rusqlite::Connection,
+    snapshot: &PruneSnapshot,
+    now: i64,
+    batch_limit: usize,
+) -> rusqlite::Result<usize> {
     let retention_ms = configured_retention_days(conn)
         .saturating_mul(86_400_000)
-        .max(min_required_window_ms(accounts));
+        .max(snapshot.min_window_ms);
     let cutoff = now.saturating_sub(retention_ms);
-    let protected = protected_total_accounts(accounts, cutoff, now);
+    let protected = snapshot.protected_total_accounts(cutoff, now);
     let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
     if protected.is_empty() {
         return conn.execute(
@@ -474,30 +515,78 @@ pub(crate) fn prune_expired_in_conn(
     Ok(total_deleted)
 }
 
-fn maybe_prune_expired(db: &Db, accounts: &[serde_json::Value], now: i64) {
-    let last = LAST_PRUNE_MS.load(Ordering::Acquire);
-    if last != 0 && now.saturating_sub(last) < PRUNE_INTERVAL_MS {
-        return;
-    }
-    if LAST_PRUNE_MS
-        .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    for _ in 0..PRUNE_MAX_BATCHES {
+fn run_paced_prune_batches(
+    db: &Db,
+    snapshot: &PruneSnapshot,
+    now: i64,
+    batch_size: usize,
+    max_batches: usize,
+    pause: std::time::Duration,
+    should_stop: impl Fn() -> bool,
+) -> usize {
+    let mut total_deleted = 0usize;
+    for batch in 0..max_batches {
+        if should_stop() {
+            break;
+        }
         let deleted = db
             .with_mut(|conn| -> rusqlite::Result<usize> {
                 let tx = conn.transaction()?;
-                let removed = prune_expired_in_conn(&tx, accounts, now, PRUNE_BATCH_SIZE)?;
+                let removed = prune_expired_with_snapshot(&tx, snapshot, now, batch_size)?;
                 tx.commit()?;
                 Ok(removed)
             })
             .and_then(Result::ok)
             .unwrap_or(0);
-        if deleted < PRUNE_BATCH_SIZE {
+        total_deleted += deleted;
+        if deleted < batch_size {
             break;
         }
+        if batch + 1 < max_batches && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+    }
+    total_deleted
+}
+
+fn maybe_prune_expired<V: Borrow<serde_json::Value>>(db: &Db, accounts: &[V], now: i64) {
+    if crate::server::standby::is_draining() || crate::server::standby::bg_delay_active() {
+        return;
+    }
+    let last = LAST_PRUNE_MS.load(Ordering::Acquire);
+    if last != 0 && now.saturating_sub(last) < PRUNE_INTERVAL_MS {
+        return;
+    }
+    if PRUNE_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let rechecked = LAST_PRUNE_MS.load(Ordering::Acquire);
+    if rechecked != 0 && now.saturating_sub(rechecked) < PRUNE_INTERVAL_MS {
+        PRUNE_RUNNING.store(false, Ordering::Release);
+        return;
+    }
+    LAST_PRUNE_MS.store(now, Ordering::Release);
+    let snapshot = PruneSnapshot::from_accounts(accounts);
+    let db = db.clone();
+    let spawned = std::thread::Builder::new()
+        .name("limiter-prune".to_string())
+        .spawn(move || {
+            let _guard = PruneRunningGuard;
+            run_paced_prune_batches(
+                &db,
+                &snapshot,
+                now,
+                PRUNE_BATCH_SIZE,
+                PRUNE_MAX_BATCHES,
+                PRUNE_BATCH_PAUSE,
+                crate::server::standby::is_draining,
+            );
+        });
+    if spawned.is_err() {
+        PRUNE_RUNNING.store(false, Ordering::Release);
     }
 }
 

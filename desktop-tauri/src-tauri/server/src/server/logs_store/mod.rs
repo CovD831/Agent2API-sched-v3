@@ -88,14 +88,21 @@ fn cache_epoch() -> u64 {
     CACHE_EPOCH.load(Ordering::Relaxed)
 }
 
-fn should_trim_now() -> bool {
-    let count = APPENDS_SINCE_TRIM.fetch_add(1, Ordering::Relaxed) + 1;
+fn should_trim_after(added: usize) -> bool {
+    if added == 0 {
+        return false;
+    }
+    let count = APPENDS_SINCE_TRIM.fetch_add(added as u64, Ordering::Relaxed) + added as u64;
     if count >= MAINTENANCE_EVERY {
         APPENDS_SINCE_TRIM.store(0, Ordering::Relaxed);
         true
     } else {
         false
     }
+}
+
+fn should_trim_now() -> bool {
+    should_trim_after(1)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -403,6 +410,75 @@ impl LogStore {
         result
     }
 
+    /// 批量原子入库（单事务 + 单次 `logsNextId` 更新 + 单次缓存失效）。
+    /// 供异步日志写线程合并高频日志，显著降低 SQLite 写锁争抢与 WAL 刷盘次数。
+    pub fn append_batch(&self, entries: &[OwnedLogEntry]) -> usize {
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let message = clamp_message(&squeeze_whitespace(&entry.message));
+            if message.is_empty() {
+                continue;
+            }
+            prepared.push((
+                entry.ts,
+                normalize_level(&entry.level),
+                normalize_category(&entry.category),
+                message,
+                normalize_data(entry.data.as_ref()),
+            ));
+        }
+        if prepared.is_empty() {
+            return 0;
+        }
+        let guard = self.guard();
+        let cutoff = self.retention_cutoff_ms();
+        let debug_cutoff = self.debug_cutoff_ms();
+        let trim_now = should_trim_after(prepared.len());
+        let written = self
+            .with_conn_mut(&guard, |conn| {
+                let tx = conn.transaction()?;
+                let start_id = sql::allocate_next_id_range(&tx, prepared.len() as u64)?;
+                let mut records = Vec::with_capacity(prepared.len());
+                let mut touched_levels: Vec<String> = Vec::new();
+                for (offset, (ts, level, category, message, data)) in
+                    prepared.into_iter().enumerate()
+                {
+                    if !touched_levels.iter().any(|existing| existing == &level) {
+                        touched_levels.push(level.clone());
+                    }
+                    records.push(presentation::prepare(LogEntry {
+                        id: start_id + offset as u64,
+                        ts,
+                        level,
+                        category,
+                        message,
+                        data,
+                    }));
+                }
+                sql::insert_many(&tx, &records)?;
+                if trim_now {
+                    let keep_id = records.last().map(|r| r.id);
+                    sql::delete_expired(&tx, cutoff, keep_id)?;
+                    sql::delete_expired_debug(&tx, debug_cutoff, keep_id)?;
+                    let capacity = retention_capacity();
+                    for level in &touched_levels {
+                        sql::trim_level_capacity(&tx, level, capacity)?;
+                    }
+                    sql::trim_total_capacity(&tx, capacity)?;
+                }
+                tx.commit()?;
+                Ok(records.len())
+            })
+            .unwrap_or(0);
+        if written > 0 {
+            bump_cache_epoch();
+        }
+        written
+    }
+
     pub fn query(&self, query: &Query) -> QueryResult {
         let key = format!("{query:?}");
         if let Some(cached) = self.cached_query(&key) {
@@ -661,6 +737,15 @@ pub struct NewEntry<'a> {
     pub ts: Option<i64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct OwnedLogEntry {
+    pub level: String,
+    pub category: String,
+    pub message: String,
+    pub data: Option<Value>,
+    pub ts: i64,
+}
+
 #[cfg(test)]
 mod tests {
     //! `DELETE /api/logs` 的护栏判据（[`Query::has_filters`]）。
@@ -730,5 +815,66 @@ mod tests {
     #[test]
     fn clear_guard_level_info_is_a_filter() {
         assert!(query_with_level("info").has_filters());
+    }
+
+    #[test]
+    fn append_batch_allocates_contiguous_ids_and_interoperates_with_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("logs-batch.db")).unwrap();
+        let store = LogStore::with_db(Some(db), || 30);
+
+        let first = store
+            .append(NewEntry {
+                level: "info",
+                category: "server",
+                message: "first entry",
+                data: None,
+                ts: Some(1_000),
+            })
+            .unwrap();
+        assert_eq!(first.id, 1);
+
+        let written = store.append_batch(&[
+            OwnedLogEntry {
+                level: "info".into(),
+                category: "upstream".into(),
+                message: "batch one".into(),
+                data: Some(serde_json::json!({"seq": 1})),
+                ts: 2_000,
+            },
+            OwnedLogEntry {
+                level: "warn".into(),
+                category: "account".into(),
+                message: "   ".into(),
+                data: None,
+                ts: 2_500,
+            },
+            OwnedLogEntry {
+                level: "error".into(),
+                category: "upstream".into(),
+                message: "batch two".into(),
+                data: None,
+                ts: 3_000,
+            },
+        ]);
+        assert_eq!(written, 2);
+
+        let fourth = store
+            .append(NewEntry {
+                level: "info",
+                category: "server",
+                message: "after batch",
+                data: None,
+                ts: Some(4_000),
+            })
+            .unwrap();
+        assert_eq!(fourth.id, 4);
+
+        let result = store.query(&Query {
+            limit: Some(10),
+            ..Default::default()
+        });
+        let ids: Vec<u64> = result.entries.iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec![4, 3, 2, 1]);
     }
 }

@@ -803,17 +803,17 @@ impl SleepShiftController {
 
     /// Sleeping account IDs eligible for background-task silence (`usage_query` / `auto_checkin` makeup).
     /// Respects `alignBackgroundTasks` (default `true`).
-    pub fn sleeping_account_ids_for_background(
+    pub fn sleeping_account_ids_for_background<V: std::borrow::Borrow<Value>>(
         &self,
-        accounts: &[Value],
+        accounts: &[V],
         now_ms: i64,
     ) -> HashSet<String> {
         self.sleeping_account_ids_filtered(accounts, now_ms, true)
     }
 
-    fn sleeping_account_ids_filtered(
+    fn sleeping_account_ids_filtered<V: std::borrow::Borrow<Value>>(
         &self,
-        accounts: &[Value],
+        accounts: &[V],
         now_ms: i64,
         require_background_align: bool,
     ) -> HashSet<String> {
@@ -823,6 +823,7 @@ impl SleepShiftController {
         }
         let mut by_provider: HashMap<&str, Vec<&str>> = HashMap::new();
         for account in accounts {
+            let account = account.borrow();
             let provider = routing::provider_of(account);
             let Some(rule) = cfg.rule_for(provider) else {
                 continue;

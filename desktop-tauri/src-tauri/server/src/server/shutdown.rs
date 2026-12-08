@@ -329,9 +329,11 @@ impl Shared {
                 return;
             }
             let block = tokio::task::spawn_blocking(move || {
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stats.flush()))
-                        .map_err(|_| "统计收尾发生异常，完成状态未确认".to_string());
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::server::logging::flush_store();
+                    stats.flush();
+                }))
+                .map_err(|_| "统计收尾发生异常，完成状态未确认".to_string());
                 let confirmed = result.is_ok();
                 guard.complete(result, confirmed);
             });

@@ -584,10 +584,10 @@ pub fn token_facts() -> HashMap<(String, i64), TokenFact> {
 
 /// 启用中的 Token 规则的**去重窗口种类**集合（全量刷新按它跑 —— 固定周期同
 /// 周期 / 全部自然日规则共享一次聚合查询；自然日的种类键是 0）。
-pub fn enabled_token_kinds(accounts: &[Value]) -> Vec<i64> {
+pub fn enabled_token_kinds<V: std::borrow::Borrow<Value>>(accounts: &[V]) -> Vec<i64> {
     let mut kinds: Vec<i64> = accounts
         .iter()
-        .flat_map(effective_rules)
+        .flat_map(|account| effective_rules(account.borrow()))
         .filter(|rule| rule.kind == LimiterKind::Token && rule.enabled)
         .map(|rule| rule_kind(&rule))
         .collect();

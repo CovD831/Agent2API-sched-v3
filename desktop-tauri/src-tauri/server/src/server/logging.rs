@@ -16,17 +16,35 @@
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{TimeZone, Utc};
 use serde_json::Value;
 
 use crate::server::db::Db;
-use crate::server::logs_store::{category_for_tag, LogEntry, LogStore, NewEntry};
+use crate::server::logs_store::{category_for_tag, LogEntry, LogStore, OwnedLogEntry};
 
 /// 进程内唯一的日志库实例。启动时由 `init_store` 装入。
 static STORE: OnceLock<LogStore> = OnceLock::new();
+
+/// 异步日志批量写通道：请求/后台线程只做非阻塞 `try_send`，
+/// 由独立 OS 线程（`logs-db-writer`）合并成单事务批量落库，绝不阻塞 Tokio 线程池。
+static LOG_TX: OnceLock<SyncSender<WriterMsg>> = OnceLock::new();
+static DROPPED_LOGS: AtomicU64 = AtomicU64::new(0);
+static LAST_DROP_WARN_MS: AtomicI64 = AtomicI64::new(0);
+
+const LOG_QUEUE_CAPACITY: usize = 2048;
+const LOG_BATCH_SIZE: usize = 64;
+const LOG_BATCH_WINDOW: Duration = Duration::from_millis(25);
+const LOG_DROP_WARN_INTERVAL_MS: i64 = 30_000;
+
+enum WriterMsg {
+    Entry(OwnedLogEntry),
+    Flush(SyncSender<()>),
+}
 
 /// 是否需要把 debug 级别也上报入库（对应 Node 版 `opts.verbose`）
 static VERBOSE: OnceLock<bool> = OnceLock::new();
@@ -90,12 +108,110 @@ pub fn init_store(db: Option<Db>, verbose: bool) -> bool {
     if STORE.get().is_some() {
         return false;
     }
+    let has_db = db.is_some();
     let store = LogStore::with_db(db, || {
         crate::server::config::retention_settings().log_days
     });
     store.prune();
-    let _ = STORE.set(store);
+    if STORE.set(store).is_err() {
+        return false;
+    }
+    if has_db {
+        if let Some(store_ref) = STORE.get() {
+            start_writer_thread(store_ref);
+        }
+    }
     true
+}
+
+fn start_writer_thread(store: &'static LogStore) {
+    let (tx, rx) = mpsc::sync_channel::<WriterMsg>(LOG_QUEUE_CAPACITY);
+    let spawned = std::thread::Builder::new()
+        .name("logs-db-writer".to_string())
+        .spawn(move || run_writer_loop(rx, |batch| {
+            store.append_batch(batch);
+        }));
+    match spawned {
+        Ok(_) => {
+            let _ = LOG_TX.set(tx);
+        }
+        Err(error) => {
+            console_line("[Logs]", &format!("⚠️ 异步日志写线程启动失败，将仅输出控制台: {error}"));
+        }
+    }
+}
+
+fn run_writer_loop(rx: mpsc::Receiver<WriterMsg>, mut write_batch: impl FnMut(&[OwnedLogEntry])) {
+    let mut batch: Vec<OwnedLogEntry> = Vec::with_capacity(LOG_BATCH_SIZE);
+    let mut flushes: Vec<SyncSender<()>> = Vec::new();
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WriterMsg::Entry(entry) => {
+                batch.push(entry);
+                let deadline = Instant::now() + LOG_BATCH_WINDOW;
+                while batch.len() < LOG_BATCH_SIZE {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    match rx.recv_timeout(remaining) {
+                        Ok(WriterMsg::Entry(next)) => batch.push(next),
+                        Ok(WriterMsg::Flush(ack)) => {
+                            flushes.push(ack);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            WriterMsg::Flush(ack) => {
+                flushes.push(ack);
+            }
+        }
+        if !batch.is_empty() {
+            write_batch(&batch);
+            batch.clear();
+        }
+        for ack in flushes.drain(..) {
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn enqueue_entry(entry: OwnedLogEntry) {
+    let Some(tx) = LOG_TX.get() else {
+        return;
+    };
+    match tx.try_send(WriterMsg::Entry(entry)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            let dropped = DROPPED_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = now_ms();
+            let last = LAST_DROP_WARN_MS.load(Ordering::Acquire);
+            if (last == 0 || now.saturating_sub(last) >= LOG_DROP_WARN_INTERVAL_MS)
+                && LAST_DROP_WARN_MS
+                    .compare_exchange(last, now, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                console_line(
+                    "[Logs]",
+                    &format!("⚠️ 运行日志异步队列已满，累计丢弃 {dropped} 条待入库日志（控制台输出不受影响）"),
+                );
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+/// 排空异步日志队列，确保进程优雅退出或检查点前已入队日志落盘。
+pub fn flush_store() {
+    let Some(tx) = LOG_TX.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+    }
 }
 
 /// 取全局日志库；未初始化时返回 None（此时只有控制台通道）
@@ -229,21 +345,17 @@ pub fn console_line(tag: &str, text: &str) {
 pub fn log(tag: &str, text: &str) {
     console_line(tag, text);
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || LOG_TX.get().is_none() {
         return;
     }
-    let Some(store) = store() else {
-        return;
-    };
     // 与 Node 版一致：message 为「标签 + 文案」，前端列表里能直接看到来源
-    let message = format!("{tag} {trimmed}");
-    crate::server::core::blocking::in_place(|| store.append(NewEntry {
-        level: infer_level(tag, trimmed),
-        category: category_of(tag),
-        message: &message,
+    enqueue_entry(OwnedLogEntry {
+        level: infer_level(tag, trimmed).to_string(),
+        category: category_of(tag).to_string(),
+        message: format!("{tag} {trimmed}"),
         data: None,
-        ts: None,
-    }));
+        ts: now_ms(),
+    });
 }
 
 /// 显式指定级别的日志，其余行为与 `log()` 完全一致。
@@ -258,20 +370,16 @@ pub fn log_with_level(tag: &str, text: &str, level: &str) {
         return;
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || LOG_TX.get().is_none() {
         return;
     }
-    let Some(store) = store() else {
-        return;
-    };
-    let message = format!("{tag} {trimmed}");
-    crate::server::core::blocking::in_place(|| store.append(NewEntry {
-        level,
-        category: category_of(tag),
-        message: &message,
+    enqueue_entry(OwnedLogEntry {
+        level: level.to_string(),
+        category: category_of(tag).to_string(),
+        message: format!("{tag} {trimmed}"),
         data: None,
-        ts: None,
-    }));
+        ts: now_ms(),
+    });
 }
 
 /// 调试日志：只有开关打开时才入库（对应 Node 版 verbose()）。
@@ -282,20 +390,16 @@ pub fn verbose(tag: &str, text: &str) {
         return;
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || LOG_TX.get().is_none() {
         return;
     }
-    let Some(store) = store() else {
-        return;
-    };
-    let message = format!("{tag} {trimmed}");
-    crate::server::core::blocking::in_place(|| store.append(NewEntry {
-        level: "debug",
-        category: category_of(tag),
-        message: &message,
+    enqueue_entry(OwnedLogEntry {
+        level: "debug".to_string(),
+        category: category_of(tag).to_string(),
+        message: format!("{tag} {trimmed}"),
         data: None,
-        ts: None,
-    }));
+        ts: now_ms(),
+    });
 }
 
 /// 结构化事件上报（对应 Node 版 logEvent）。
@@ -303,8 +407,7 @@ pub fn verbose(tag: &str, text: &str) {
 /// 429 自动切换这类需要带字段的事件走这里，桌面端日志页能按 category/data
 /// 精确展示与筛选（logs-panel.js 读 `data.from` / `data.to` / `data.resetAtText`）。
 ///
-/// `message` 为空时返回 None 且不落库。控制台不重复打印 —— 这类事件
-/// 调用方通常已经用 `log()` 打过一行可读文案了。
+/// 异步批量入库，绝不阻塞调用线程；返回 `None`（所有调用方均不消费返回值）。
 pub fn log_event(
     level: &str,
     category: &str,
@@ -314,14 +417,17 @@ pub fn log_event(
     if matches!(level, "debug" | "verbose" | "trace") && !is_verbose() {
         return None;
     }
-    let store = store()?;
-    crate::server::core::blocking::in_place(|| store.append(NewEntry {
-        level,
-        category,
-        message,
-        data: data.as_ref(),
-        ts: None,
-    }))
+    if message.trim().is_empty() || LOG_TX.get().is_none() {
+        return None;
+    }
+    enqueue_entry(OwnedLogEntry {
+        level: level.to_string(),
+        category: category.to_string(),
+        message: message.to_string(),
+        data,
+        ts: now_ms(),
+    });
+    None
 }
 
 /// 供路由层读取日志库（查询/统计/清空）。未初始化时返回 None，
@@ -372,6 +478,44 @@ mod tests {
             infer_level("[Checkin]", "定时签到完成: 2/2 个账号成功领取"),
             "info"
         );
+    }
+
+    #[test]
+    fn async_writer_loop_coalesces_entries_and_honors_flush() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use super::{run_writer_loop, OwnedLogEntry, WriterMsg};
+
+        let (tx, rx) = mpsc::sync_channel::<WriterMsg>(16);
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let batches_clone = batches.clone();
+        let worker = std::thread::spawn(move || {
+            run_writer_loop(rx, |batch| {
+                batches_clone
+                    .lock()
+                    .unwrap()
+                    .push(batch.iter().map(|e| e.message.clone()).collect());
+            });
+        });
+
+        for i in 0..5 {
+            tx.send(WriterMsg::Entry(OwnedLogEntry {
+                level: "info".into(),
+                category: "server".into(),
+                message: format!("msg-{i}"),
+                data: None,
+                ts: 1000 + i,
+            }))
+            .unwrap();
+        }
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        tx.send(WriterMsg::Flush(ack_tx)).unwrap();
+        ack_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+
+        let recorded = batches.lock().unwrap();
+        let flattened: Vec<String> = recorded.iter().flatten().cloned().collect();
+        assert_eq!(flattened, vec!["msg-0", "msg-1", "msg-2", "msg-3", "msg-4"]);
     }
 }
 

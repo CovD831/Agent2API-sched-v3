@@ -231,7 +231,29 @@ pub(super) fn insert(conn: &Connection, entry: &LogEntry) -> rusqlite::Result<()
     Ok(())
 }
 
+pub(super) fn insert_many(conn: &Connection, entries: &[LogEntry]) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO logs (id, ts, level, category, message, data) VALUES (?, ?, ?, ?, ?, ?)",
+    )?;
+    for entry in entries {
+        stmt.execute(params![
+            entry.id as i64,
+            entry.ts,
+            entry.level,
+            entry.category,
+            entry.message,
+            entry.data.as_ref().map(|value| value.to_string())
+        ])?;
+    }
+    Ok(())
+}
+
 pub(super) fn allocate_next_id(conn: &Connection) -> rusqlite::Result<u64> {
+    allocate_next_id_range(conn, 1)
+}
+
+pub(super) fn allocate_next_id_range(conn: &Connection, count: u64) -> rusqlite::Result<u64> {
+    let count = count.max(1);
     let stored: Option<String> = conn
         .query_row(
             "SELECT value FROM kv WHERE key = ?1",
@@ -244,7 +266,7 @@ pub(super) fn allocate_next_id(conn: &Connection) -> rusqlite::Result<u64> {
         .map(str::trim)
         .and_then(|text| text.parse::<u64>().ok());
     let next = stored.unwrap_or(1).max(max_id(conn)? + 1).max(1);
-    set_next_id(conn, next + 1)?;
+    set_next_id(conn, next.saturating_add(count))?;
     Ok(next)
 }
 

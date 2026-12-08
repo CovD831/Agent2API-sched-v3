@@ -100,11 +100,11 @@ fn account_snapshot(account: &Value) -> Option<(String, AccountSnapshot)> {
 }
 
 pub fn accounts(store: &AccountStore) -> HashMap<String, AccountSnapshot> {
-    store.list_accounts()["accounts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(account_snapshot)
+    store
+        .routing_snapshot_fresh()
+        .public_accounts
+        .iter()
+        .filter_map(|account| account_snapshot(account.as_ref()))
         .collect()
 }
 

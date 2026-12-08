@@ -379,9 +379,9 @@ impl GovernanceEngine {
             .sleeping_account_ids_for_accounts(accounts, now_ms)
     }
 
-    pub fn sleeping_account_ids_for_background(
+    pub fn sleeping_account_ids_for_background<V: std::borrow::Borrow<Value>>(
         &self,
-        accounts: &[Value],
+        accounts: &[V],
         now_ms: i64,
     ) -> HashSet<String> {
         self.sleep_shift
