@@ -248,7 +248,13 @@ pub(crate) fn is_dead_account_error(status: i32, msg: &str) -> bool {
 
 /// Whether the latest `account_usage_records` entry proves this account's credentials are dead.
 pub(crate) fn record_is_dead(rec: &UsageRecord) -> bool {
-    if rec.code.as_deref() == Some("officeace_refresh_uncertain") {
+    // `officeace_refresh_uncertain`: web OAuth refresh unconfirmed, model Basic creds remain usable.
+    // `raccoon_iam_relogin`: IAM usage-query login expired, chat token can still serve until chat 401
+    // triggers `needsRelogin` / scheduler quarantine.
+    if matches!(
+        rec.code.as_deref(),
+        Some("officeace_refresh_uncertain" | "raccoon_iam_relogin")
+    ) {
         return false;
     }
     if rec
@@ -789,7 +795,7 @@ pub(crate) fn reload_facts() {
 mod tests {
     use std::sync::Arc;
     use serde_json::json;
-    use super::{cache, mark_attempt_in, write_result_in, UsageOutcome};
+    use super::{cache, mark_attempt_in, record_is_dead, write_result_in, UsageOutcome, UsageRecord};
     use crate::server::db::Db;
 
     #[test]
@@ -902,6 +908,43 @@ mod tests {
 
         let snap5 = cache.snapshot_with(&db);
         assert_eq!(snap5["acc-2"].remaining, Some(12.0));
+    }
+
+    #[test]
+    fn record_is_dead_exempts_iam_usage_only_errors_with_live_chat_creds() {
+        let mk = |code: Option<&str>, error: Option<&str>| UsageRecord {
+            usage: None,
+            error: error.map(str::to_string),
+            diagnostics: None,
+            code: code.map(str::to_string),
+            remaining: Some(120.0),
+            unlimited: false,
+            last_success_at: 0,
+            last_attempt_at: 0,
+            query_config: String::new(),
+            query_request_id: String::new(),
+        };
+
+        let rac_iam = mk(
+            Some("raccoon_iam_relogin"),
+            Some("小浣熊 IAM 登录态无效或已过期，请重新网页登录；自动续期也失败：小浣熊 IAM 登录方式不支持 Token 续期；当前凭证有效时仍可使用，更新凭证请重新登录。"),
+        );
+        assert!(!record_is_dead(&rac_iam));
+
+        let oa_uncertain = mk(
+            Some("officeace_refresh_uncertain"),
+            Some("上游返回 401：请重新登录"),
+        );
+        assert!(!record_is_dead(&oa_uncertain));
+
+        let rac_chat_dead = mk(
+            Some("internal"),
+            Some("上游返回 401：authorization_verify_error"),
+        );
+        assert!(record_is_dead(&rac_chat_dead));
+
+        let ca_expired = mk(Some("codearts_access_expired"), Some("临时凭据已到期"));
+        assert!(record_is_dead(&ca_expired));
     }
 }
 

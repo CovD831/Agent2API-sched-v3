@@ -405,7 +405,7 @@ pub fn spawn_sweeper(store: AccountStore) {
 fn is_persistent_usage_error(rec: &usage_records::UsageRecord) -> bool {
     if matches!(
         rec.code.as_deref(),
-        Some("codearts_access_expired" | "officeace_refresh_uncertain")
+        Some("codearts_access_expired" | "officeace_refresh_uncertain" | "raccoon_iam_relogin")
     ) {
         return true;
     }
