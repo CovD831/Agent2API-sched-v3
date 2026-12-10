@@ -60,7 +60,20 @@ fn manifest(provider: &str) -> Vec<Value> {
 }
 
 pub fn catalog_model(provider: &str, model: &str) -> Option<Value> {
-    manifest(provider).into_iter().find(|item| model_id(item).eq_ignore_ascii_case(model))
+    if let Some(owner) = custom_providers::get(provider) {
+        let mut item = owner
+            .get("models")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|item| model_id(item).eq_ignore_ascii_case(model))?
+            .clone();
+        super::model_meta::apply(&mut item);
+        let overrides = capability::normalize_object(item.get("capabilities"));
+        capability::apply_overrides(&mut item, &overrides);
+        Some(item)
+    } else {
+        providers::catalog::manifest_model_for_provider(provider, model)
+    }
 }
 
 pub fn choices(store: &AccountStore) -> Vec<Value> {

@@ -155,6 +155,11 @@ pub(super) fn prepare(
         provider,
         &actual_model,
     );
+    crate::server::core::compact_routing::parameters::clamp_reasoning_value(
+        &mut body,
+        provider,
+        &actual_model,
+    );
     super::payload::normalize_kimi_k3_temperature_value(&mut body, requested, &actual_model);
     super::payload::SendBody {
         body: std::borrow::Cow::Owned(body),

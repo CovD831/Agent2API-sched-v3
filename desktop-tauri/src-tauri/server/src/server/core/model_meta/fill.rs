@@ -48,9 +48,16 @@ const TOKEN_BRIDGE: [(&str, fn(&Record) -> Option<u64>); 2] = [
 
 /// 各家声明「本模型认识哪些档位」用的键名（按优先级：出口键名在前）。
 ///
-/// 前一个是出口键本身（ZCode 直接用它），后两个是两家的内部键名 —— 归一了
-/// 出口就统一了，但**不删原键**：那两家转发时仍按自己的键读（理由见模块头）。
-const LEVEL_KEYS: [&str; 3] = ["reasoningLevels", "reasoningEfforts", "efforts"];
+/// 前一个是出口键本身（ZCode / 内置订阅直接用它），其余兼容 WASM 插件
+/// （`reasoningEffortLevels`，如 Loomy）与既有内部/兼容键名 —— 归一了
+/// 出口就统一了，但**不删原键**：转发侧与插件仍可按原键读（理由见模块头）。
+const LEVEL_KEYS: [&str; 5] = [
+    "reasoningLevels",
+    "reasoningEffortLevels",
+    "reasoningEfforts",
+    "reasoning_efforts",
+    "efforts",
+];
 
 /// 把 models.dev 的值补进这条清单项（原地；上游已声明的键不动）。
 ///
@@ -193,4 +200,40 @@ pub fn mark_user(item: &mut Value, keys: &[String]) {
         sources.insert(key.clone(), json!("user"));
     }
     object.insert("capSources".to_string(), Value::Object(sources));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_preserves_wasm_reasoning_effort_levels_over_modelsdev_fallback() {
+        // Loomy 目录声明 GLM-5.3-Flash 仅支持 [low, medium, high]，不能被 models.dev 的 [low, high, max] 覆盖。
+        let mut glm = json!({
+            "id": "GLM-5.3-Flash",
+            "reasoningEffortLevels": ["low", "medium", "high"],
+            "supportsReasoning": true
+        });
+        apply(&mut glm);
+        assert_eq!(glm["reasoningLevels"], json!(["low", "medium", "high"]));
+        assert_eq!(glm["reasoningSource"], json!("upstream"));
+
+        // models.dev 未收录的日期后缀模型同样保留插件声明。
+        let mut ds = json!({
+            "id": "deepseek-v4.1-flash-1017",
+            "reasoningEffortLevels": ["low", "medium", "high"],
+            "supportsReasoning": true
+        });
+        apply(&mut ds);
+        assert_eq!(ds["reasoningLevels"], json!(["low", "medium", "high"]));
+        assert_eq!(ds["reasoningSource"], json!("upstream"));
+
+        // 未声明上游档位时仍回退到 models.dev 并标明来源为 modelsdev。
+        let mut undeclared = json!({
+            "id": "glm-5.3-flash"
+        });
+        apply(&mut undeclared);
+        assert_eq!(undeclared["reasoningLevels"], json!(["low", "high", "max"]));
+        assert_eq!(undeclared["reasoningSource"], json!("modelsdev"));
+    }
 }

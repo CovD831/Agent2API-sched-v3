@@ -44,6 +44,15 @@ pub(crate) fn manifest_for_provider(provider: &str) -> Vec<Value> {
     (*index::current().manifest_for(provider)).clone()
 }
 
+/// 按 provider + model 定位单条已归一清单项，避免热路径克隆整张提供商清单。
+pub(crate) fn manifest_model_for_provider(provider: &str, model: &str) -> Option<Value> {
+    index::current()
+        .manifest_for(provider)
+        .iter()
+        .find(|item| model_id(item).eq_ignore_ascii_case(model))
+        .cloned()
+}
+
 pub(crate) fn provider_model_is_image(provider: &str, requested: &str) -> bool {
     index::current().provider_model_is_image(provider, requested)
 }

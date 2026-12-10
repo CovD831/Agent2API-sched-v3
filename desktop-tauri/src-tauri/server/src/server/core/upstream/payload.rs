@@ -380,6 +380,23 @@ pub(super) async fn send_body<'a>(
     // 未注入时读取原有客户端参数；绑定成功时以覆盖后的等级为准。
     let mut upstream_reasoning = injected.or_else(|| outbound_reasoning_of(provider_id, &body));
     normalize_modelarts_glm_reasoning(&mut body, provider_id, &wire.model, &mut upstream_reasoning);
+    if let Some(outcome) = crate::server::core::compact_routing::parameters::clamp_reasoning(
+        &mut body,
+        provider_id,
+        &wire.model,
+    ) {
+        logging::verbose(
+            "[Upstream]",
+            &format!(
+                "provider={provider_id} model={} 思考档位按上游目录收口：{} → {}",
+                wire.model,
+                outcome.original,
+                outcome.clamped.as_deref().unwrap_or("<removed>"),
+            ),
+        );
+        upstream_reasoning =
+            outbound_reasoning_of(provider_id, body.as_ref()).or(outcome.clamped);
+    }
     normalize_kimi_k3_temperature(&mut body, &requested, &wire.model);
     ctx.telemetry.note_upstream_reasoning(upstream_reasoning.clone());
     SendBody { body, wire_model: wire.model, wire_reasoning: upstream_reasoning }
@@ -869,5 +886,32 @@ mod tests {
         normalize_kimi_k3_temperature(&mut body_ds, "deepseek-v4.1-flash", "deepseek-v4.1-flash");
         assert!(matches!(body_ds, Cow::Borrowed(_)));
         assert_eq!(body_ds["temperature"], json!(0.7));
+    }
+
+    #[test]
+    fn modelarts_glm_normalization_precedes_catalog_clamp_without_downgrading_medium_or_xhigh() {
+        let modelarts_levels: Vec<String> = ["low", "high", "max"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        for (raw_effort, expected) in [("medium", "high"), ("xhigh", "max"), ("none", "low")] {
+            let orig = json!({ "model": "glm-5.3-flash", "reasoning_effort": raw_effort });
+            let mut body = Cow::Borrowed(&orig);
+            let mut upstream = Some(raw_effort.to_string());
+            super::normalize_modelarts_glm_reasoning(
+                &mut body,
+                "officeace",
+                "glm-5.3-flash",
+                &mut upstream,
+            );
+            let clamped = crate::server::core::compact_routing::parameters::clamp_reasoning_with_levels(
+                &mut body,
+                &modelarts_levels,
+            );
+            assert_eq!(clamped, None);
+            assert_eq!(body["reasoning_effort"], json!(expected));
+            assert_eq!(upstream.as_deref(), Some(expected));
+        }
     }
 }
