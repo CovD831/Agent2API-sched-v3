@@ -77,6 +77,7 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
         || matches!(kind, ErrorKind::BadRequest | ErrorKind::Content)
         || local && status == 501 && !account_model && !account_permissions_unknown && !matches!(code.as_str(), "unsupported" | "no_method" | "not_implemented"
             | "route_not_supported" | "subscription_sharing_route_not_supported" | "subscription_sharing_unsupported_capability");
+    let exception = settings.overrides.iter().any(|item| item.id == rule.id);
     let mut action = if hard_stop { ErrorAction::ReturnError } else { rule.action };
     if concurrent_limit {
         scope = CooldownScope::Account;
@@ -86,7 +87,7 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     } else if account_model {
         scope = CooldownScope::Model;
         if action == ErrorAction::SwitchProvider { action = ErrorAction::SwitchAccount; }
-    } else if payload_too_large && !hard_stop {
+    } else if payload_too_large && !hard_stop && !exception {
         scope = CooldownScope::Provider;
         action = ErrorAction::SwitchProvider;
         rule.cooldown = CooldownMode::None;
@@ -112,7 +113,6 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     if concurrent_limit && reset_at.is_none() {
         reset_at = now.checked_add(60_000);
     }
-    let exception = settings.overrides.iter().any(|item| item.id == rule.id);
     ErrorDecision { rule, kind, action, scope, reset_at, hard_stop, exception, model: model.to_string(),
         interval_ms: settings.interval_seconds.saturating_mul(1000), floor_ms: if matches!(kind, ErrorKind::RateLimit | ErrorKind::Quota) {
             settings.cooldown_floor_seconds.saturating_mul(1000)
@@ -399,6 +399,37 @@ mod tests {
         assert_eq!(d_plugin.action, ErrorAction::SwitchProvider);
         assert_eq!(d_plugin.scope, CooldownScope::Provider);
         assert!(!d_plugin.cooldown());
+
+        // Explicit override in routingErrorPolicy.overrides must be respected even for 413 payload_too_large.
+        let mut custom = ErrorPolicySnapshot::default();
+        custom.settings.overrides.push(crate::server::config::error_policy::ErrorRule {
+            id: "officeace-413-return-error".to_string(),
+            name: "果办 413 直接返回不甩给 Wasm".to_string(),
+            enabled: true,
+            kind: ErrorKind::Unsupported,
+            provider: "officeace".to_string(),
+            model: String::new(),
+            statuses: vec![413],
+            code: String::new(),
+            action: ErrorAction::ReturnError,
+            cooldown: CooldownMode::None,
+            scope: CooldownScope::Provider,
+            fallback_seconds: 60,
+            exponential: false,
+            fallback_cap_seconds: 300,
+        });
+        let d_override = decide_with(
+            &custom,
+            "officeace",
+            "deepseek-v4.1-flash",
+            &class_413,
+            413,
+            &body_413,
+            false,
+            false,
+        );
+        assert!(d_override.exception);
+        assert_eq!(d_override.action, ErrorAction::ReturnError);
     }
 
     #[test]

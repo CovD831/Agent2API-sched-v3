@@ -125,13 +125,25 @@ fn database() -> Option<&'static Db> {
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRecord> {
     let usage_text: Option<String> = row.get("usage")?;
     let diagnostics_text: Option<String> = row.get("diagnostics")?;
+    let usage: Option<Value> = usage_text.and_then(|text| serde_json::from_str(&text).ok());
+    let mut remaining: Option<f64> = row.get("remaining")?;
+    let mut unlimited = row.get::<_, i64>("unlimited").unwrap_or(0) != 0;
+    if remaining.is_none() && !unlimited {
+        if let Some(usage_val) = usage.as_ref() {
+            let (extracted, ext_unlimited) = extract_remaining(usage_val);
+            if extracted.is_some() || ext_unlimited {
+                remaining = extracted;
+                unlimited = ext_unlimited;
+            }
+        }
+    }
     Ok(UsageRecord {
-        usage: usage_text.and_then(|text| serde_json::from_str(&text).ok()),
+        usage,
         error: row.get("error")?,
         diagnostics: diagnostics_text.and_then(|text| serde_json::from_str(&text).ok()),
         code: row.get("code")?,
-        remaining: row.get::<_, Option<f64>>("remaining")?,
-        unlimited: row.get::<_, i64>("unlimited").unwrap_or(0) != 0,
+        remaining,
+        unlimited,
         last_success_at: row.get("last_success_at").unwrap_or(0),
         last_attempt_at: row.get("last_attempt_at").unwrap_or(0),
         query_config: row.get("query_config").unwrap_or_default(),
@@ -514,11 +526,38 @@ pub fn extract_remaining(usage: &Value) -> (Option<f64>, bool) {
     if unlimited {
         return (None, true);
     }
-    if let Some(total_left) = fields.get("totalLeft") {
-        return (total_left.as_f64().filter(|value| value.is_finite()), false);
+    if let Some(val) = fields
+        .get("totalLeft")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+    {
+        return (Some(val), false);
     }
-    if let Some(available) = fields.get("available") {
-        return (available.as_f64().filter(|value| value.is_finite()), false);
+    if let Some(val) = fields
+        .get("available")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+    {
+        return (Some(val), false);
+    }
+    // Trae 等提供商将主可用积分放在 wallets[type == "usage_summary"].balance，顶层 available 为 null。
+    if let Some(wallets) = fields.get("wallets").and_then(Value::as_array) {
+        if let Some(balance) = wallets.iter().find_map(|wallet| {
+            let kind = wallet
+                .get("type")
+                .or_else(|| wallet.get("name"))
+                .and_then(Value::as_str)?;
+            if kind != "usage_summary" {
+                return None;
+            }
+            wallet
+                .get("balance")
+                .or_else(|| wallet.get("remaining"))
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite())
+        }) {
+            return (Some(balance), false);
+        }
     }
     (None, false)
 }
@@ -902,6 +941,50 @@ mod tests {
 
         let snap5 = cache.snapshot_with(&db);
         assert_eq!(snap5["acc-2"].remaining, Some(12.0));
+    }
+
+    #[test]
+    fn extract_remaining_falls_back_to_trae_usage_summary_wallet_and_hydrates_null_rows() {
+        let trae_usage = json!({
+            "available": null,
+            "plan": "免费",
+            "wallets": [
+                { "type": "solo_parallel", "balance": 2.0 },
+                { "type": "fast_request_per", "balance": 0.0 },
+                { "type": "usage_summary", "balance": 2565.19 }
+            ]
+        });
+        assert_eq!(super::extract_remaining(&trae_usage), (Some(2565.19), false));
+        // OfficeAce unsubscribed (available: null, no usage_summary wallet) stays None.
+        let oa_unsub = json!({
+            "available": null,
+            "quotaSources": [{ "id": "wallet:bonus", "remaining": 0.0 }]
+        });
+        assert_eq!(super::extract_remaining(&oa_unsub), (None, false));
+
+        // Legacy row persisted with remaining = NULL must hydrate from usage JSON on load.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("usage-trae.db")).unwrap();
+        db.with_mut(|conn| {
+            conn.execute(
+                "INSERT INTO account_usage_records (account_id, usage, remaining, unlimited, last_success_at, last_attempt_at, updated_at)
+                 VALUES (?1, ?2, NULL, 0, 1000, 1000, 1000)",
+                rusqlite::params!["trae-acc-1", serde_json::to_string(&trae_usage).unwrap()],
+            )
+            .unwrap();
+        });
+        let rec = db
+            .with_read(|conn| {
+                conn.query_row(
+                    &format!("SELECT {} FROM account_usage_records WHERE account_id = 'trae-acc-1'", super::RECORD_COLUMNS),
+                    [],
+                    super::row_to_record,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        assert_eq!(rec.remaining, Some(2565.19));
+        assert!(!rec.unlimited);
     }
 }
 

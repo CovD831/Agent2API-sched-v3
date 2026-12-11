@@ -81,7 +81,12 @@ fn memory(caller: &mut Caller<'_, State>) -> wasmtime::Result<Memory> {
 }
 
 fn read(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::Result<Vec<u8>> {
-    if pointer < 0 || length < 0 || length as usize > caller.data().context.message_limit() {
+    let limit = caller.data().context.message_limit();
+    if pointer < 0 || length < 0 {
+        return Err(wasmtime::Error::msg("Wasm 消息长度无效"));
+    }
+    if length as usize > limit {
+        caller.data_mut().input_oversize = Some((length as usize, limit));
         return Err(wasmtime::Error::msg("Wasm 消息长度无效"));
     }
     let memory = memory(caller)?;
@@ -129,7 +134,11 @@ impl Runtime {
                     crate::server::core::runtime_capacity::value_bytes(&result))
                     .map_err(|error| wasmtime::Error::msg(error.message))?;
                 let reply = serde_json::to_vec(&result).map_err(|_| wasmtime::Error::msg("Wasm 回应序列化失败"))?;
-                if reply.len() > caller.data().context.message_limit() { return Err(wasmtime::Error::msg("Wasm 主程序回应过大")); }
+                let reply_limit = caller.data().context.message_limit();
+                if reply.len() > reply_limit {
+                    caller.data_mut().input_oversize = Some((reply.len(), reply_limit));
+                    return Err(wasmtime::Error::msg("Wasm 主程序回应过大"));
+                }
                 caller.data().reply_memory.resize(reply.len()).map_err(|error| wasmtime::Error::msg(error.message))?;
                 let length = reply.len() as i32;
                 caller.data_mut().reply = reply;

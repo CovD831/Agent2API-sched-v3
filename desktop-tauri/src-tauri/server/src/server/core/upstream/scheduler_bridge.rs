@@ -414,9 +414,9 @@ fn extract_quota_params(
         "loomy" => Some(200.0),
         "workbuddy" | "workbuddy-intl" => Some(500.0),
         "codearts" => Some(100.0),
-        "officeace" => Some(100.0),
+        "officeace" => Some(30.0),
         "raccoon" => Some(200.0),
-        "trae" => Some(300.0),
+        "trae" => Some(600.0),
         "minimax-code" | "minimax-code-global" => Some(400.0),
         "autoclaw" | "autoclaw-intl" => Some(500.0),
         _ => None,
@@ -1397,6 +1397,22 @@ pub(super) fn report_attempt_failure(
         AttemptFeedbackKind::RateLimited {
             reset_at_ms: Some(now_ms + 60_000),
         }
+    } else if matches!(
+        error.code.as_deref(),
+        Some(
+            "plugin_protocol_error"
+                | "plugin_resource_limit"
+                | "plugin_request_too_large"
+                | "plugin_busy"
+                | "gateway_busy"
+                | "account_busy"
+                | "plugin_unavailable"
+        )
+    ) || msg.contains("Wasm 插件超过资源限制")
+        || msg.contains("超过插件单次调用上限")
+    {
+        // 本地插件沙箱 / 超大包 / 账号锁繁忙与单号上游健康无关，禁止误伤打进 Probation。
+        AttemptFeedbackKind::NeutralAbort
     } else if error.status_code >= 500 || error.status_code == 408 {
         AttemptFeedbackKind::TransientFailure {
             is_network_or_proxy: is_upstream_outage_transient(
@@ -2780,6 +2796,69 @@ mod tests {
             ac_hung.mean_ewma_ttft_ms < 2_000.0,
             "408 mid-stream hang after fast TTFT must not pollute ewma_ttft_ms, got {}",
             ac_hung.mean_ewma_ttft_ms
+        );
+    }
+
+    #[test]
+    fn wasm_plugin_protocol_error_maps_to_neutral_abort_without_probation() {
+        crate::test_support::isolated(
+            concat!(
+                module_path!(),
+                "::wasm_plugin_protocol_error_maps_to_neutral_abort_without_probation"
+            ),
+            || {
+                use crate::server::core::account_store::store_view::TestVisibleProvidersGuard;
+                use crate::server::core::account_store::AccountStore;
+                use crate::server::core::auth::AuthService;
+                use crate::server::core::upstream::UpstreamService;
+                use crate::server::db::Db;
+                use crate::server::errors::GatewayError;
+                use serde_json::json;
+
+                let _vis = TestVisibleProvidersGuard::allow(&["trae"]);
+                let dir = tempfile::tempdir().unwrap();
+                let db = Db::open(&dir.path().join("wasm-neutral.db")).unwrap();
+                let store = AccountStore::with_db(Some(db));
+                let trae_id = store
+                    .plugin_upsert_account(
+                        "trae-1",
+                        "trae",
+                        "trae-1",
+                        &json!({ "uid": "trae-1", "accessToken": "at-trae" }),
+                        &json!({ "nickname": "trae-1" }),
+                        false,
+                    )
+                    .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                store
+                    .update_account(&trae_id, &json!({ "priority": 10, "enabled": true, "maxConcurrent": 2 }))
+                    .unwrap();
+                let service = UpstreamService::new(store.clone(), AuthService::for_store(store));
+                let now = crate::server::logging::now_ms();
+                service.scheduler.rebuild_descriptors(&service.store, 1, 1, now);
+
+                let err = GatewayError::with_status(502, "Wasm 插件超过资源限制或返回了无效消息")
+                    .with_code("plugin_protocol_error");
+                for _ in 0..5 {
+                    super::report_attempt_failure(
+                        &service,
+                        Some(&trae_id),
+                        "deepseek-v4.1-flash",
+                        "deepseek-v4.1-flash-max",
+                        "sess-1",
+                        300_000,
+                        None,
+                        &err,
+                    );
+                }
+                let snap = service.scheduler.inner.probe_summary(now + 6_000);
+                let trae = snap.providers.iter().find(|p| p.provider == "trae").unwrap();
+                assert_eq!(trae.health_active, 1, "local WASM protocol error must keep account Active");
+                assert_eq!(trae.health_probation, 0, "local WASM protocol error must not demote to Probation");
+                assert_eq!(trae.health_temp_backoff, 0);
+            },
         );
     }
 }
