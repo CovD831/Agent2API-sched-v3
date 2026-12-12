@@ -172,7 +172,7 @@ pub(crate) async fn run_claimed_refresh(
                 "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
             });
             let item = crate::server::core::maintenance::types::item(&raw, 0, &HashMap::new());
-            let _ = recorder.finish(vec![item], None);
+            let _ = recorder.finish_async(vec![item], None).await;
         }
         return Ok(snapshot());
     }
@@ -189,7 +189,7 @@ pub(crate) async fn run_claimed_refresh(
             let summary = if partial { "插件列表已刷新，部分版本查询失败" } else { "插件检查完成" };
             guard.finish(true, summary.to_string(), Some(value.clone()), 0, interval)?;
             if let Some(recorder) = recorder {
-                finish_maintenance_success(recorder, &value, channels, current_settings.auto_update, manual, &upgrades, started);
+                finish_maintenance_success(recorder, &value, channels, current_settings.auto_update, manual, &upgrades, started).await;
             }
             Ok(snapshot())
         }
@@ -209,7 +209,7 @@ pub(crate) async fn run_claimed_refresh(
                     "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
                 });
                 let item = crate::server::core::maintenance::types::item(&raw, 0, &HashMap::new());
-                let _ = recorder.finish(vec![item], None);
+                let _ = recorder.finish_async(vec![item], None).await;
             }
             Err(error.message)
         }
@@ -434,7 +434,7 @@ pub fn updates_with_packs(packs: &[super::PackSummary], catalog: &Value) -> Valu
         "checking": catalog["checking"], "error": catalog["error"], "reason": catalog["reason"] })
 }
 
-fn finish_maintenance_success(
+async fn finish_maintenance_success(
     recorder: crate::server::core::maintenance::storage::Recorder,
     catalog: &Value,
     channels: crate::server::config::UpdateChannels,
@@ -544,7 +544,7 @@ fn finish_maintenance_success(
         "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
     });
     let metadata = crate::server::core::maintenance::types::item(&meta_raw, 0, &empty_snapshots);
-    let _ = recorder.finish(items, Some(metadata));
+    let _ = recorder.finish_async(items, Some(metadata)).await;
 }
 
 async fn apply_automatic_tracked(

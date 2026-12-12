@@ -39,7 +39,7 @@ pub(super) async fn complete_update_check(
             );
         }
     }
-    super::storage::detail(&run_id)
+    super::storage::detail_async(run_id).await
 }
 
 pub(super) async fn complete_plugin_catalog(
@@ -64,7 +64,7 @@ pub(super) async fn complete_plugin_catalog(
             &format!("社区插件检查失败：{error}"),
             "error",
         );
-    } else if let Ok(detail) = super::storage::detail(&run_id) {
+    } else if let Ok(detail) = super::storage::detail_async(run_id.clone()).await {
         let note = super::summary(&detail);
         logging::log_with_level(
             "[Maintenance]",
@@ -73,7 +73,7 @@ pub(super) async fn complete_plugin_catalog(
         );
         return Ok(detail);
     }
-    super::storage::detail(&run_id)
+    super::storage::detail_async(run_id).await
 }
 
 pub(super) async fn complete_magpie_plugin(
@@ -163,7 +163,7 @@ pub(super) async fn complete_magpie_plugin(
     }
 
     let (refreshed, _, failed) = types::summary(&items);
-    let detail = recorder.finish(items, None);
+    let detail = recorder.finish_async(items, None).await;
     let succeeded = failed == 0 || refreshed > 0;
     let note = detail
         .as_ref()

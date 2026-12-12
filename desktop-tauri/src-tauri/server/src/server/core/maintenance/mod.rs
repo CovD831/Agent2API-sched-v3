@@ -313,7 +313,7 @@ async fn complete(
     let metadata_failed = metadata
         .as_ref()
         .is_some_and(|item| item.status == "failed");
-    let detail = recorder.finish(items, metadata);
+    let detail = recorder.finish_async(items, metadata).await;
     // 部分失败仍沿原排期维护其余账号，不能让一家故障拖住全部维护。
     let succeeded = failed == 0 || refreshed > 0;
     let note = detail
@@ -482,7 +482,9 @@ pub async fn refresh_single(
         "forced": true,
         "durationMs": started.elapsed().as_millis().min(i64::MAX as u128) as i64,
     });
-    let detail = recorder.finish(vec![types::item(&raw, 0, &before)], None);
+    let detail = recorder
+        .finish_async(vec![types::item(&raw, 0, &before)], None)
+        .await;
     if let Err(error) = detail {
         return Err(GatewayError::with_status(500, error));
     }

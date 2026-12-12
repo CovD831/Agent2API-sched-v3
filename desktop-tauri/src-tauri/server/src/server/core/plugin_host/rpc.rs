@@ -1309,7 +1309,9 @@ impl ProviderAdapter for RpcAdapter {
                             && !crate::server::core::providers::is_scoped_runtime_provider(self.id) {
                             return ModelRefreshOutcome::failed("插件刷新后没有可用模型，已保留旧清单");
                         }
-                        crate::server::core::providers::adapter::seed_hidden_visibility_defaults();
+                        if !super::wasm::catalog::is_bulk_rebuilding(self.id) {
+                            crate::server::core::providers::adapter::seed_hidden_visibility_defaults();
+                        }
                         ModelRefreshOutcome {
                             refreshed: true,
                             count,

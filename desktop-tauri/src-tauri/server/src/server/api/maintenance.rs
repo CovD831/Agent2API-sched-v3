@@ -13,7 +13,7 @@ pub async fn overview(
     State(_state): State<ServerState>,
     Query(query): Query<maintenance::types::Query>,
 ) -> Response {
-    let result = (|| -> Result<Value, String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let records = maintenance::storage::list(&query)?;
         let latest = maintenance::storage::latest()?;
         Ok(json!({
@@ -23,7 +23,10 @@ pub async fn overview(
             "retentionDays": maintenance::storage::RETENTION_DAYS,
             "maxRecords": maintenance::storage::MAX_RECORDS,
         }))
-    })();
+    })
+    .await
+    .map_err(|error| format!("维护概览查询任务异常终止：{error}"))
+    .and_then(|res| res);
     match result {
         Ok(value) => ok_json(value),
         Err(error) => error_response(500, error),
@@ -36,7 +39,7 @@ pub async fn entry(State(state): State<ServerState>, request: axum::extract::Req
     let rest = path.strip_prefix("/api/maintenance/").unwrap_or_default();
     let segments = rest.split('/').collect::<Vec<_>>();
     match (method.clone(), segments.as_slice()) {
-        (Method::GET, ["records", id]) => match maintenance::storage::detail(id) {
+        (Method::GET, ["records", id]) => match maintenance::storage::detail_async(id.to_string()).await {
             Ok(detail) => ok_json(json!(detail)),
             Err(error) => error_response(
                 if error == "维护记录不存在或已清理" {

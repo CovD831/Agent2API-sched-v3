@@ -38,6 +38,10 @@
 //! 与 `auto_checkin.rs` 同构：外层只负责「何时做」，做事的逻辑在这里，
 //! 调用点（启动 + 周期循环）在 `ServerState::bootstrap`。
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use futures::future::join_all;
 use serde_json::{json, Value};
 
 use crate::server::core::account_store::AccountStore;
@@ -51,6 +55,193 @@ pub const STATUS_REFRESHED: &str = "refreshed";
 pub const STATUS_SKIPPED: &str = "skipped";
 /// 尝试刷新但失败（结果里带可读的 `message`）
 pub const STATUS_FAILED: &str = "failed";
+
+/// 不可恢复错误（需重新网页登录、令牌已消费、封禁等）的退避冷却：6 小时。
+const PERMANENT_BACKOFF_MS: i64 = 6 * 3_600_000;
+/// 临时性/风控错误（如 HTTP 418 CloudWAF、429、5xx、超时）的初始退避：30 分钟，指数递增至 4 小时。
+const TRANSIENT_BASE_BACKOFF_MS: i64 = 30 * 60_000;
+const TRANSIENT_MAX_BACKOFF_MS: i64 = 4 * 3_600_000;
+const BACKOFF_STALE_TTL_MS: i64 = 24 * 3_600_000;
+
+#[derive(Clone, Debug)]
+struct RefreshBackoff {
+    stamp: (i64, i64),
+    failures: u32,
+    next_retry_at: i64,
+    last_reason: String,
+}
+
+#[derive(Default)]
+struct BackoffTable {
+    entries: HashMap<String, RefreshBackoff>,
+}
+
+static BACKOFF: OnceLock<Mutex<BackoffTable>> = OnceLock::new();
+
+fn backoff_table() -> &'static Mutex<BackoffTable> {
+    BACKOFF.get_or_init(|| Mutex::new(BackoffTable::default()))
+}
+
+fn json_i64(value: Option<&Value>) -> i64 {
+    let Some(value) = value else { return 0 };
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().map(|v| v.min(i64::MAX as u64) as i64))
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| v as i64)
+        })
+        .unwrap_or(0)
+}
+
+fn public_credential_stamp(account: &Value) -> (i64, i64) {
+    let expires_at = [
+        "accessTokenExpiresAt",
+        "tokenExpiresAt",
+        "expiresAt",
+        "tokenExpireAt",
+    ]
+    .into_iter()
+    .map(|key| json_i64(account.get(key)))
+    .find(|value| *value > 0)
+    .unwrap_or(0);
+    let updated_at = json_i64(account.get("updatedAt"));
+    (expires_at, updated_at)
+}
+
+fn is_non_recoverable_refresh_error(message: &str) -> bool {
+    const CN_MARKERS: &[&str] = &[
+        "请重新网页登录",
+        "请重新登录",
+        "重新登录",
+        "一次性续期结果未确认",
+        "账号已被停用",
+        "账号已被封禁",
+        "已被停用或封禁",
+        "登录凭据已被拒绝",
+        "刷新令牌已过期",
+        "未产生变化",
+    ];
+    if CN_MARKERS.iter().any(|marker| message.contains(marker)) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    const ASCII_MARKERS: &[&str] = &[
+        "sts5.1806",
+        "sts5.1807",
+        "refresh token has been used",
+        "user cannot be found",
+        "410004",
+        "refresh_token_expired",
+        "invalid_grant",
+        "public_key_jwk",
+    ];
+    ASCII_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+fn compute_backoff_ms(message: &str, failures: u32) -> i64 {
+    if is_non_recoverable_refresh_error(message) {
+        return PERMANENT_BACKOFF_MS;
+    }
+    let shift = failures.saturating_sub(1).min(4);
+    TRANSIENT_BASE_BACKOFF_MS
+        .saturating_mul(1_i64 << shift)
+        .min(TRANSIENT_MAX_BACKOFF_MS)
+}
+
+fn compact_backoff_reason(message: &str) -> String {
+    let safe = crate::server::core::maintenance::types::safe_message(message);
+    let cleaned: String = safe
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "上次刷新失败".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl BackoffTable {
+    fn check_active(&mut self, id: &str, current_stamp: (i64, i64), now_ms: i64) -> Option<String> {
+        let Some(entry) = self.entries.get(id) else {
+            return None;
+        };
+        if entry.stamp != current_stamp {
+            self.entries.remove(id);
+            return None;
+        }
+        if now_ms < entry.next_retry_at {
+            let remaining_ms = entry.next_retry_at.saturating_sub(now_ms);
+            let remaining_mins = (remaining_ms.saturating_add(59_999) / 60_000).max(1);
+            return Some(format!(
+                "上次刷新失败，退避冷却中（约 {} 分钟后重试：{}）",
+                remaining_mins, entry.last_reason
+            ));
+        }
+        None
+    }
+
+    fn record_failure(&mut self, id: &str, current_stamp: (i64, i64), message: &str, now_ms: i64) {
+        let failures = match self.entries.get(id) {
+            Some(prev) if prev.stamp == current_stamp => prev.failures.saturating_add(1),
+            _ => 1,
+        };
+        let delay = compute_backoff_ms(message, failures);
+        self.entries.insert(
+            id.to_string(),
+            RefreshBackoff {
+                stamp: current_stamp,
+                failures,
+                next_retry_at: now_ms.saturating_add(delay),
+                last_reason: compact_backoff_reason(message),
+            },
+        );
+    }
+
+    fn clear(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    fn prune_missing(&mut self, existing_ids: &HashMap<String, Arc<Value>>, now_ms: i64) {
+        self.entries.retain(|id, entry| {
+            existing_ids.contains_key(id)
+                && now_ms.saturating_sub(entry.next_retry_at) < BACKOFF_STALE_TTL_MS
+        });
+    }
+}
+
+fn check_refresh_backoff(id: &str, current_stamp: (i64, i64), now_ms: i64) -> Option<String> {
+    backoff_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .check_active(id, current_stamp, now_ms)
+}
+
+fn record_refresh_failure(id: &str, current_stamp: (i64, i64), message: &str, now_ms: i64) {
+    backoff_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .record_failure(id, current_stamp, message, now_ms);
+}
+
+fn clear_refresh_backoff(id: &str) {
+    backoff_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear(id);
+}
+
+fn prune_refresh_backoff(existing_ids: &HashMap<String, Arc<Value>>, now_ms: i64) {
+    backoff_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .prune_missing(existing_ids, now_ms);
+}
 
 /// 周期维护的**默认**间隔说明：10 分钟（可在定时任务页配置 1–1440 分钟）。
 ///
@@ -123,6 +314,7 @@ pub async fn refresh_checked(
             ));
         }
     }
+    clear_refresh_backoff(id);
     Ok(token)
 }
 
@@ -151,11 +343,17 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
     // 于是返回顺序与账号列表一致，而不是「先一堆跳过、后面才是刷新的」。
     // 界面上逐条对照时，顺序一致省掉一次按 id 重排。
     let min_lead_ms = maintenance_lead_ms();
+    let now_ms = logging::now_ms();
     let mut slots: Vec<Option<Value>> = vec![None; accounts.len()];
     // 待刷新项带着适配器本身（而不是 `ProviderKind`）：插件家没有枚举值，
     // 而这里已经查过一次表，再查一次是白费
-    let mut pending: Vec<(usize, String, String, std::sync::Arc<dyn crate::server::core::providers::adapter::ProviderAdapter>)> =
-        Vec::new();
+    let mut pending: Vec<(
+        usize,
+        String,
+        String,
+        Arc<dyn ProviderAdapter>,
+        (i64, i64),
+    )> = Vec::new();
     for (index, account) in accounts.iter().enumerate() {
         let id = account
             .get("id")
@@ -169,7 +367,8 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
             .get("provider")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if store.needs_relogin(&id) {
+        if account.get("needsRelogin").and_then(Value::as_bool) == Some(true) {
+            clear_refresh_backoff(&id);
             slots[index] = Some(skipped(&id, provider, "登录授权已失效，需要重新登录该账号"));
             continue;
         }
@@ -194,7 +393,16 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
             ));
             continue;
         }
-        if !forced.iter().any(|account_id| account_id == &id) {
+        let is_forced = forced.iter().any(|account_id| account_id == &id);
+        let bypass_backoff = selected.is_some() || is_forced;
+        let pre_stamp = public_credential_stamp(account.as_ref());
+        if !bypass_backoff {
+            if let Some(reason) = check_refresh_backoff(&id, pre_stamp, now_ms) {
+                slots[index] = Some(skipped(&id, provider, &reason));
+                continue;
+            }
+        }
+        if !is_forced {
             match adapter
                 .check_credentials_expiring_within(store, &id, min_lead_ms)
                 .await
@@ -205,6 +413,7 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
                     continue;
                 }
                 Err(error) => {
+                    record_refresh_failure(&id, pre_stamp, &error.message, logging::now_ms());
                     slots[index] = Some(json!({
                         "id": id,
                         "provider": provider,
@@ -216,10 +425,11 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
                 }
             }
         }
-        pending.push((index, id, provider.to_string(), adapter));
+        pending.push((index, id, provider.to_string(), adapter, pre_stamp));
     }
 
-    if pending.is_empty() {
+    let pending_was_empty = pending.is_empty();
+    if pending_was_empty {
         logging::verbose(
             "[Accounts]",
             &format!("凭证自动维护：本轮没有可续期的账号（共 {} 个）", accounts.len()),
@@ -230,69 +440,111 @@ pub async fn refresh_accounts(store: &AccountStore, selected: Option<&[String]>,
             &format!("检测到 {} 个临期账号，开始自动刷新凭证…", pending.len()),
         );
     }
-    for (index, id, provider, adapter) in pending {
-        if store.needs_relogin(&id) {
-            slots[index] = Some(skipped(&id, &provider, "登录授权已失效，需要重新登录该账号"));
-            continue;
+
+    // 按提供商分组：跨提供商并发推进，同提供商内保持串行以避开风控。
+    let mut by_provider: BTreeMap<
+        String,
+        Vec<(usize, String, Arc<dyn ProviderAdapter>, (i64, i64))>,
+    > = BTreeMap::new();
+    for (index, id, provider, adapter, pre_stamp) in pending {
+        by_provider
+            .entry(provider)
+            .or_default()
+            .push((index, id, adapter, pre_stamp));
+    }
+
+    let before_ref = &before;
+    let group_results = join_all(by_provider.into_iter().map(|(provider, group)| async move {
+        let mut out = Vec::with_capacity(group.len());
+        for (index, id, adapter, pre_stamp) in group {
+            if store.needs_relogin(&id) {
+                clear_refresh_backoff(&id);
+                out.push((
+                    index,
+                    skipped(&id, &provider, "登录授权已失效，需要重新登录该账号"),
+                ));
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let credential_stamp = store.credential_stamp(&id);
+            let _refresh_guard =
+                crate::server::core::upstream::scheduler_bridge::acquire_refresh_guard(&id).await;
+            let result = refresh_checked(store, adapter.as_ref(), &id).await.map(|_| ());
+            let mut row = match &result {
+                Ok(_) => json!({
+                    "id": id,
+                    "provider": provider,
+                    "status": STATUS_REFRESHED,
+                }),
+                Err(error) => {
+                    let post_stamp = store
+                        .public_account_snapshot(&id)
+                        .as_ref()
+                        .map(public_credential_stamp)
+                        .unwrap_or(pre_stamp);
+                    record_refresh_failure(&id, post_stamp, &error.message, logging::now_ms());
+                    json!({
+                        "id": id,
+                        "provider": provider,
+                        "status": STATUS_FAILED,
+                        "message": crate::server::core::maintenance::types::safe_message(&error.message),
+                    })
+                }
+            };
+            row["durationMs"] = json!(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+            let message = if result.is_ok() {
+                format!("✅ 已自动刷新账号 {id} 的凭证")
+            } else {
+                format!(
+                    "❌ 账号 {id} 凭证自动刷新失败: {}",
+                    row["message"].as_str().unwrap_or_default()
+                )
+            };
+            logging::console_line("[Accounts]", &message);
+            logging::log_event(
+                if result.is_ok() { "info" } else { "error" },
+                "account",
+                &format!("[Accounts] {message}"),
+                Some(json!({
+                    "action": "credential.refresh",
+                    "accountId": id,
+                    "accountName": before_ref.get(&id).filter(|account| account.name != id)
+                        .map(|account| crate::server::core::maintenance::types::safe_message(&account.name)),
+                    "provider": provider,
+                    "providerLabel": crate::server::core::providers::label_of(&provider),
+                    "outcome": row["status"],
+                    "code": result.as_ref().err().and_then(|error| error.code.as_deref()),
+                    "credentialStamp": credential_stamp,
+                    "durationMs": row["durationMs"],
+                })),
+            );
+            out.push((index, row));
         }
-        // 走适配器而不是别处：这条已经是四家统一的刷新入口
-        // （小浣熊 / AutoClaw 会按来源比较-再写回账号记录，workbuddy 走
-        //  `AuthService::refresh_account`），这里不需要知道任何一家的协议。
-        //
-        // 逐个 await（不并发）：刷新是低频维护动作、单个账号要打一次上游，
-        // 串行既避开风控也保证日志顺序稳定；失败被 match 收敛成一条结果，
-        // 不会中断循环（见模块头的失败隔离）。
-        let started = std::time::Instant::now();
-        let credential_stamp = store.credential_stamp(&id);
-        let _refresh_guard =
-            crate::server::core::upstream::scheduler_bridge::acquire_refresh_guard(&id).await;
-        let result = refresh_checked(store, adapter.as_ref(), &id).await.map(|_| ());
-        let mut row = match &result {
-            Ok(_) => json!({
-                "id": id,
-                "provider": provider,
-                "status": STATUS_REFRESHED,
-            }),
-            Err(error) => json!({
-                "id": id,
-                "provider": provider,
-                "status": STATUS_FAILED,
-                "message": crate::server::core::maintenance::types::safe_message(&error.message),
-            }),
-        };
-        row["durationMs"] = json!(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
-        let message = if result.is_ok() {
-            format!("✅ 已自动刷新账号 {id} 的凭证")
-        } else {
-            format!("❌ 账号 {id} 凭证自动刷新失败: {}", row["message"].as_str().unwrap_or_default())
-        };
-        logging::console_line("[Accounts]", &message);
-        logging::log_event(
-            if result.is_ok() { "info" } else { "error" },
-            "account",
-            &format!("[Accounts] {message}"),
-            Some(json!({
-                "action": "credential.refresh",
-                "accountId": id,
-                "accountName": before.get(&id).filter(|account| account.name != id)
-                    .map(|account| crate::server::core::maintenance::types::safe_message(&account.name)),
-                "provider": provider,
-                "providerLabel": crate::server::core::providers::label_of(&provider),
-                "outcome": row["status"],
-                "code": result.as_ref().err().and_then(|error| error.code.as_deref()),
-                "credentialStamp": credential_stamp,
-                "durationMs": row["durationMs"],
-            })),
-        );
-        slots[index] = Some(row);
+        out
+    }))
+    .await;
+
+    for group in group_results {
+        for (index, row) in group {
+            slots[index] = Some(row);
+        }
+    }
+
+    if selected.is_none() {
+        prune_refresh_backoff(&snapshot.public_by_id, logging::now_ms());
     }
 
     let mut results: Vec<Value> = slots.into_iter().flatten().collect();
-    let after = crate::server::core::maintenance::types::accounts(store);
+    let after = if pending_was_empty {
+        None
+    } else {
+        Some(crate::server::core::maintenance::types::accounts(store))
+    };
+    let after_ref = after.as_ref().unwrap_or(&before);
     for row in &mut results {
         let id = row.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         row["expiresBefore"] = json!(before.get(&id).and_then(|account| account.expires_at));
-        row["expiresAfter"] = json!(after.get(&id).and_then(|account| account.expires_at));
+        row["expiresAfter"] = json!(after_ref.get(&id).and_then(|account| account.expires_at));
         row["forced"] = json!(forced.iter().any(|account_id| account_id == &id));
         if row["status"] == STATUS_REFRESHED { row["credentialChanged"] = json!(true); }
     }
@@ -358,5 +610,136 @@ pub fn note_manual_run() {
         interval,
     ) {
         logging::verbose("[Accounts]", &format!("凭证维护排期顺延失败：{error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permanent_errors_get_six_hour_backoff_and_auto_clear_on_stamp_change() {
+        let mut table = BackoffTable::default();
+        let t0 = 1_700_000_000_000_i64;
+        let stamp_v1 = (1000, 2000);
+        let stamp_v2 = (1000, 3000);
+
+        for msg in [
+            "OfficeAce 上一轮一次性续期结果未确认，未重复消费令牌；请重新网页登录，模型 Basic 凭据仍保留",
+            "HTTP 400 STS5.1806 refresh token has been used",
+            "STS5.1807 user cannot be found",
+            "错误码 410004：账号已被封禁",
+            "Trae 登录凭据已被拒绝，需要续期或重新登录",
+        ] {
+            assert!(
+                is_non_recoverable_refresh_error(msg),
+                "expected permanent classification for: {msg}"
+            );
+            assert_eq!(compute_backoff_ms(msg, 1), PERMANENT_BACKOFF_MS);
+        }
+
+        table.record_failure(
+            "acc-officeace",
+            stamp_v1,
+            "OfficeAce 上一轮一次性续期结果未确认；请重新网页登录",
+            t0,
+        );
+        // 5 小时 59 分仍在冷却期
+        let reason = table
+            .check_active("acc-officeace", stamp_v1, t0 + PERMANENT_BACKOFF_MS - 60_000)
+            .expect("should still be in backoff");
+        assert!(reason.contains("退避冷却中"));
+        assert!(reason.contains("约 1 分钟后重试"));
+
+        // 满 6 小时解除跳过
+        assert!(table
+            .check_active("acc-officeace", stamp_v1, t0 + PERMANENT_BACKOFF_MS)
+            .is_none());
+
+        // 凭证 stamp 变更（重新登录）立即清退避
+        table.record_failure("acc-officeace", stamp_v1, "请重新网页登录", t0);
+        assert!(table
+            .check_active("acc-officeace", stamp_v2, t0 + 1_000)
+            .is_none());
+        assert!(!table.entries.contains_key("acc-officeace"));
+    }
+
+    #[test]
+    fn transient_errors_use_exponential_backoff_and_clear_on_success() {
+        let mut table = BackoffTable::default();
+        let t0 = 1_700_000_000_000_i64;
+        let stamp = (1000, 2000);
+
+        assert!(!is_non_recoverable_refresh_error("HTTP 418 CloudWAF"));
+        assert_eq!(compute_backoff_ms("HTTP 418 CloudWAF", 1), 30 * 60_000);
+        assert_eq!(compute_backoff_ms("HTTP 418 CloudWAF", 2), 60 * 60_000);
+        assert_eq!(compute_backoff_ms("HTTP 418 CloudWAF", 3), 120 * 60_000);
+        assert_eq!(compute_backoff_ms("HTTP 418 CloudWAF", 4), 240 * 60_000);
+        assert_eq!(compute_backoff_ms("HTTP 418 CloudWAF", 5), 240 * 60_000);
+
+        // 第 1 次失败：30 分钟
+        table.record_failure("acc-waf", stamp, "HTTP 418 CloudWAF", t0);
+        assert!(table
+            .check_active("acc-waf", stamp, t0 + 29 * 60_000)
+            .is_some());
+        assert!(table
+            .check_active("acc-waf", stamp, t0 + 30 * 60_000)
+            .is_none());
+
+        // 第 2 次失败：60 分钟
+        let t1 = t0 + 30 * 60_000;
+        table.record_failure("acc-waf", stamp, "HTTP 418 CloudWAF", t1);
+        assert_eq!(table.entries["acc-waf"].failures, 2);
+        assert!(table
+            .check_active("acc-waf", stamp, t1 + 59 * 60_000)
+            .is_some());
+        assert!(table
+            .check_active("acc-waf", stamp, t1 + 60 * 60_000)
+            .is_none());
+
+        // 成功后清空
+        table.clear("acc-waf");
+        assert!(!table.entries.contains_key("acc-waf"));
+    }
+
+    #[test]
+    fn prune_missing_removes_deleted_and_stale_entries() {
+        let mut table = BackoffTable::default();
+        let t0 = 1_700_000_000_000_i64;
+        table.record_failure("keep-me", (1, 1), "HTTP 418 CloudWAF", t0);
+        table.record_failure("deleted", (1, 1), "HTTP 418 CloudWAF", t0);
+        table.record_failure(
+            "stale",
+            (1, 1),
+            "HTTP 418 CloudWAF",
+            t0 - BACKOFF_STALE_TTL_MS - 3_600_000,
+        );
+
+        let mut existing = HashMap::new();
+        existing.insert("keep-me".to_string(), Arc::new(json!({ "id": "keep-me" })));
+        existing.insert("stale".to_string(), Arc::new(json!({ "id": "stale" })));
+
+        table.prune_missing(&existing, t0);
+        assert!(table.entries.contains_key("keep-me"));
+        assert!(!table.entries.contains_key("deleted"));
+        assert!(!table.entries.contains_key("stale"));
+    }
+
+    #[test]
+    fn public_credential_stamp_prefers_known_expiry_and_updated_at() {
+        assert_eq!(
+            public_credential_stamp(&json!({
+                "accessTokenExpiresAt": 1700001000000_i64,
+                "updatedAt": 1700000000000_i64,
+            })),
+            (1700001000000, 1700000000000)
+        );
+        assert_eq!(
+            public_credential_stamp(&json!({
+                "tokenExpiresAt": 1700002000000_i64,
+                "updatedAt": 1700000500000_i64,
+            })),
+            (1700002000000, 1700000500000)
+        );
     }
 }

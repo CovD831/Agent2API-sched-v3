@@ -196,7 +196,7 @@ impl UpdateManager {
                         0,
                         &std::collections::HashMap::new(),
                     );
-                    let _ = recorder.finish(vec![item], None);
+                    let _ = recorder.finish_async(vec![item], None).await;
                 }
                 Ok(self.checked_result(current_version, &state))
             }
@@ -233,7 +233,7 @@ impl UpdateManager {
                         0,
                         &std::collections::HashMap::new(),
                     );
-                    let _ = recorder.finish(vec![item], None);
+                    let _ = recorder.finish_async(vec![item], None).await;
                 }
                 Err(error)
             }
