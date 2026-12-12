@@ -33,6 +33,9 @@ impl RequestQuery {
 impl RequestStats {
     /// 只清两侧报文，或同时清理请求明细；无筛选删除明细时重置日报。
     pub fn clear_requests(&self, filter: &RequestQuery, raw_only: bool) -> Option<ClearResult> {
+        if self.has_pending_writes() {
+            self.flush_pending_writes();
+        }
         let plan = sql::FilterPlan::of(filter);
         let outcome = self.with_conn_mut(&self.guard(), |conn| {
             let tx = conn.transaction()?;

@@ -1158,3 +1158,64 @@ fn trim_requests_is_capped_per_batch_and_drains_incrementally() {
         .unwrap();
     assert_eq!(remain, 100);
 }
+
+#[test]
+fn batched_enqueue_folds_started_and_progress_into_single_settled_row() {
+    let (_dir, stats) = temp_stats();
+    let stats = std::sync::Arc::new(stats);
+    let observed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let obs_clone = std::sync::Arc::clone(&observed);
+    stats.set_settled_observer(Some(std::sync::Arc::new(
+        move |_prov, _acc, _ts, _total, eff| {
+            obs_clone.fetch_add(eff, std::sync::atomic::Ordering::SeqCst);
+        },
+    )));
+
+    let now = crate::server::logging::now_ms();
+    // 同步路径下模拟批写队列内同时存在 started + progress + settled 的折叠行为
+    stats.push_pending_started(super::PendingStarted {
+        id: "fold-1".into(),
+        ts: now,
+        model: "glm-5.3".into(),
+        client_model: "glm-5.3".into(),
+        client_reasoning: String::new(),
+        source: RequestSource::default(),
+        is_test: false,
+    });
+    stats.push_pending_progress(
+        "fold-1".into(),
+        super::RunningProgress {
+            phase: "waiting".into(),
+            phase_started_at: Some(now + 5),
+            provider: "officeace".into(),
+            account_id: "acc-1".into(),
+            account_name: "A1".into(),
+            upstream_model: "glm-5.3".into(),
+            upstream_reasoning: String::new(),
+            attempts: 1,
+            first_response_ms: None,
+            attempt_details: Vec::new(),
+            route: None,
+            sensitive_hits: Vec::new(),
+        },
+    );
+    let mut done = NewRequestEntry::new("glm-5.3", 200);
+    done.id = "fold-1".into();
+    done.ts = Some(now);
+    done.provider = Some("officeace".into());
+    done.account_id = "acc-1".into();
+    done.prompt_tokens = 1_000;
+    done.cache_read_tokens = 200;
+    done.completion_tokens = 150;
+    done.total_tokens = 1_150;
+    stats.push_pending_settled(done.normalize(), None);
+
+    // query_requests 必须先排空待刷批写，保证 read-your-writes 一致性且无重复 status=0 行
+    let page = stats.query_requests(&RequestQuery::default());
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["running"], 0);
+    assert_eq!(page["entries"][0]["id"], "fold-1");
+    assert_eq!(page["entries"][0]["status"], 200);
+    // effective_tokens = (1000 - 200) + 150 = 950
+    assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 950);
+}

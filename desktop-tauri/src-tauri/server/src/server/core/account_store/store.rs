@@ -396,6 +396,52 @@ impl AccountStore {
         }
     }
 
+    /// 一次持锁按多个 id 批量取回原始行并在锁外解密，避免批量操作为 N 个账号争抢 N 次 `Db` 互斥锁。
+    pub(crate) fn records_by_ids(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        ids: &[String],
+    ) -> std::collections::HashMap<String, StoredAccount> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        let Some(db) = self.inner.db.as_ref() else {
+            return out;
+        };
+        if ids.is_empty() {
+            return out;
+        }
+        let fetched = db.with(|conn| -> rusqlite::Result<Vec<_>> {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(raw) = super::read_rows::by_id(conn, id)? {
+                    rows.push((id.clone(), raw));
+                }
+            }
+            Ok(rows)
+        });
+        match fetched {
+            Some(Ok(rows)) => {
+                for (id, raw) in rows {
+                    match super::read_rows::decode(raw) {
+                        Ok((_, record)) => {
+                            out.insert(id, record);
+                        }
+                        Err(error) => {
+                            sql::warn_load_failure(
+                                "按 id 批量读取账号",
+                                &format!("账号 {id} 读不出来：{}", error.describe()),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                sql::warn_load_failure("按 id 批量读取账号", &error.to_string());
+            }
+            None => {}
+        }
+        out
+    }
+
     /// 取某个 provider 的全部账号（**只读这一家**）。
     ///
     /// `current_entry_for_provider` / `accounts_for_provider` 用它：两者的语义

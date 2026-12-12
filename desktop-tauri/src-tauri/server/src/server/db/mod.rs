@@ -539,28 +539,67 @@ pub fn stored_schema_version(path: &Path) -> Option<i64> {
 ///     仍共用同一个库），而进程内那把连接锁管不到另一个进程。桌面壳读设置
 ///     的那条短命连接同样设了 5 秒，两处口径一致。连接级设置，不写进库文件，
 ///     每次打开都要设。
-fn apply_pragmas(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA synchronous=NORMAL;
-         PRAGMA foreign_keys=ON;
-         PRAGMA busy_timeout=5000;
-         PRAGMA cache_size=-65536;
-         PRAGMA temp_store=MEMORY;
-         PRAGMA mmap_size=268435456;
-         PRAGMA journal_size_limit=67108864;",
+const ENV_SQLITE_CACHE_KIB: &str = "AGENT2API_SQLITE_CACHE_KIB";
+const ENV_SQLITE_MMAP_BYTES: &str = "AGENT2API_SQLITE_MMAP_BYTES";
+const ENV_SQLITE_WAL_AUTOCHECKPOINT: &str = "AGENT2API_SQLITE_WAL_AUTOCHECKPOINT";
+const DEFAULT_WRITER_CACHE_KIB: u64 = 131_072; // 128 MiB
+const DEFAULT_READER_CACHE_KIB: u64 = 32_768; // 32 MiB
+const DEFAULT_WRITER_MMAP_BYTES: u64 = 536_870_912; // 512 MiB
+const DEFAULT_READER_MMAP_BYTES: u64 = 268_435_456; // 256 MiB
+const DEFAULT_WAL_AUTOCHECKPOINT_PAGES: u64 = 8_192; // ~32 MiB (well below 64 MiB journal_size_limit)
+
+fn parse_env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+}
+
+fn writer_pragma_sql() -> String {
+    let cache_kib = parse_env_u64(ENV_SQLITE_CACHE_KIB)
+        .unwrap_or(DEFAULT_WRITER_CACHE_KIB)
+        .clamp(4_096, 1_048_576);
+    let mmap_bytes = parse_env_u64(ENV_SQLITE_MMAP_BYTES)
+        .unwrap_or(DEFAULT_WRITER_MMAP_BYTES)
+        .min(8 * 1024 * 1024 * 1024);
+    let wal_ckpt = parse_env_u64(ENV_SQLITE_WAL_AUTOCHECKPOINT)
+        .unwrap_or(DEFAULT_WAL_AUTOCHECKPOINT_PAGES)
+        .clamp(1_000, 32_768);
+    format!(
+        "PRAGMA journal_mode=WAL;\n\
+         PRAGMA synchronous=NORMAL;\n\
+         PRAGMA foreign_keys=ON;\n\
+         PRAGMA busy_timeout=5000;\n\
+         PRAGMA cache_size=-{cache_kib};\n\
+         PRAGMA temp_store=MEMORY;\n\
+         PRAGMA mmap_size={mmap_bytes};\n\
+         PRAGMA wal_autocheckpoint={wal_ckpt};\n\
+         PRAGMA journal_size_limit=67108864;"
     )
-    .map_err(|error| format!("设置数据库 PRAGMA 失败: {error}"))
+}
+
+fn reader_pragma_sql() -> String {
+    let cache_kib = parse_env_u64(ENV_SQLITE_CACHE_KIB)
+        .map(|writer| (writer / 4).clamp(8_192, 262_144))
+        .unwrap_or(DEFAULT_READER_CACHE_KIB);
+    let mmap_bytes = parse_env_u64(ENV_SQLITE_MMAP_BYTES)
+        .map(|writer| (writer / 2).min(4 * 1024 * 1024 * 1024))
+        .unwrap_or(DEFAULT_READER_MMAP_BYTES);
+    format!(
+        "PRAGMA query_only=ON;\n\
+         PRAGMA busy_timeout=5000;\n\
+         PRAGMA cache_size=-{cache_kib};\n\
+         PRAGMA temp_store=MEMORY;\n\
+         PRAGMA mmap_size={mmap_bytes};"
+    )
+}
+
+fn apply_pragmas(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(&writer_pragma_sql())
+        .map_err(|error| format!("设置数据库 PRAGMA 失败: {error}"))
 }
 
 fn apply_read_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(
-        "PRAGMA query_only=ON;
-         PRAGMA busy_timeout=5000;
-         PRAGMA cache_size=-16384;
-         PRAGMA temp_store=MEMORY;
-         PRAGMA mmap_size=67108864;",
-    )
+    conn.execute_batch(&reader_pragma_sql())
 }
 
 /// 给主连接装云同步的变更钩子（`core::cloud_sync::auto_sync`）。
@@ -816,7 +855,13 @@ mod read_pool_tests {
             .with_read(|conn| conn.pragma_query_value(None, "cache_size", |row| row.get(0)))
             .unwrap()
             .unwrap();
-        assert_eq!(read_cache, -16_384);
+        assert_eq!(read_cache, -(super::DEFAULT_READER_CACHE_KIB as i64));
+
+        let wal_ckpt: i64 = db
+            .with(|conn| conn.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(wal_ckpt, super::DEFAULT_WAL_AUTOCHECKPOINT_PAGES as i64);
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();

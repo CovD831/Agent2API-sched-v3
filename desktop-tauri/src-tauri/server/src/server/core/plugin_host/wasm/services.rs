@@ -7,6 +7,30 @@ use super::super::script;
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str { value[key].as_str().unwrap_or("") }
 
+struct BoundedCounter {
+    written: usize,
+    limit: usize,
+}
+
+impl std::io::Write for BoundedCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(std::io::Error::other("limit_exceeded"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len_exceeds(value: &Value, limit: usize) -> bool {
+    let mut counter = BoundedCounter { written: 0, limit };
+    serde_json::to_writer(&mut counter, value).is_err() || counter.written > limit
+}
+
 impl Context {
     pub(super) fn permission(&self, name: &str) -> Result<(), proto::WireError> {
         if self.shared.options.allows(name) { Ok(()) }
@@ -229,7 +253,7 @@ impl Context {
             }
             "account.update" => {
                 self.permission("accounts.cas.v1")?;
-                if params.to_string().len() > 512 * 1024 { return Err(super::error("插件账号写入超过大小限制")); }
+                if json_byte_len_exceeds(&params, 512 * 1024) { return Err(super::error("插件账号写入超过大小限制")); }
                 let account = self.account()?.to_string();
                 let legacy_expect = params["expect"].as_str().is_some_and(|raw| raw.len() <= 256 * 1024
                     && serde_json::from_str::<Value>(raw).is_ok_and(|value| value.is_object()));
@@ -258,7 +282,7 @@ impl Context {
             }
             "ledger.get" | "ledger.put" => {
                 self.permission("accounts.cas.v1")?;
-                if method == "ledger.put" && params["value"].to_string().len() > 64 * 1024 {
+                if method == "ledger.put" && json_byte_len_exceeds(&params["value"], 64 * 1024) {
                     return Err(super::error("插件台账超过大小限制"));
                 }
                 let account = self.account()?.to_string();
@@ -329,7 +353,7 @@ impl Context {
                 if id.is_empty() || id.len() > 256 { return Err(super::error("插件临时会话标识无效")); }
                 if method == "session.remove" { sessions.remove(id); memory.remove(id); return Ok(Value::Null); }
                 if method == "session.get" { return Ok(sessions.get(id).map(|(_, data)| data.clone()).unwrap_or(Value::Null)); }
-                if params["value"].to_string().len() > 64 * 1024 {
+                if json_byte_len_exceeds(&params["value"], 64 * 1024) {
                     return Err(super::error("插件临时会话超过限额"));
                 }
                 let ttl = params["ttl_ms"].as_i64().unwrap_or(300_000).clamp(1000, 900_000);
@@ -476,7 +500,7 @@ impl Context {
                     .filter(|s| (100..600).contains(s)).ok_or_else(|| super::error("插件响应状态无效"))?;
                 let headers: Vec<(String, String)> = serde_json::from_value(params["headers"].clone())
                     .map_err(|_| super::error("插件响应头格式无效"))?;
-                if headers.len() > 64 || params.to_string().len() > 32 * 1024 { return Err(super::error("插件响应头过大")); }
+                if headers.len() > 64 || json_byte_len_exceeds(&params, 32 * 1024) { return Err(super::error("插件响应头过大")); }
                 sink.events.send(super::super::StreamEvent::Head(proto::StreamHead {
                     status, headers: headers.into_iter().collect(), upstream: proto::UpstreamKind::Chat,
                 })).map_err(|_| super::error("下游请求已结束"))?;

@@ -94,7 +94,7 @@ mod source_report;
 mod source_backfill;
 mod lifecycle;
 mod writer;
-pub(crate) use writer::LimiterEvent;
+pub(crate) use writer::OwnedLimiterEvent;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -105,7 +105,7 @@ pub fn request_date_bounds(start: NaiveDate, end: NaiveDate) -> Option<(i64, i64
     Some((clock::local_midnight_ms(start), clock::local_midnight_ms(next)))
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -277,6 +277,30 @@ pub(super) struct PendingStarted {
     pub(super) is_test: bool,
 }
 
+pub(super) struct PendingSettled {
+    pub(super) record: RequestEntry,
+    pub(super) limiter_event: Option<OwnedLimiterEvent>,
+    pub(super) folded_started: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PendingWrites {
+    pub(super) started: HashMap<String, PendingStarted>,
+    pub(super) progress: HashMap<String, RunningProgress>,
+    pub(super) settled: Vec<PendingSettled>,
+    pub(super) settled_ids: HashSet<String>,
+}
+
+impl PendingWrites {
+    pub(super) fn is_empty(&self) -> bool {
+        self.started.is_empty() && self.progress.is_empty() && self.settled.is_empty()
+    }
+
+    pub(super) fn total_len(&self) -> usize {
+        self.started.len() + self.progress.len() + self.settled.len()
+    }
+}
+
 /// 请求统计存储本体。所有公开方法取 `&self`，内部一把 `Mutex` 串行化调用序列。
 pub struct RequestStats {
     /// SQLite 句柄。`None` = 数据库打开失败（启动时已记日志）。
@@ -336,9 +360,9 @@ pub struct RequestStats {
     summary_cache: summary_cache::SummaryCache,
     /// 按天聚合行的内存写合并缓冲：消除每笔请求都反序列化/重写数千账号 JSON 大字段造成的 WAL 暴涨。
     daily_buffer: Mutex<daily::DailyBuffer>,
-    /// 待合并批写的进行中起始记录（锁序要求：只能单独加锁，或先拿 `self.guard()` 再加本锁）。
-    pending_started: Mutex<HashMap<String, PendingStarted>>,
-    started_flush_scheduled: AtomicBool,
+    /// 待合并批写的起始/在途/终态记录（锁序要求：只能单独加锁，或先拿 `self.guard()` 再加本锁）。
+    pending_writes: Mutex<PendingWrites>,
+    write_flush_scheduled: AtomicBool,
     settled_observer: RwLock<Option<SettledUsageObserver>>,
 }
 
@@ -385,8 +409,8 @@ impl RequestStats {
             filters_cache: filters_cache::FilterOptionsCache::new(),
             summary_cache: summary_cache::SummaryCache::default(),
             daily_buffer: Mutex::new(daily::DailyBuffer::default()),
-            pending_started: Mutex::new(HashMap::new()),
-            started_flush_scheduled: AtomicBool::new(false),
+            pending_writes: Mutex::new(PendingWrites::default()),
+            write_flush_scheduled: AtomicBool::new(false),
             settled_observer: RwLock::new(None),
         }
     }
@@ -423,20 +447,61 @@ impl RequestStats {
     }
 
     pub(super) fn push_pending_started(&self, item: PendingStarted) -> usize {
-        let mut map = self
-            .pending_started
+        let mut pending = self
+            .pending_writes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        map.entry(item.id.clone()).or_insert(item);
-        map.len()
+        if !pending.settled_ids.contains(&item.id) {
+            pending.started.entry(item.id.clone()).or_insert(item);
+        }
+        pending.total_len()
     }
 
-    pub(super) fn has_pending_started(&self) -> bool {
+    pub(super) fn push_pending_progress(&self, id: String, progress: RunningProgress) -> usize {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !pending.settled_ids.contains(&id) {
+            pending.progress.insert(id, progress);
+        }
+        pending.total_len()
+    }
+
+    pub(super) fn push_pending_settled(
+        &self,
+        record: RequestEntry,
+        limiter_event: Option<OwnedLimiterEvent>,
+    ) -> (usize, usize) {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let folded_started = if !record.id.is_empty() {
+            pending.progress.remove(&record.id);
+            pending.settled_ids.insert(record.id.clone());
+            pending.started.remove(&record.id).is_some()
+        } else {
+            false
+        };
+        pending.settled.push(PendingSettled {
+            record,
+            limiter_event,
+            folded_started,
+        });
+        (pending.settled.len(), pending.total_len())
+    }
+
+    pub(super) fn has_pending_writes(&self) -> bool {
         !self
-            .pending_started
+            .pending_writes
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_empty()
+    }
+
+    pub(super) fn has_pending_started(&self) -> bool {
+        self.has_pending_writes()
     }
 
     pub(super) fn take_pending_started(
@@ -444,24 +509,28 @@ impl RequestStats {
         _guard: &MutexGuard<'_, ()>,
         id: &str,
     ) -> Option<PendingStarted> {
-        self.pending_started
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(id)
-    }
-
-    pub(super) fn drain_pending_started(
-        &self,
-        _guard: &MutexGuard<'_, ()>,
-    ) -> Vec<PendingStarted> {
-        let mut map = self
-            .pending_started
+        let mut pending = self
+            .pending_writes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if map.is_empty() {
-            return Vec::new();
+        pending.progress.remove(id);
+        pending.started.remove(id)
+    }
+
+    pub(super) fn drain_pending_writes(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+    ) -> PendingWrites {
+        let mut pending = self
+            .pending_writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // 在持 pending_writes 锁期间清零调度标记，确保排空后新写入必然重新调度刷盘，零漏刷。
+        self.write_flush_scheduled.store(false, Ordering::SeqCst);
+        if pending.is_empty() {
+            return PendingWrites::default();
         }
-        map.drain().map(|(_, item)| item).collect()
+        std::mem::take(&mut *pending)
     }
 
     /// 取锁；中毒（某次持锁 panic）时接管继续用 —— 与 `LogStore::guard` /
@@ -893,6 +962,9 @@ impl RequestStats {
     /// 它没有返回值可以报告失败（调用方 `stats_api` 调完就返回响应），
     /// 而失败已经由 `with_conn_mut` 打了一行控制台。
     pub fn prune(&self) {
+        if self.has_pending_writes() {
+            self.flush_pending_writes();
+        }
         let bounds = self.retention_bounds();
         let guard = self.guard();
         let mut has_backlog = false;

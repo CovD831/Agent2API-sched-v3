@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::server::request_stats::{RequestStats, RunningProgress};
 
-const MIN_WRITE_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_WRITE_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) fn sink(stats: Arc<RequestStats>, id: String) -> impl Fn(RunningProgress) + Send + Sync {
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<()>(1);
@@ -22,11 +22,8 @@ pub(super) fn sink(stats: Arc<RequestStats>, id: String) -> impl Fn(RunningProgr
             while receiver.try_recv().is_ok() {}
             let progress = worker.lock().unwrap_or_else(|error| error.into_inner()).take();
             if let Some(progress) = progress {
-                let stats = stats.clone();
-                let id = id.clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || stats.update_running(&id, &progress)).await {
-                    crate::server::logging::console_line("[Stats]", &format!("在途状态写入任务失败: {error}"));
-                }
+                // 合并进统一异步批写缓冲，消除每阶段一次独立 spawn_blocking 与单行 SQLite 事务。
+                stats.enqueue_running_progress(&id, progress);
                 last_write = Some(Instant::now());
             }
         }

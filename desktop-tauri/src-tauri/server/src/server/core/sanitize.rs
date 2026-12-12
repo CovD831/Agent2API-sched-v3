@@ -53,17 +53,17 @@ fn sanitize_text(text: &str, rules: &RuleSet, hits: &mut Hits, scope: TextScope)
         loop {
             let (next, count) = match &compiled.matcher {
                 Matcher::Literal => {
-                    let count = out.matches(&rule.pattern).count();
-                    if count == 0 {
+                    if !out.contains(&rule.pattern) {
                         break;
                     }
+                    let count = out.matches(&rule.pattern).count();
                     (out.replace(&rule.pattern, &rule.replacement), count)
                 }
                 Matcher::Regex(regex) => {
-                    let count = regex.find_iter(&out).count();
-                    if count == 0 {
+                    if !regex.is_match(&out) {
                         break;
                     }
+                    let count = regex.find_iter(&out).count();
                     // 替换内容始终是原文，不把用户文本里的 $ 当成捕获组引用。
                     (
                         regex
@@ -171,8 +171,89 @@ fn sanitize_messages(messages: &mut Value, rules: &RuleSet, hits: &mut Hits) -> 
     changed
 }
 
+fn text_matches_any_rule(text: &str, rules: &RuleSet, scope: TextScope) -> bool {
+    for compiled in rules.compiled() {
+        let rule = &compiled.rule;
+        if !rule.applies_to(scope.role, scope.content) {
+            continue;
+        }
+        let matched = match &compiled.matcher {
+            Matcher::Literal => text.contains(&rule.pattern),
+            Matcher::Regex(regex) => regex.is_match(text),
+        };
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn content_matches_any_rule(value: &Value, rules: &RuleSet, scope: TextScope) -> bool {
+    match value {
+        Value::String(text) => text_matches_any_rule(text, rules, scope),
+        Value::Array(parts) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text_matches_any_rule(text, rules, scope))
+        }),
+        _ => false,
+    }
+}
+
+fn messages_match_any_rule(messages: &Value, rules: &RuleSet) -> bool {
+    let Some(list) = messages.as_array() else {
+        return false;
+    };
+    for message in list {
+        let Some(object) = message.as_object() else {
+            continue;
+        };
+        let role = object
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(SanitizeRole::parse);
+        let scope = TextScope {
+            role,
+            content: true,
+        };
+        if let Some(content) = object.get("content") {
+            if content_matches_any_rule(content, rules, scope) {
+                return true;
+            }
+        }
+        let auxiliary = TextScope {
+            role,
+            content: false,
+        };
+        if object
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text_matches_any_rule(text, rules, auxiliary))
+        {
+            return true;
+        }
+        if let Some(call_list) = object.get("tool_calls").and_then(Value::as_array) {
+            for call in call_list {
+                if call
+                    .get("function")
+                    .and_then(|function| function.get("arguments"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|args| text_matches_any_rule(args, rules, auxiliary))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn sanitize_body(body: &Value, rules: &RuleSet) -> Option<(Value, Vec<(String, usize)>)> {
-    if rules.compiled().is_empty() || !body.get("messages").is_some_and(Value::is_array) {
+    if rules.compiled().is_empty() {
+        return None;
+    }
+    let messages = body.get("messages").filter(|value| value.is_array())?;
+    if !messages_match_any_rule(messages, rules) {
         return None;
     }
     let mut next = body.clone();

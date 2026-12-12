@@ -1,6 +1,6 @@
 use crate::server::core::upstream::usage;
 use crate::server::logging;
-use crate::server::request_stats::{AttemptDetail, LimiterEvent, NewRequestEntry, RetryEvent, SensitiveHit};
+use crate::server::request_stats::{AttemptDetail, NewRequestEntry, OwnedLimiterEvent, RetryEvent, SensitiveHit};
 
 use super::pipeline::{truncate_chars, RecordContext, ERROR_SUMMARY_CHARS};
 
@@ -41,7 +41,8 @@ pub(super) fn stored_sensitive_hits(list: &[usage::SensitiveHit]) -> Vec<Sensiti
 }
 
 pub fn record_entry(context: &RecordContext, fallback_error: Option<String>) {
-    crate::server::core::blocking::in_place(|| persist(context, fallback_error));
+    // 终态记账改为零阻塞入队批写，避免每次请求收尾调用 block_in_place 触发 Tokio 128 线程轮转风暴。
+    persist(context, fallback_error);
 }
 
 fn persist(context: &RecordContext, fallback_error: Option<String>) {
@@ -116,23 +117,34 @@ fn persist(context: &RecordContext, fallback_error: Option<String>) {
     let account = entry.account_id.clone();
     let request = entry.id.clone();
     let model = if entry.upstream_model.is_empty() { entry.model.clone() } else { entry.upstream_model.clone() };
-    let limiter_event = (snapshot.attempts > 0).then_some(LimiterEvent {
-        account: &account,
-        request: &request,
-        model: &model,
-        channel: &snapshot.quota_channel,
+    let limiter_event = (snapshot.attempts > 0).then_some(OwnedLimiterEvent {
+        account,
+        request,
+        model,
+        channel: snapshot.quota_channel,
         tokens: entry.total_tokens,
         started_at: context.started_at,
         finished_at,
     });
-    context.stats.record_with_limiter(entry, limiter_event);
-    // 正文独立提交，排障数据写入失败不能撤销明细与额度。
-    context.stats.store_raw(
-        &snapshot.id,
-        context.started_at,
-        context.raw_request.as_deref(),
-        context.raw_response.as_deref(),
-    );
+    context.stats.enqueue_settled(entry, limiter_event);
+    // 正文仅在开启调试落盘时存在，放到阻塞池独立提交，避免热路径同步阻塞。
+    if context.raw_request.is_some() || context.raw_response.is_some() {
+        let stats = std::sync::Arc::clone(&context.stats);
+        let id = snapshot.id.clone();
+        let started_at = context.started_at;
+        let raw_req = context.raw_request.clone();
+        let raw_resp = context.raw_response.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::spawn_task(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    stats.store_raw(&id, started_at, raw_req.as_deref(), raw_resp.as_deref());
+                })
+                .await;
+            });
+        } else {
+            stats.store_raw(&id, started_at, raw_req.as_deref(), raw_resp.as_deref());
+        }
+    }
     logging::verbose(
         "[Stats]",
         &format!(

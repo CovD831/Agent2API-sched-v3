@@ -133,8 +133,21 @@ impl Recorder {
             ))?;
             recover_interrupted(&tx)?;
             let cutoff = logging::now_ms().saturating_sub(RETENTION_DAYS * 86_400_000);
-            sql(tx.execute("DELETE FROM maintenance_runs WHERE status != 'running' AND (started_at < ?1 OR id IN (SELECT id FROM maintenance_runs WHERE status != 'running' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?2))", params![cutoff, MAX_RECORDS]))?;
-            sql(tx.execute("DELETE FROM maintenance_items WHERE NOT EXISTS (SELECT 1 FROM maintenance_runs r WHERE r.id = maintenance_items.run_id)", []))?;
+            let expired_run_ids = {
+                let mut stmt = sql(tx.prepare(
+                    "SELECT id FROM maintenance_runs WHERE status != 'running' AND (started_at < ?1 OR id IN (SELECT id FROM maintenance_runs WHERE status != 'running' ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?2))",
+                ))?;
+                let rows = sql(stmt.query_map(params![cutoff, MAX_RECORDS], |row| row.get::<_, String>(0)))?;
+                sql(rows.collect::<rusqlite::Result<Vec<_>>>())?
+            };
+            if !expired_run_ids.is_empty() {
+                let mut del_items = sql(tx.prepare("DELETE FROM maintenance_items WHERE run_id = ?1"))?;
+                let mut del_run = sql(tx.prepare("DELETE FROM maintenance_runs WHERE id = ?1"))?;
+                for run_id in &expired_run_ids {
+                    sql(del_items.execute(params![run_id]))?;
+                    sql(del_run.execute(params![run_id]))?;
+                }
+            }
             sql(tx.commit())
         }).ok_or_else(|| "维护记录数据库繁忙".to_string()).and_then(|result| result);
         if let Err(error) = result {

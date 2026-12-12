@@ -80,7 +80,7 @@ fn memory(caller: &mut Caller<'_, State>) -> wasmtime::Result<Memory> {
         .ok_or_else(|| wasmtime::Error::msg("Wasm 缺少内存导出"))
 }
 
-fn read(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::Result<Vec<u8>> {
+fn parse_call_input(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::Result<Value> {
     let limit = caller.data().context.message_limit();
     if pointer < 0 || length < 0 {
         return Err(wasmtime::Error::msg("Wasm 消息长度无效"));
@@ -93,7 +93,7 @@ fn read(caller: &mut Caller<'_, State>, pointer: i32, length: i32) -> wasmtime::
     let end = (pointer as usize).checked_add(length as usize).ok_or_else(|| wasmtime::Error::msg("Wasm 内存越界"))?;
     let data = memory.data(&*caller).get(pointer as usize..end)
         .ok_or_else(|| wasmtime::Error::msg("Wasm 内存越界"))?;
-    Ok(data.to_vec())
+    serde_json::from_slice(data).map_err(|_| wasmtime::Error::msg("Wasm 主程序调用不是 JSON"))
 }
 
 impl Runtime {
@@ -112,10 +112,12 @@ impl Runtime {
                 let allocation = crate::server::core::runtime_capacity::Allocation::new(
                     (len.max(0) as usize).saturating_mul(4))
                     .map_err(|error| wasmtime::Error::msg(error.message))?;
-                let bytes = read(&mut caller, ptr, len)?;
-                let input: Value = serde_json::from_slice(&bytes).map_err(|_| wasmtime::Error::msg("Wasm 主程序调用不是 JSON"))?;
-                let method = input["method"].as_str().ok_or_else(|| wasmtime::Error::msg("Wasm 调用缺少方法"))?;
-                let result = caller.data_mut().context.invoke_at(method, input["params"].clone(), received).await;
+                let mut input = parse_call_input(&mut caller, ptr, len)?;
+                let method = input.get("method").and_then(Value::as_str)
+                    .ok_or_else(|| wasmtime::Error::msg("Wasm 调用缺少方法"))?.to_string();
+                let params = input.get_mut("params").map(Value::take).unwrap_or(Value::Null);
+                drop(input);
+                let result = caller.data_mut().context.invoke_at(&method, params, received).await;
                 let upstream_bytes = caller.data_mut().context.progress.take();
                 if result.is_ok() && upstream_bytes > 0 && caller.data().budget.is_adaptive() {
                     caller.data_mut().context.spin_calls = 0;
@@ -123,17 +125,24 @@ impl Runtime {
                     let grant = caller.data_mut().budget.replenish(remaining, upstream_bytes);
                     if grant > 0 { caller.set_fuel(remaining.saturating_add(grant))?; }
                 }
-                drop(input);
-                drop(bytes);
                 drop(allocation);
-                let result = match result {
-                    Ok(result) => json!({ "result": result }),
-                    Err(error) => json!({ "error": error }),
+                let reply = match result {
+                    Ok(Value::Null) => br#"{"result":null}"#.to_vec(),
+                    other => {
+                        let wrapped = match other {
+                            Ok(result) => json!({ "result": result }),
+                            Err(error) => json!({ "error": error }),
+                        };
+                        let reply_alloc = crate::server::core::runtime_capacity::Allocation::new(
+                            crate::server::core::runtime_capacity::value_bytes(&wrapped))
+                            .map_err(|error| wasmtime::Error::msg(error.message))?;
+                        let serialized = serde_json::to_vec(&wrapped)
+                            .map_err(|_| wasmtime::Error::msg("Wasm 回应序列化失败"))?;
+                        drop(wrapped);
+                        drop(reply_alloc);
+                        serialized
+                    }
                 };
-                let allocation = crate::server::core::runtime_capacity::Allocation::new(
-                    crate::server::core::runtime_capacity::value_bytes(&result))
-                    .map_err(|error| wasmtime::Error::msg(error.message))?;
-                let reply = serde_json::to_vec(&result).map_err(|_| wasmtime::Error::msg("Wasm 回应序列化失败"))?;
                 let reply_limit = caller.data().context.message_limit();
                 if reply.len() > reply_limit {
                     caller.data_mut().input_oversize = Some((reply.len(), reply_limit));
@@ -142,8 +151,6 @@ impl Runtime {
                 caller.data().reply_memory.resize(reply.len()).map_err(|error| wasmtime::Error::msg(error.message))?;
                 let length = reply.len() as i32;
                 caller.data_mut().reply = reply;
-                drop(result);
-                drop(allocation);
                 Ok(length)
             })
         }).map_err(|error| error.to_string())?;

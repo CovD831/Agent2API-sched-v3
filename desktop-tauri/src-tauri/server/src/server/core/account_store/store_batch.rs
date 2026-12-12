@@ -18,7 +18,6 @@ use serde_json::{json, Map, Value};
 
 use crate::server::core::account_store::sql;
 use crate::server::core::account_store::state::StoredAccount;
-use crate::server::core::account_store::store_view::Visibility;
 use crate::server::core::account_store::store::{AccountStore, AccountStoreError};
 use crate::server::core::account_store::store_crud::normalize_max_concurrent;
 use crate::server::core::account_store::store_util::truncate_chars;
@@ -197,8 +196,9 @@ impl AccountStore {
         // 它们的会话映射必须作废（见 `store_crud::update_account` 的说明）。
         // 收集起来在写库、放锁之后再动作注册表（两把锁不嵌套）。
         let mut disabled_catpaw: Vec<(String, String)> = Vec::new();
+        let mut fetched = self.records_by_ids(&_guard, ids);
         for id in ids {
-            let Some(mut record) = self.record_by_id(&_guard, id) else {
+            let Some(mut record) = fetched.remove(id) else {
                 failed.push(json!({ "id": id, "error": "账号不存在" }));
                 continue;
             };
@@ -297,17 +297,9 @@ impl AccountStore {
         for (id, provider) in disabled_catpaw {
             self.invalidate_catpaw_sessions(&id, &provider);
         }
-        // 快照要在写入之后给（前端拿到的是最新状态）。批量改的是代理/启用状态，
-        // 都不影响列表顺序与优先级，所以重新读一次全量拿到的就是正确快照。
-        // 这里**重新取一次锁**而不是复用上面那把：那把已经在动注册表之前放掉了
-        // （两把锁不嵌套的纪律，见 `disabled_catpaw` 的说明），而中间那段时间
-        // 别的写者可能已经改过库 —— 重取 + 重读保证快照是**当下**的真相，
-        // 而不是「放锁前那一瞬」的。读一次全量的成本在批量入口可接受
-        // （批量本来就是低频、少量条目的操作）。
-        let snapshot = {
-            let guard = self.guard();
-            self.snapshot(&self.load(&guard), Visibility::UserFacing)
-        };
+        // 复用增量维护的 RoutingSnapshot 构建与 `snapshot()` 逐字段一致的公开列表，
+        // 避免数千账号规模下每次批量改代理/开关都全表 AES-GCM 解密并长持 `Db` 互斥锁。
+        let snapshot = self.list_visible_accounts();
         // 摘要文案：与 Node 版逐字一致（enabled 与 proxy 两种说法）
         let mut summary: Vec<String> = Vec::new();
         if patch_object.contains_key("enabled") {
@@ -402,6 +394,12 @@ impl AccountStore {
         // 待删的 id：先逐条校验（受保护 / 不存在），全部通过后一次性进事务。
         // 「存在性」用主键查询判（不再读全量），选中几个就查几行。
         let mut targets: Vec<String> = Vec::new();
+        let unprotected_ids: Vec<String> = ids
+            .iter()
+            .filter(|id| !protected.iter().any(|(target, _)| target == *id))
+            .cloned()
+            .collect();
+        let mut fetched = self.records_by_ids(&_guard, &unprotected_ids);
         for id in ids {
             // 受保护的账号（三家桌面端实时登录态）与「不存在」一样记入 failed，
             // 但不中断整批 —— 与 remove_account 的拒绝口径一致
@@ -409,7 +407,7 @@ impl AccountStore {
                 failed.push(json!({ "id": id, "error": reason }));
                 continue;
             }
-            match self.record_by_id(&_guard, id) {
+            match fetched.remove(id) {
                 Some(record) => {
                     removed.push(json!({ "id": id, "name": record.name() }));
                     removed_owners.push((id.clone(), record.provider()));
@@ -419,9 +417,9 @@ impl AccountStore {
             }
         }
         if targets.is_empty() {
-            // 没有任何一条可删：不写库，直接给当前快照
-            let state = self.load(&_guard);
-            return Ok(json!({ "removed": removed, "failed": failed, "list": self.snapshot(&state, Visibility::UserFacing) }));
+            // 没有任何一条可删：先放锁，再复用增量快照返回列表
+            drop(_guard);
+            return Ok(json!({ "removed": removed, "failed": failed, "list": self.list_visible_accounts() }));
         }
         // 整批一个事务：删除要么全生效、要么一条都不删
         self.with_conn_mut(&_guard, |conn| {
@@ -431,8 +429,6 @@ impl AccountStore {
             }
             tx.commit()
         })?;
-        let state = self.load(&_guard);
-        let snapshot = self.snapshot(&state, Visibility::UserFacing);
         let names: String = removed
             .iter()
             .filter_map(|item| item.get("name").and_then(Value::as_str))
@@ -451,11 +447,12 @@ impl AccountStore {
                 }
             ),
         );
-        // 落盘完成后作废这些账号的 CatPaw 会话映射（放锁，见本函数说明）
+        // 落盘完成后先放锁，再作废会话映射并读取增量公开快照（两把锁不嵌套）
         drop(_guard);
         for (id, provider) in removed_owners {
             self.invalidate_catpaw_sessions(&id, &provider);
         }
+        let snapshot = self.list_visible_accounts();
         Ok(json!({ "removed": removed, "failed": failed, "list": snapshot }))
     }
 

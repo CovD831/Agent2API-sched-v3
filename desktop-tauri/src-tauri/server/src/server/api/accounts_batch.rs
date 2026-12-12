@@ -35,18 +35,18 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
         .trim()
         .to_string();
 
-    let result = match action.as_str() {
-        "remove" => state.store().batch_remove(&ids),
+    let patch_to_apply: Option<Value> = match action.as_str() {
+        "remove" => None,
         "enable" | "disable" => {
             let enabled = action == "enable";
-            state.store().batch_update(&ids, &json!({ "enabled": enabled }))
+            Some(json!({ "enabled": enabled }))
         }
         "proxy" => {
             // 允许 proxy=null（批量改为直连）；缺字段是显式报错
             let Some(target) = payload.get("proxy") else {
                 return management_error(400, "批量修改代理时缺少 proxy 字段");
             };
-            state.store().batch_update(&ids, &json!({ "proxy": target }))
+            Some(json!({ "proxy": target }))
         }
         "concurrency" => {
             // 并发上限（0 = 不限）；缺字段是显式报错，值本身由 store 归一
@@ -54,15 +54,13 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
             let Some(target) = payload.get("maxConcurrent") else {
                 return management_error(400, "批量设置并发上限时缺少 maxConcurrent 字段");
             };
-            state
-                .store()
-                .batch_update(&ids, &json!({ "maxConcurrent": target }))
+            Some(json!({ "maxConcurrent": target }))
         }
         "usageQuery" => {
             let Some(target) = payload.get("usageQuery") else {
                 return management_error(400, "批量查询设置缺少 usageQuery 字段");
             };
-            state.store().batch_update(&ids, &json!({ "usageQuery": target }))
+            Some(json!({ "usageQuery": target }))
         }
         "limiters" => {
             let Some(mode) = payload.get("limiterMode") else {
@@ -76,7 +74,7 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
             if let Some(rules) = payload.get("limiters") {
                 patch.insert("limiters".to_string(), rules.clone());
             }
-            state.store().batch_update(&ids, &Value::Object(patch))
+            Some(Value::Object(patch))
         }
         other => {
             return management_error(
@@ -87,6 +85,17 @@ pub async fn batch_accounts(state: &ServerState, body: &Bytes) -> Response {
                 ),
             )
         }
+    };
+
+    let store = state.store().clone();
+    let result = match tokio::task::spawn_blocking(move || match patch_to_apply {
+        None => store.batch_remove(&ids),
+        Some(patch) => store.batch_update(&ids, &patch),
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => return management_error(500, "批量账号任务执行中断"),
     };
 
     match result {

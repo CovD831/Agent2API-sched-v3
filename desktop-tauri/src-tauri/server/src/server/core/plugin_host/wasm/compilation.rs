@@ -13,9 +13,65 @@ static ALLOCATION: AtomicU8 = AtomicU8::new(0);
 pub(super) const MAX_WASM_STACK_BYTES: usize = 512 * 1024;
 const MAX_WASM_MEMORY_BYTES: usize = super::manifest::MAX_MEMORY_MIB * 1024 * 1024;
 const ENV_WASM_POOL_SLOTS: &str = "AGENT2API_WASM_POOL_SLOTS";
+const ENV_WASM_KEEP_RESIDENT_KIB: &str = "AGENT2API_WASM_KEEP_RESIDENT_KIB";
+const ENV_WASM_WARM_SLOTS: &str = "AGENT2API_WASM_WARM_SLOTS";
+const ENV_WASM_DECOMMIT_BATCH: &str = "AGENT2API_WASM_DECOMMIT_BATCH";
 const MIN_WASM_POOL_SLOTS: usize = 64;
 const MIN_DEFAULT_WASM_POOL_SLOTS: usize = 256;
 const POOL_SLOT_HEADROOM: usize = 64;
+const DEFAULT_LINEAR_KEEP_RESIDENT_KIB: usize = 2048;
+const MAX_LINEAR_KEEP_RESIDENT_KIB: usize = 16 * 1024;
+const DEFAULT_TABLE_KEEP_RESIDENT_BYTES: usize = 64 * 1024;
+const DEFAULT_ASYNC_STACK_KEEP_RESIDENT_BYTES: usize = 64 * 1024;
+const DEFAULT_WARM_SLOTS: usize = 64;
+const DEFAULT_DECOMMIT_BATCH: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WasmPoolTuning {
+    linear_keep_resident_bytes: usize,
+    table_keep_resident_bytes: usize,
+    async_stack_keep_resident_bytes: usize,
+    max_unused_warm_slots: u32,
+    decommit_batch_size: usize,
+}
+
+fn parse_env_usize(raw: Option<&str>) -> Option<usize> {
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<usize>().ok())
+}
+
+fn resolve_wasm_pool_tuning(
+    slot_count: u32,
+    keep_resident_kib: Option<&str>,
+    warm_slots: Option<&str>,
+    decommit_batch: Option<&str>,
+) -> WasmPoolTuning {
+    let keep_kib = parse_env_usize(keep_resident_kib)
+        .unwrap_or(DEFAULT_LINEAR_KEEP_RESIDENT_KIB)
+        .min(MAX_LINEAR_KEEP_RESIDENT_KIB);
+    let keep_bytes = keep_kib.saturating_mul(1024).min(MAX_WASM_MEMORY_BYTES);
+    let warm = parse_env_usize(warm_slots)
+        .unwrap_or(DEFAULT_WARM_SLOTS)
+        .clamp(1, slot_count.max(1) as usize) as u32;
+    let batch = parse_env_usize(decommit_batch)
+        .unwrap_or(DEFAULT_DECOMMIT_BATCH)
+        .clamp(1, 128);
+    WasmPoolTuning {
+        linear_keep_resident_bytes: keep_bytes,
+        table_keep_resident_bytes: if keep_bytes == 0 { 0 } else { DEFAULT_TABLE_KEEP_RESIDENT_BYTES },
+        async_stack_keep_resident_bytes: if keep_bytes == 0 { 0 } else { DEFAULT_ASYNC_STACK_KEEP_RESIDENT_BYTES },
+        max_unused_warm_slots: warm,
+        decommit_batch_size: batch,
+    }
+}
+
+fn wasm_pool_tuning(slot_count: u32) -> WasmPoolTuning {
+    let keep = std::env::var(ENV_WASM_KEEP_RESIDENT_KIB).ok();
+    let warm = std::env::var(ENV_WASM_WARM_SLOTS).ok();
+    let batch = std::env::var(ENV_WASM_DECOMMIT_BATCH).ok();
+    resolve_wasm_pool_tuning(slot_count, keep.as_deref(), warm.as_deref(), batch.as_deref())
+}
 
 fn resolve_wasm_pool_slots(
     env_override: Option<&str>,
@@ -61,15 +117,21 @@ fn engine() -> Result<Engine, String> {
         let mut fallback = config.clone();
         let pooling = cfg!(all(target_pointer_width = "64", target_os = "linux"));
         // Windows 表池会提前提交全部表空间；仅 Linux 使用底层池。
-        // 槽位释放时将线性内存/表/异步栈的常驻保留全部归零，并以 batch=1 立即 madvise(MADV_DONTNEED)
-        // 归还物理页，同时按实际并发上限（或 AGENT2API_WASM_POOL_SLOTS）收敛槽位数以降低 VMA/PTE 开销。
+        // 保留受控常驻工作集（默认 2 MiB 线性内存 + 64 KiB 表/异步栈 + 64 温槽 + batch=16）
+        // 以避免高频并发下每次请求都触发 madvise(MADV_DONTNEED) 与数万次/秒缺页零填充；
+        // 超出常驻上限的大体量临时页仍会在回收时立即归还内核，且桌面端可通过
+        // AGENT2API_WASM_KEEP_RESIDENT_KIB=0 切回零常驻。
         if pooling {
             let count = wasm_pool_slots();
+            let tuning = wasm_pool_tuning(count);
             let mut pool = PoolingAllocationConfig::default();
             pool.total_core_instances(count).total_memories(count).total_tables(count * 2).total_stacks(count)
                 .max_memory_size(MAX_WASM_MEMORY_BYTES).max_tables_per_module(2).table_elements(100_000)
-                .max_unused_warm_slots(8).linear_memory_keep_resident(0)
-                .table_keep_resident(0).async_stack_keep_resident(0).decommit_batch_size(1);
+                .max_unused_warm_slots(tuning.max_unused_warm_slots)
+                .linear_memory_keep_resident(tuning.linear_keep_resident_bytes)
+                .table_keep_resident(tuning.table_keep_resident_bytes)
+                .async_stack_keep_resident(tuning.async_stack_keep_resident_bytes)
+                .decommit_batch_size(tuning.decommit_batch_size);
             config.memory_reservation(MAX_WASM_MEMORY_BYTES as u64).memory_guard_size(64 * 1024)
                 .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
         }
@@ -171,5 +233,27 @@ mod tests {
             resolve_wasm_pool_slots(Some("999999"), &default_settings),
             POOL_EXECUTIONS as u32
         );
+    }
+
+    #[test]
+    fn wasm_pool_tuning_defaults_keep_hot_working_set_and_respect_zero_override() {
+        let default_tuning = resolve_wasm_pool_tuning(256, None, None, None);
+        assert_eq!(default_tuning.linear_keep_resident_bytes, 2 * 1024 * 1024);
+        assert_eq!(default_tuning.table_keep_resident_bytes, 64 * 1024);
+        assert_eq!(default_tuning.async_stack_keep_resident_bytes, 64 * 1024);
+        assert_eq!(default_tuning.max_unused_warm_slots, 64);
+        assert_eq!(default_tuning.decommit_batch_size, 16);
+
+        let zero_tuning = resolve_wasm_pool_tuning(256, Some("0"), Some("8"), Some("1"));
+        assert_eq!(zero_tuning.linear_keep_resident_bytes, 0);
+        assert_eq!(zero_tuning.table_keep_resident_bytes, 0);
+        assert_eq!(zero_tuning.async_stack_keep_resident_bytes, 0);
+        assert_eq!(zero_tuning.max_unused_warm_slots, 8);
+        assert_eq!(zero_tuning.decommit_batch_size, 1);
+
+        let clamped = resolve_wasm_pool_tuning(32, Some("999999"), Some("500"), Some("999"));
+        assert_eq!(clamped.linear_keep_resident_bytes, MAX_LINEAR_KEEP_RESIDENT_KIB * 1024);
+        assert_eq!(clamped.max_unused_warm_slots, 32);
+        assert_eq!(clamped.decommit_batch_size, 128);
     }
 }
