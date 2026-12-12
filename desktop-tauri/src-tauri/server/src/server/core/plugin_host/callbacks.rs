@@ -195,7 +195,7 @@ impl Host {
         let value = |key: &str| params.get(key).cloned().unwrap_or(serde_json::Value::Null);
 
         let authorization = match method.as_str() {
-            "script.http.open" | "script.http.read" | "script.http.close" | "script.protocol.request"
+            "script.http.open" | "script.http.read" | "script.http.close" | "script.protocol.request" | "script.protocol.body"
             | "script.stream.open" | "script.stream.push" | "script.stream.close"
             | "script.ws.open" | "script.ws.read" | "script.ws.send" | "script.ws.abort" | "script.proxy.resolve" | "script.signature"
             | "script.catalog.refresh" => {
@@ -256,6 +256,7 @@ impl Host {
             "script.signature" => Ok(crate::server::core::protocol::antigravity_signature_cache::lookup_call(&text("session"), &text("call"))
                 .map(serde_json::Value::String).unwrap_or(serde_json::Value::Null)),
             "script.protocol.request" => super::script::convert_request(&params),
+            "script.protocol.body" => super::script::read_request_body(&params),
             "script.stream.open" => super::script::open_stream(&params),
             "script.stream.push" => super::script::push_stream(&params),
             "script.stream.close" => { super::script::close_stream(&params); Ok(serde_json::Value::Null) }

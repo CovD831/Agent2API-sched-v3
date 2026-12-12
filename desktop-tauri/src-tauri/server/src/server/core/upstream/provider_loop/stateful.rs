@@ -285,17 +285,21 @@ async fn attempt_stateful(
     }) {
         let prepared =
             super::super::native_payload::prepare(ctx, native, provider_id, target.account.as_ref(), degraded);
-        crate::server::core::plugin_host::script::native::forward(
-            provider_id,
-            target.account_id.as_deref().unwrap_or(""),
-            prepared.body.into_owned(),
-            ctx.client_headers,
-            target.proxy.clone(),
-            native.protocol,
-            &model,
-            ctx.stream,
+        Box::pin(super::super::plugin_forward::with_ttft_rescue(
+            adapter.allows_ttft_rescue(),
             ctx.telemetry,
-        )
+            Box::pin(crate::server::core::plugin_host::script::native::forward(
+                provider_id,
+                target.account_id.as_deref().unwrap_or(""),
+                prepared.body.into_owned(),
+                ctx.client_headers,
+                target.proxy.clone(),
+                native.protocol,
+                &model,
+                ctx.stream,
+                ctx.telemetry,
+            )),
+        ))
         .await
     } else if ctx.native.is_some_and(|native| native.requires_native()) {
         Err(

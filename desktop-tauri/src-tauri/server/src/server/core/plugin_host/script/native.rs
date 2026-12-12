@@ -44,14 +44,31 @@ pub async fn forward(
         .ok_or_else(|| GatewayError::with_status(503, "脚本提供商尚未就绪"))?;
     let lease = host.activity.acquire().ok_or_else(|| GatewayError::with_status(503, "插件正在切换"))?;
     let model = body["model"].as_str().unwrap_or("").to_string();
-    let mut params = json!({ "provider": provider, "account": account, "body": body,
+    let session = crate::server::core::upstream::plugin_session_id(headers, &body);
+    let mut body_scope = super::body_store::register(&body);
+    let (wire_body, body_ref, body_hints) = if let Some(scope) = &body_scope {
+        (
+            super::body_store::slim_body(&body),
+            Some(scope.id().to_string()),
+            Some(super::body_store::extract_hints(&body)),
+        )
+    } else {
+        (body, None, None)
+    };
+    let mut params = json!({ "provider": provider, "account": account, "body": wire_body,
         "headers": headers.iter().filter_map(|(key, value)| value.to_str().ok().map(|value| (key.as_str().to_string(), Value::String(value.to_string())))).collect::<serde_json::Map<String, Value>>(),
         "proxy": proxy.as_ref().map(crate::server::core::proxies::chain::wire_json).transpose()
             .map_err(|message| GatewayError::with_status(502, message))?,
-        "session": crate::server::core::upstream::plugin_session_id(headers, &body),
+        "session": session,
         "wire_model": model, "native_protocol": protocol.as_str(),
         "script_trace": super::trace::register(telemetry),
     });
+    if let (Some(body_ref), Some(body_hints)) = (body_ref, body_hints) {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("script_body_ref".into(), Value::String(body_ref));
+            obj.insert("script_body_hints".into(), body_hints);
+        }
+    }
     account_egress::apply(&mut params)?;
     let call = host.open_stream("conversation", params).await.map_err(|error| GatewayError::with_status(502, error))?;
     let id = call.id;
@@ -77,6 +94,7 @@ pub async fn forward(
     let source = RpcStream::with_pending(adapter.provider_id(), host, id, events, None,
         telemetry.clone(), None, None, lease).raw();
     opening.handoff();
+    drop(body_scope.take());
     if head.status >= 400 {
         let source = crate::server::core::upstream::stall::idle_guard(source.boxed(),
             Duration::from_millis(crate::server::config::timeout_settings().stream_idle_ms()));

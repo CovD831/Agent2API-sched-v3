@@ -69,42 +69,67 @@ export function cancel(id) {
 
 export function cancelAll() { for (const id of calls.keys()) cancel(id) }
 
-export async function listen(handler) {
-  let remainder = Buffer.alloc(0)
-  for await (const bytes of process.stdin) {
-    remainder = Buffer.concat([remainder, bytes])
-    for (;;) {
-      const end = remainder.indexOf(10)
-      if (end < 0) break
-      if (end + 1 > MAX_LINE) throw new Error("Plugin input exceeded its limit")
-      const line = remainder.subarray(0, end)
-      remainder = remainder.subarray(end + 1)
-      if (!line.length) continue
-      const frame = JSON.parse(line.toString("utf8"))
-      if (!frame.method) {
-        const callback = pending.get(frame.id)
-        if (!callback) continue
-        pending.delete(frame.id); clearTimeout(callback.timer)
-        if (frame.error) callback.reject(Object.assign(new Error(frame.error.message), { code: frame.error.code }))
-        else callback.resolve(frame.result)
-        continue
+export function createLineFramer(onLine, maxLine = MAX_LINE) {
+  let chunks = []
+  let bufferedBytes = 0
+  return async function push(input) {
+    const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input)
+    let offset = 0
+    while (offset < bytes.byteLength) {
+      const newline = bytes.indexOf(10, offset)
+      if (newline < 0) {
+        const tail = offset === 0 ? bytes : bytes.subarray(offset)
+        bufferedBytes += tail.byteLength
+        if (bufferedBytes >= maxLine) throw new Error("Plugin input exceeded its limit")
+        chunks.push(tail)
+        break
       }
-      if (frame.method === "credit") {
-        const call = calls.get(frame.params?.id)
-        if (call && Number.isSafeInteger(frame.params.n) && frame.params.n > 0) {
-          call.credit = Math.min(WINDOW, call.credit + frame.params.n)
-          for (const resume of call.waiters.splice(0)) resume()
-        }
-        continue
+      const part = bytes.subarray(offset, newline)
+      const lineLength = bufferedBytes + part.byteLength
+      if (lineLength + 1 > maxLine) throw new Error("Plugin input exceeded its limit")
+      offset = newline + 1
+      let line
+      if (chunks.length === 0) {
+        line = part
+      } else {
+        if (part.byteLength > 0) chunks.push(part)
+        line = Buffer.concat(chunks, lineLength)
+        chunks = []
+        bufferedBytes = 0
       }
-      if (frame.method === "abort") {
-        cancel(frame.params?.id)
-        await send({ id: frame.id, result: null })
-        continue
-      }
-      void handler(frame).catch(() => {})
+      if (line.byteLength > 0) await onLine(line)
     }
-    if (remainder.byteLength >= MAX_LINE) throw new Error("Plugin input exceeded its limit")
+  }
+}
+
+export async function listen(handler) {
+  const push = createLineFramer(async (line) => {
+    const frame = JSON.parse(line.toString("utf8"))
+    if (!frame.method) {
+      const callback = pending.get(frame.id)
+      if (!callback) return
+      pending.delete(frame.id); clearTimeout(callback.timer)
+      if (frame.error) callback.reject(Object.assign(new Error(frame.error.message), { code: frame.error.code }))
+      else callback.resolve(frame.result)
+      return
+    }
+    if (frame.method === "credit") {
+      const call = calls.get(frame.params?.id)
+      if (call && Number.isSafeInteger(frame.params.n) && frame.params.n > 0) {
+        call.credit = Math.min(WINDOW, call.credit + frame.params.n)
+        for (const resume of call.waiters.splice(0)) resume()
+      }
+      return
+    }
+    if (frame.method === "abort") {
+      cancel(frame.params?.id)
+      await send({ id: frame.id, result: null })
+      return
+    }
+    void handler(frame).catch(() => {})
+  })
+  for await (const bytes of process.stdin) {
+    await push(bytes)
   }
   cancelAll()
   for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error("Host disconnected")) }

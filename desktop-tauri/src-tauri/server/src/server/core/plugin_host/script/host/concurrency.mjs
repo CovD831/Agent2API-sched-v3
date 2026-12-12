@@ -1,4 +1,4 @@
-import { getAuth } from "./accounts.mjs"
+import { getAuth, invalidateAuthCache } from "./accounts.mjs"
 import { scope } from "./fetch.mjs"
 
 const gates = new Map()
@@ -34,8 +34,9 @@ export async function acquire(provider) {
   const key = provider.id
   const gate = gates.get(key) ?? { accounts: new Map(), waiters: [] }
   gates.set(key, gate)
-  return new Promise((resolve, reject) => {
-    const waiter = { limit, accounts: provider.maxAccounts || 0, account: context.account, signal: context.signal, resolve, cancel: null }
+  let grantedSync = false
+  const release = await new Promise((resolve, reject) => {
+    const waiter = { limit, accounts: provider.maxAccounts || 0, account: context.account, signal: context.signal, resolve: fn => { grantedSync = true; resolve(fn) }, cancel: null }
     waiter.cancel = () => {
       const index = gate.waiters.indexOf(waiter)
       if (index >= 0) gate.waiters.splice(index, 1)
@@ -46,5 +47,9 @@ export async function acquire(provider) {
     gate.waiters.push(waiter)
     context.signal.addEventListener("abort", waiter.cancel, { once: true })
     pump(key, gate)
+    if (!grantedSync) {
+      waiter.resolve = fn => { invalidateAuthCache(context); resolve(fn) }
+    }
   })
+  return release
 }

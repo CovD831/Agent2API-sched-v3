@@ -908,6 +908,11 @@ impl ProviderAdapter for RpcAdapter {
         self.is_stateful() || self.metadata().host.options.wasm.is_some()
     }
 
+    fn allows_ttft_rescue(&self) -> bool {
+        let meta = self.metadata();
+        !meta.capabilities.stateful || (meta.host.options.script && !meta.stop_on_error)
+    }
+
     fn supports_account_user_agent(&self) -> bool {
         self.metadata().account_user_agent
             && !crate::server::core::user_agent::builtin_agent_plugin(self.id)
@@ -1154,12 +1159,31 @@ impl ProviderAdapter for RpcAdapter {
 
     fn ensure_access_token<'a>(
         &'a self,
-        _store: &'a AccountStore,
+        store: &'a AccountStore,
         account_id: &'a str,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String, GatewayError>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let meta = self.metadata();
+            if meta.host.options.script && !account_id.is_empty() {
+                let store = store.clone();
+                let id = account_id.to_string();
+                let provider = self.id;
+                let supports_refresh = meta.capabilities.refresh;
+                if let Ok(Some(record)) =
+                    crate::server::core::blocking::run(move || store.plugin_account(&id)).await
+                {
+                    if let Some(token) = fresh_script_access_token(
+                        &record,
+                        provider,
+                        supports_refresh,
+                        crate::server::logging::now_ms(),
+                    ) {
+                        return Ok(token);
+                    }
+                }
+            }
             let value = self
                 .network(proto::methods::gateway::TOKEN_ENSURE, self.with_account(account_id))
                 .await?;
@@ -1354,7 +1378,18 @@ impl ProviderAdapter for RpcAdapter {
             } else { (None, None) };
             let mut params = self.base();
             params.insert("account".into(), Value::String(account_id.to_string()));
-            params.insert("body".into(), body.clone());
+            let mut body_scope = if host.options.script {
+                super::script::register_body(body)
+            } else {
+                None
+            };
+            if let Some(scope) = &body_scope {
+                params.insert("body".into(), super::script::slim_body(body));
+                params.insert("script_body_ref".into(), Value::String(scope.id().to_string()));
+                params.insert("script_body_hints".into(), super::script::extract_body_hints(body));
+            } else {
+                params.insert("body".into(), body.clone());
+            }
             params.insert("headers".into(), headers_json(client_headers));
             // ── 恒发 `stream: true` ────────────────────────────────
             // 客户端要不要流式是**网关**的事：非流式时网关自己把帧聚合成
@@ -1535,6 +1570,7 @@ impl ProviderAdapter for RpcAdapter {
                 }
                 super::StreamEvent::Chunk(bytes) => {
                     let status = 200;
+                    drop(body_scope.take());
                     let conversation = opening.take().and_then(ErrorBodyScope::handoff_conversation);
                     return execution
                         .finish_stream(id, status, stream, events, Some(bytes), wire_model, telemetry, None, lease, conversation, workbuddy_failure, prepared_tools.and_then(|prepared| prepared.context))
@@ -1542,6 +1578,7 @@ impl ProviderAdapter for RpcAdapter {
                 }
             };
 
+            drop(body_scope.take());
             let conversation = opening.take().and_then(ErrorBodyScope::handoff_conversation);
             execution.finish_stream(id, head.status, stream, events, None, wire_model, telemetry, Some(head.headers), lease, conversation, workbuddy_failure, prepared_tools.and_then(|prepared| prepared.context))
                 .await
@@ -2598,4 +2635,187 @@ fn headers_json(headers: &HeaderMap) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// 脚本宿主默认刷新提前量（与 `script/host/accounts.mjs::refreshLead` 默认值一致：5 分钟）。
+const SCRIPT_TOKEN_FASTPATH_LEAD_MS: i64 = 300_000;
+
+/// 若本地账号库里已保存未过期且非待重登的脚本凭据，直接返回 token 跳过一次阻塞的
+/// `TOKEN_ENSURE` Bun 管道往返；临期/缺失/待重登/异常仍回落 `TOKEN_ENSURE`，且
+/// `conversation` 内仍会按插件自定义 `refreshLead` 执行权威刷新。
+fn fresh_script_access_token(
+    record: &Value,
+    provider: &str,
+    supports_refresh: bool,
+    now_ms: i64,
+) -> Option<String> {
+    if record.get("provider").and_then(Value::as_str) != Some(provider) {
+        return None;
+    }
+    if record.pointer("/public/enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    if record.pointer("/public/needsRelogin").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let secret = record.get("secret").and_then(Value::as_object)?;
+    if secret.get("agent2apiAuthRemoved").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if secret.get("agent2apiSignIn").and_then(Value::as_str) == Some("expired") {
+        return None;
+    }
+    if secret.get("localProvider").and_then(Value::as_str) == Some(provider) {
+        return Some(String::new());
+    }
+    match secret.get("type").and_then(Value::as_str) {
+        Some("api") => secret
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string),
+        Some("oauth") => {
+            let access = secret
+                .get("access")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())?;
+            if !supports_refresh {
+                return Some(access.to_string());
+            }
+            let expires = secret.get("expires").and_then(|value| {
+                value
+                    .as_i64()
+                    .or_else(|| value.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
+            });
+            match expires {
+                None | Some(0) => Some(access.to_string()),
+                Some(exp) if exp > now_ms.saturating_add(SCRIPT_TOKEN_FASTPATH_LEAD_MS) => {
+                    Some(access.to_string())
+                }
+                Some(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod script_fastpath_tests {
+    use super::fresh_script_access_token;
+    use serde_json::json;
+
+    #[test]
+    fn oauth_fresh_token_hits_fastpath_and_expiring_falls_back() {
+        let now = 1_700_000_000_000i64;
+        let fresh = json!({
+            "provider": "minimax-code",
+            "public": { "enabled": true, "needsRelogin": false },
+            "secret": { "type": "oauth", "access": "tok-live", "refresh": "ref", "expires": now + 600_000 }
+        });
+        assert_eq!(
+            fresh_script_access_token(&fresh, "minimax-code", true, now).as_deref(),
+            Some("tok-live")
+        );
+
+        let expiring = json!({
+            "provider": "minimax-code",
+            "public": { "enabled": true, "needsRelogin": false },
+            "secret": { "type": "oauth", "access": "tok-old", "refresh": "ref", "expires": now + 60_000 }
+        });
+        assert!(fresh_script_access_token(&expiring, "minimax-code", true, now).is_none());
+        assert_eq!(
+            fresh_script_access_token(&expiring, "minimax-code", false, now).as_deref(),
+            Some("tok-old")
+        );
+
+        let relogin = json!({
+            "provider": "minimax-code",
+            "public": { "enabled": true, "needsRelogin": true },
+            "secret": { "type": "oauth", "access": "tok-live", "refresh": "ref", "expires": now + 600_000 }
+        });
+        assert!(fresh_script_access_token(&relogin, "minimax-code", true, now).is_none());
+
+        let api_key = json!({
+            "provider": "minimax-code",
+            "public": { "enabled": true },
+            "secret": { "type": "api", "key": "sk-123" }
+        });
+        assert_eq!(
+            fresh_script_access_token(&api_key, "minimax-code", true, now).as_deref(),
+            Some("sk-123")
+        );
+    }
+
+    #[test]
+    fn allows_ttft_rescue_enables_remote_script_plugins_but_not_stateful_or_local_cli() {
+        use std::sync::Arc;
+        use agent2api_provider_protocol as proto;
+        use crate::server::core::providers::adapter::ProviderAdapter;
+        use crate::server::core::providers::ProviderKind;
+        use super::super::{Host, HostOptions, RpcAdapter};
+
+        let make_info = |id: &str, stateful: bool| proto::ProviderInfo {
+            id: proto::ProviderId(id.to_string()),
+            label: id.to_string(),
+            order: 0,
+            capabilities: proto::Capabilities {
+                chat: true,
+                stateful,
+                ..Default::default()
+            },
+            login_methods: vec![],
+            default_models: vec![],
+            needs_proxy: false,
+            refusal_finishes: vec![],
+            refusal_markers: vec![],
+            admin_panels: vec![],
+            account_features: None,
+            checkin: None,
+        };
+
+        let non_script_host = Arc::new(Host::new(
+            HostOptions::new("/nonexistent-plugin"),
+            Arc::new(super::super::tests::TestCallbacks),
+        ));
+        let mut script_opts = HostOptions::new("/nonexistent-bun");
+        script_opts.script = true;
+        let script_host = Arc::new(Host::new(
+            script_opts,
+            Arc::new(super::super::tests::TestCallbacks),
+        ));
+
+        let stateful_wasm = RpcAdapter::new(
+            "catpaw".into(),
+            ProviderKind::WorkBuddy,
+            non_script_host.clone(),
+            make_info("catpaw", true),
+        );
+        assert!(!stateful_wasm.allows_ttft_rescue());
+
+        let stateless_wasm = RpcAdapter::new(
+            "autoclaw".into(),
+            ProviderKind::WorkBuddy,
+            non_script_host,
+            make_info("autoclaw", false),
+        );
+        assert!(stateless_wasm.allows_ttft_rescue());
+
+        let remote_script = RpcAdapter::new(
+            "minimax-code".into(),
+            ProviderKind::WorkBuddy,
+            script_host.clone(),
+            make_info("minimax-code", true),
+        );
+        assert!(remote_script.is_stateful());
+        assert!(remote_script.allows_ttft_rescue());
+
+        let mut local_cli_script = RpcAdapter::new(
+            "agy-cli".into(),
+            ProviderKind::WorkBuddy,
+            script_host,
+            make_info("agy-cli", true),
+        );
+        local_cli_script.configure_script_execution(false, true);
+        assert!(!local_cli_script.allows_ttft_rescue());
+    }
 }

@@ -4,7 +4,7 @@ import { scope, untilCancelled } from "./fetch.mjs"
 import { methods, start, poll, callback, cancel } from "./login.mjs"
 import { metadata, listModels, refreshModels, protocolOf, providerInfo, restoreModels, modelForRequest, warmCatalogs, authOptions } from "./models.mjs"
 import { geminiRequest } from "./gemini.mjs"
-import { variantOptions, pluginHeaders, signatureScope } from "./request.mjs"
+import { variantOptions, variantPatch, pluginHeaders, signatureScope } from "./request.mjs"
 import { sdkDefault } from "./catalog.mjs"
 import { classify, responseError } from "./errors.mjs"
 import { checkAllowance, preserveRefreshableSignIn } from "./allowance.mjs"
@@ -18,6 +18,8 @@ import { isLocalProvider, localAddress, localErrorPolicy, localRequest } from ".
 import { checkLocalProxy } from "./local-process.mjs"
 
 export { safeMessage }
+
+const HOST_BODY_TOKEN = Symbol("agent2api.preparedBody")
 
 function unsupported(message = "Plugin does not provide this capability") {
   return Object.assign(new Error(message), { code: "unsupported" })
@@ -45,14 +47,49 @@ async function conversation(provider, params, call) {
   const nativeProtocol = params.native_protocol === "chat_completions" ? "chat" : params.native_protocol
   const native = nativeProtocol === protocol
   if (params.native_protocol && !native) throw unsupported("Account model protocol differs from the requested native protocol")
-  const source = { ...params.body, stream: true }
-  if (protocol === "anthropic" && model.variants?.[source.reasoning_effort]?.thinking) delete source.reasoning_effort
   const signatureSession = signatureScope(provider, params)
-  const body = native ? { ...source, model: model.api?.id || modelID } : protocol === "gemini" ? await geminiRequest(source, signatureSession)
-    : await rpc("script.protocol.request", { protocol, model: model.api?.id || modelID, body: source })
-  variantOptions(protocol, model, params.body?.reasoning_effort, body)
-  localRequest(provider, params, body)
-  if (protocol === "chat") body.stream_options = { ...body.stream_options, include_usage: true }
+  const hasCustomFetch = typeof options.fetch === "function"
+  const useHostPreparedBody = Boolean(params.script_body_ref && protocol !== "gemini" && !isLocalProvider(provider))
+  let requestBody
+  let preparedBody = null
+  let sourceForHeaders = params.body ?? {}
+  if (useHostPreparedBody) {
+    const stripReasoningEffort = protocol === "anthropic" && Boolean(model.variants?.[params.body?.reasoning_effort]?.thinking)
+    const patch = variantPatch(model, params.body?.reasoning_effort)
+    const prepared = await rpc("script.protocol.request", {
+      protocol,
+      model: model.api?.id || modelID,
+      body_ref: params.script_body_ref,
+      native,
+      stream: true,
+      strip_reasoning_effort: stripReasoningEffort,
+      variant_options: patch.variant_options,
+      disable_temperature: patch.disable_temperature,
+      include_usage: protocol === "chat",
+      prepare_body: true,
+      include_body_text: hasCustomFetch,
+    })
+    if (hasCustomFetch) {
+      requestBody = prepared.body_text
+      preparedBody = { text: requestBody, ref: prepared.prepared_body_ref }
+    } else {
+      requestBody = HOST_BODY_TOKEN
+      preparedBody = { token: HOST_BODY_TOKEN, ref: prepared.prepared_body_ref }
+    }
+  } else {
+    const fullBody = params.script_body_ref
+      ? await rpc("script.protocol.body", { body_ref: params.script_body_ref })
+      : params.body
+    const source = { ...fullBody, stream: true }
+    if (protocol === "anthropic" && model.variants?.[source.reasoning_effort]?.thinking) delete source.reasoning_effort
+    const body = native ? { ...source, model: model.api?.id || modelID } : protocol === "gemini" ? await geminiRequest(source, signatureSession)
+      : await rpc("script.protocol.request", { protocol, model: model.api?.id || modelID, body: source })
+    variantOptions(protocol, model, params.body?.reasoning_effort, body)
+    localRequest(provider, params, body)
+    if (protocol === "chat") body.stream_options = { ...body.stream_options, include_usage: true }
+    requestBody = JSON.stringify(body)
+    sourceForHeaders = source
+  }
   const headers = new Headers({ "content-type": "application/json", accept: provider.originalID === "joycode" ? "*/*" : "text/event-stream" })
   const key = options.apiKey || auth?.key
   if (key) headers.set(protocol === "gemini" ? "x-goog-api-key" : protocol === "anthropic" ? "x-api-key" : "authorization",
@@ -61,7 +98,7 @@ async function conversation(provider, params, call) {
   for (const source of [options.headers, model.headers]) {
     for (const [name, value] of Object.entries(source ?? {})) headers.set(name, String(value))
   }
-  pluginHeaders(headers, params, source)
+  pluginHeaders(headers, params, sourceForHeaders)
   const sessionID = params.session || ""
   const input = { sessionID, agent: "build", model: { ...model, id: modelID, providerID: provider.originalID || provider.id },
     provider: { source: "custom", info, options }, message: { id: "", sessionID, role: "user", time: { created: Date.now() }, agent: "build", model: { providerID: provider.originalID || provider.id, modelID } } }
@@ -75,11 +112,19 @@ async function conversation(provider, params, call) {
   call.signal.throwIfAborted()
   const context = scope.getStore()
   context.chat = { origin: url.origin, pathname: url.pathname, trace: params.script_trace }
-  const fetching = (options.fetch || fetch)(url.href, { method: "POST", headers, body: JSON.stringify(body), signal: call.signal })
+  context.preparedBody = preparedBody
+  const fetching = (options.fetch || fetch)(url.href, { method: "POST", headers, body: requestBody, signal: call.signal })
   void Promise.resolve(fetching).then(response => {
     if (call.signal.aborted) void response?.body?.cancel().catch(() => {})
   }, () => {})
-  let response = await untilCancelled(fetching, call.signal)
+  let response
+  try {
+    response = await untilCancelled(fetching, call.signal)
+  } finally {
+    context.preparedBody = null
+    requestBody = null
+    preparedBody = null
+  }
   if (!(response instanceof Response)) throw new Error("Plugin did not return an HTTP response")
   response = await preserveRefreshableSignIn(response, provider, auth)
   if (response.status >= 300 && response.status < 400) { await response.body?.cancel(); throw new Error("Upstream redirected without a compatible plugin redirect handler") }

@@ -6,6 +6,13 @@ export function pluginHeaders(headers, params, body) {
   const subagent = source.get("x-claude-code-agent-id")
   if (subagent) headers.set("x-magpie-subagent", subagent)
   if (params.fallback === true) headers.set("x-magpie-fallback", "1")
+  if (params.script_body_hints && typeof params.script_body_hints === "object") {
+    const work = typeof params.script_body_hints.work_dir === "string" ? params.script_body_hints.work_dir : ""
+    if (work && work.length <= 4096) headers.set("x-magpie-work-dir", encodeURIComponent(work))
+    const git = params.script_body_hints.work_git
+    if (git === "yes" || git === "no") headers.set("x-magpie-work-git", git)
+    return
+  }
   const parts = value => typeof value === "string" ? value : Array.isArray(value)
     ? value.map(part => typeof part?.text === "string" ? part.text : "").join("\n") : ""
   const contents = [parts(body.system), parts(body.instructions),
@@ -20,6 +27,19 @@ export function signatureScope(provider, params) {
   const headers = params.headers || {}
   return createHash("sha256").update(JSON.stringify([provider.id, params.account, params.session || "",
     headers.authorization || headers["x-api-key"] || ""])).digest("hex")
+}
+
+export function variantPatch(model, level) {
+  const variant = model?.variants?.[level]
+  const options = { ...model?.options, ...(variant && typeof variant === "object" ? variant : {}) }
+  const variant_options = {}
+  for (const key of ["thinking", "effort", "topK", "topP", "temperature", "reasoningEffort", "reasoningSummary", "chatTemplateKwargs"]) {
+    if (options[key] !== undefined) variant_options[key] = options[key]
+  }
+  return {
+    variant_options,
+    disable_temperature: Boolean(model?.temperature === false || model?.capabilities?.temperature === false),
+  }
 }
 
 export function variantOptions(protocol, model, level, body) {

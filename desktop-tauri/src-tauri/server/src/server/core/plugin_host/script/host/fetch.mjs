@@ -27,7 +27,7 @@ async function perform(input, init = {}) {
     if (selected?.state === "failed") throw new Error(selected.message || "Account proxy is unavailable")
     const proxy = selected?.state === "resolved" ? selected.proxy : selected?.state === "static"
       ? await rpc("script.proxy.resolve", { config: selected.config }) : null
-    const context = { ...inherited, closed: false, chat: null, action: "background", signal: inherited.lifetime,
+    const context = { ...inherited, closed: false, chat: null, preparedBody: null, authCache: null, action: "background", signal: inherited.lifetime,
       userAgent: typeof record.public?.userAgent === "string" ? record.public.userAgent.trim() : "",
       proxy, resources: new Set(), sockets: new Set(), localCleanups: new Set() }
     return scope.run(context, () => perform(input, init))
@@ -42,7 +42,13 @@ async function perform(input, init = {}) {
   let body = init.body
   if (body === undefined && request && !["GET", "HEAD"].includes(method.toUpperCase())) body = await request.clone().arrayBuffer()
   let encoded
-  if (body !== undefined && body !== null) encoded = Buffer.from(await new Response(body).arrayBuffer()).toString("base64")
+  let bodyRef
+  const prepared = context.preparedBody
+  if (prepared && ((prepared.token && body === prepared.token) || (typeof body === "string" && prepared.text !== undefined && body === prepared.text))) {
+    bodyRef = prepared.ref
+  } else if (body !== undefined && body !== null) {
+    encoded = Buffer.from(await new Response(body).arrayBuffer()).toString("base64")
+  }
   const at = new URL(url)
   const requestHeaders = headersOf(input, init)
   const cached = await cachedCatalogResponse(at, method, requestHeaders, context)
@@ -52,7 +58,13 @@ async function perform(input, init = {}) {
   const trace = context.chat?.origin === at.origin && context.chat?.pathname === at.pathname ? context.chat.trace : undefined
   const id = randomUUID()
   signal.throwIfAborted()
-  const opening = rpc("script.http.open", { id, url, method, headers: requestHeaders, body: encoded, proxy: context.proxy ?? null, trace, provider: context.provider })
+  // 一旦发起真实网络请求，清空本调用短缓存，确保 401 重试等后续逻辑读到最新凭据。
+  context.authCache = null
+  const opening = rpc("script.http.open", {
+    id, url, method, headers: requestHeaders,
+    ...(bodyRef ? { body_ref: bodyRef } : { body: encoded }),
+    proxy: context.proxy ?? null, trace, provider: context.provider,
+  })
   const cancelOpening = () => { void rpc("script.http.close", { id }).catch(() => {}) }
   signal.addEventListener("abort", cancelOpening, { once: true })
   context.resources?.add(id)
@@ -128,6 +140,8 @@ export function installFetch() {
 
 export async function cleanup(context) {
   context.closed = true
+  context.preparedBody = null
+  context.authCache = null
   for (const close of context.localCleanups ?? []) close()
   context.localCleanups?.clear()
   await Promise.allSettled([...context.sockets ?? []].map(close => close()))

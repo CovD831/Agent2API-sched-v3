@@ -29,7 +29,7 @@ export async function checkAllowance(model) {
 export async function preserveRefreshableSignIn(response, provider, before) {
   if (response.status !== 401 || response.headers.has("x-magpie-sign-in") || before?.type !== "oauth"
     || !before.refresh || !before.expires || before.expires <= Date.now()) return response
-  const current = await getAuth()
+  const current = await getAuth({ fresh: true })
   if (current?.access !== before.access || current?.refresh !== before.refresh) return response
   await setAuth(provider.id, { ...current, expires: 1 })
   const headers = new Headers(response.headers)

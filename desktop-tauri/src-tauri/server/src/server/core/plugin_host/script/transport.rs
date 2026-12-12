@@ -55,7 +55,7 @@ pub async fn open(params: &Value) -> Result<Value, proto::WireError> {
     if params.get("timeout_ms").is_some() {
         return Err(proto::WireError::with_code("此入口不接受单请求总期限参数", "bad_params"));
     }
-    let (result, handle) = open_with_client(params, None, None, false, HttpDeadline::default()).await?;
+    let (result, handle) = open_with_client(params, None, None, false, true, HttpDeadline::default()).await?;
     handle.detach();
     Ok(result)
 }
@@ -67,18 +67,18 @@ pub(in crate::server::core::plugin_host) enum RequestBody {
 
 pub(in crate::server::core::plugin_host) async fn open_body_with_policy(params: &Value, body: Option<RequestBody>,
     system_proxy_when_unset: bool, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
-    open_with_client(params, body, None, system_proxy_when_unset, deadline).await
+    open_with_client(params, body, None, system_proxy_when_unset, false, deadline).await
 }
 
 // 客户端和期限都是宿主构造的类型化值，不能从插件 JSON 注入 DNS/代理/重定向/期限策略。
 pub(in crate::server::core::plugin_host) async fn open_pinned(params: &Value, client: reqwest::Client,
     deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
-    open_with_client(params, None, Some(client), false, deadline).await
+    open_with_client(params, None, Some(client), false, false, deadline).await
 }
 
 pub(in crate::server::core::plugin_host) async fn open_pinned_body(params: &Value, body: Option<RequestBody>,
     client: reqwest::Client, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
-    open_with_client(params, body, Some(client), false, deadline).await
+    open_with_client(params, body, Some(client), false, false, deadline).await
 }
 
 // 仅宿主可传整个冻结包装、原强执行占用和非Clone发送票；JSON不能替换它们。
@@ -92,12 +92,12 @@ where F: FnOnce(&reqwest::Request) -> Result<(), proto::WireError> + Send + 'sta
 }
 
 async fn open_with_client(params: &Value, body: Option<RequestBody>, pinned: Option<reqwest::Client>,
-    system_proxy_when_unset: bool, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
-    deadline.run(open_inner(params, body, pinned, system_proxy_when_unset, deadline)).await
+    system_proxy_when_unset: bool, allow_body_ref: bool, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
+    deadline.run(open_inner(params, body, pinned, system_proxy_when_unset, allow_body_ref, deadline)).await
 }
 
 async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<reqwest::Client>,
-    system_proxy_when_unset: bool, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
+    system_proxy_when_unset: bool, allow_body_ref: bool, deadline: HttpDeadline) -> Result<(Value, HttpHandle), proto::WireError> {
     deadline.check()?;
     let sensitive = pinned.is_some();
     let url = params["url"]
@@ -159,6 +159,15 @@ async fn open_inner(params: &Value, body: Option<RequestBody>, pinned: Option<re
             }
             RequestBody::Multipart(form) => request.multipart(form),
         };
+    } else if allow_body_ref && params["body_ref"].as_str().is_some() {
+        let body_ref = params["body_ref"].as_str().unwrap_or("");
+        let bytes = super::body_store::find_prepared(body_ref)
+            .ok_or_else(|| proto::WireError::with_code("脚本请求体引用无效或已过期", "bad_params"))?;
+        deadline.check()?;
+        if capture.is_some() {
+            sent_body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        }
+        request = request.body(bytes);
     } else if let Some(body) = params["body"].as_str() {
         if body.len() > 120 * 1024 * 1024 {
             return Err(error("脚本请求体过大"));
@@ -320,45 +329,217 @@ pub fn close(params: &Value) {
 
 pub fn clear() {
     lifecycle::clear_scripts();
+    super::body_store::clear();
     super::protocol::clear();
     super::websocket::clear();
 }
 
+pub fn read_body(params: &Value) -> Result<Value, proto::WireError> {
+    let body_ref = params["body_ref"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| proto::WireError::with_code("缺少脚本请求体引用", "bad_params"))?;
+    let body = super::body_store::find_input(body_ref)
+        .ok_or_else(|| proto::WireError::with_code("脚本请求体引用无效或已过期", "bad_params"))?;
+    Ok((*body).clone())
+}
+
+fn is_js_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|v| v != 0.0 && !v.is_nan()),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
+fn merge_object_field(target: &mut serde_json::Map<String, Value>, field: &str, key: &str, val: Value) {
+    let mut obj = match target.remove(field) {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    obj.insert(key.to_string(), val);
+    target.insert(field.to_string(), Value::Object(obj));
+}
+
+fn apply_variant_options(protocol: &str, body: &mut Value, params: &Value) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(options) = params.get("variant_options").and_then(Value::as_object) {
+        match protocol {
+            "anthropic" => {
+                if let Some(thinking) = options.get("thinking").filter(|v| is_js_truthy(v)) {
+                    map.insert("thinking".to_string(), thinking.clone());
+                }
+                if let Some(effort) = options.get("effort").filter(|v| is_js_truthy(v)) {
+                    merge_object_field(map, "output_config", "effort", effort.clone());
+                }
+                for (src, dst) in [
+                    ("topK", "top_k"),
+                    ("topP", "top_p"),
+                    ("temperature", "temperature"),
+                ] {
+                    if let Some(val) = options.get(src) {
+                        map.insert(dst.to_string(), val.clone());
+                    }
+                }
+                let thinking_enabled = map.get("thinking").is_some_and(|v| {
+                    is_js_truthy(v) && v.get("type").and_then(Value::as_str) != Some("disabled")
+                });
+                if thinking_enabled {
+                    map.remove("temperature");
+                    map.remove("top_p");
+                }
+            }
+            "responses" => {
+                if let Some(effort) = options.get("reasoningEffort").filter(|v| is_js_truthy(v)) {
+                    merge_object_field(map, "reasoning", "effort", effort.clone());
+                }
+                if let Some(summary) = options.get("reasoningSummary").filter(|v| is_js_truthy(v)) {
+                    merge_object_field(map, "reasoning", "summary", summary.clone());
+                }
+            }
+            _ => {
+                if let Some(effort) = options.get("reasoningEffort").filter(|v| is_js_truthy(v)) {
+                    map.insert("reasoning_effort".to_string(), effort.clone());
+                }
+                if let Some(kwargs) = options.get("chatTemplateKwargs").filter(|v| is_js_truthy(v)) {
+                    map.insert("chat_template_kwargs".to_string(), kwargs.clone());
+                }
+            }
+        }
+    }
+    if params.get("disable_temperature").and_then(Value::as_bool) == Some(true) {
+        map.remove("temperature");
+        map.remove("top_p");
+    }
+    if protocol == "chat" && params.get("include_usage").and_then(Value::as_bool) == Some(true) {
+        merge_object_field(map, "stream_options", "include_usage", Value::Bool(true));
+    }
+}
+
 pub fn convert(params: &Value) -> Result<Value, proto::WireError> {
-    let body = &params["body"];
+    let body_ref = params.get("body_ref").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let owned_source: Option<Value> = if let Some(ref_id) = body_ref {
+        let input = super::body_store::find_input(ref_id)
+            .ok_or_else(|| proto::WireError::with_code("脚本请求体引用无效或已过期", "bad_params"))?;
+        let mut source = (*input).clone();
+        if !source.is_object() && !source.is_null() {
+            return Err(proto::WireError::with_code(
+                "协议转换请求体必须是对象",
+                "bad_params",
+            ));
+        }
+        if source.is_null() {
+            source = Value::Object(serde_json::Map::new());
+        }
+        if let Some(obj) = source.as_object_mut() {
+            if params.get("stream").and_then(Value::as_bool) == Some(true) {
+                obj.insert("stream".to_string(), Value::Bool(true));
+            }
+            if params.get("strip_reasoning_effort").and_then(Value::as_bool) == Some(true) {
+                obj.remove("reasoning_effort");
+            }
+        }
+        Some(source)
+    } else {
+        None
+    };
+
+    let body = owned_source.as_ref().unwrap_or(&params["body"]);
     let model = params["model"].as_str().unwrap_or("");
-    match params["protocol"].as_str().unwrap_or("chat") {
-        "anthropic" => {
-            crate::server::core::protocol::anthropic_outbound::anthropic_request_from_chat(
-                body, model,
-            )
-            .map_err(error)
+    let protocol = params["protocol"].as_str().unwrap_or("chat");
+    let native = params.get("native").and_then(Value::as_bool) == Some(true);
+
+    let mut converted = if native {
+        if !body.is_object() && !body.is_null() {
+            return Err(proto::WireError::with_code(
+                "协议转换请求体必须是对象",
+                "bad_params",
+            ));
         }
-        "responses" => {
-            crate::server::core::protocol::responses_outbound::responses_request_from_chat(
-                body, model,
-            )
-            .map_err(error)
+        let mut out = if body.is_null() {
+            Value::Object(serde_json::Map::new())
+        } else {
+            body.clone()
+        };
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("model".to_string(), json!(model));
         }
-        "chat" => {
-            // 按 key 写入只对对象成立：serde_json 的可变索引遇到字符串、数组
-            // 这类值会 panic，而 release 档 `panic = "abort"`，脚本插件一次 rpc
-            // 就能带走整个进程 —— 形状不对回错误。缺省（null）照旧补成对象。
-            if !body.is_object() && !body.is_null() {
+        out
+    } else {
+        match protocol {
+            "anthropic" => {
+                crate::server::core::protocol::anthropic_outbound::anthropic_request_from_chat(
+                    body, model,
+                )
+                .map_err(error)?
+            }
+            "responses" => {
+                crate::server::core::protocol::responses_outbound::responses_request_from_chat(
+                    body, model,
+                )
+                .map_err(error)?
+            }
+            "chat" => {
+                // 按 key 写入只对对象成立：serde_json 的可变索引遇到字符串、数组
+                // 这类值会 panic，而 release 档 `panic = "abort"`，脚本插件一次 rpc
+                // 就能带走整个进程 —— 形状不对回错误。缺省（null）照旧补成对象。
+                if !body.is_object() && !body.is_null() {
+                    return Err(proto::WireError::with_code(
+                        "协议转换请求体必须是对象",
+                        "bad_params",
+                    ));
+                }
+                let mut out = if body.is_null() {
+                    Value::Object(serde_json::Map::new())
+                } else {
+                    body.clone()
+                };
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("model".to_string(), json!(model));
+                }
+                out
+            }
+            _ => {
                 return Err(proto::WireError::with_code(
-                    "协议转换请求体必须是对象",
-                    "bad_params",
+                    "脚本插件使用了尚未支持的模型协议",
+                    proto::WireError::UNSUPPORTED,
                 ));
             }
-            let mut body = body.clone();
-            body["model"] = json!(model);
-            Ok(body)
         }
-        _ => Err(proto::WireError::with_code(
-            "脚本插件使用了尚未支持的模型协议",
-            proto::WireError::UNSUPPORTED,
-        )),
+    };
+
+    apply_variant_options(protocol, &mut converted, params);
+
+    if params.get("prepare_body").and_then(Value::as_bool) == Some(true) {
+        let ref_id = body_ref.ok_or_else(|| {
+            proto::WireError::with_code("prepare_body 需要有效的 body_ref", "bad_params")
+        })?;
+        let include_text = params.get("include_body_text").and_then(Value::as_bool) == Some(true);
+        let (bytes, body_text) = if include_text {
+            let text = serde_json::to_string(&converted)
+                .map_err(|e| error(format!("序列化协议请求体失败：{e}")))?;
+            let bytes = bytes::Bytes::from(text.as_bytes().to_vec());
+            (bytes, Some(text))
+        } else {
+            let raw = serde_json::to_vec(&converted)
+                .map_err(|e| error(format!("序列化协议请求体失败：{e}")))?;
+            (bytes::Bytes::from(raw), None)
+        };
+        let prepared_ref = super::body_store::store_prepared(ref_id, bytes)
+            .ok_or_else(|| error("脚本请求体缓存容量已满或已过期"))?;
+        let mut out = serde_json::Map::new();
+        out.insert("prepared_body_ref".to_string(), Value::String(prepared_ref));
+        if let Some(text) = body_text {
+            out.insert("body_text".to_string(), Value::String(text));
+        }
+        return Ok(Value::Object(out));
     }
+
+    Ok(converted)
 }
 
 #[cfg(test)]
@@ -390,5 +571,81 @@ mod tests {
         }))
         .expect("对象请求体必须转换成功");
         assert_eq!(converted, json!({ "model": "m", "messages": [] }));
+    }
+
+    #[test]
+    fn convert_with_body_ref_prepares_anthropic_and_cleans_up_on_drop() {
+        let scope = super::super::body_store::register(&json!({
+            "model": "minimax-m3.1-flash",
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "reasoning_effort": "high",
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("register body");
+
+        let prepared = convert(&json!({
+            "protocol": "anthropic",
+            "model": "MiniMax-M3.1-Flash",
+            "body_ref": scope.id(),
+            "stream": true,
+            "strip_reasoning_effort": true,
+            "variant_options": {
+                "thinking": { "type": "enabled", "budget_tokens": 4096 },
+                "topK": 40
+            },
+            "prepare_body": true,
+            "include_body_text": true,
+        }))
+        .expect("prepare anthropic body");
+
+        let prepared_ref = prepared["prepared_body_ref"].as_str().expect("prepared_body_ref");
+        let body_text = prepared["body_text"].as_str().expect("body_text");
+        let stored = super::super::body_store::find_prepared(prepared_ref).expect("stored bytes");
+        assert_eq!(stored.as_ref(), body_text.as_bytes());
+
+        let parsed: serde_json::Value = serde_json::from_slice(&stored).expect("valid json");
+        assert_eq!(parsed["model"], "MiniMax-M3.1-Flash");
+        assert_eq!(parsed["stream"], true);
+        assert_eq!(parsed["top_k"], 40);
+        assert_eq!(parsed["thinking"], json!({ "type": "enabled", "budget_tokens": 4096 }));
+        assert!(parsed.get("temperature").is_none(), "thinking enabled must drop temperature");
+        assert!(parsed.get("top_p").is_none(), "thinking enabled must drop top_p");
+
+        // include_body_text=false omits body_text while still storing prepared bytes.
+        let prepared_no_text = convert(&json!({
+            "protocol": "chat",
+            "model": "m",
+            "body_ref": scope.id(),
+            "native": true,
+            "stream": true,
+            "include_usage": true,
+            "disable_temperature": true,
+            "prepare_body": true,
+            "include_body_text": false,
+        }))
+        .expect("prepare native chat body");
+        assert!(prepared_no_text.get("body_text").is_none());
+        let ref2 = prepared_no_text["prepared_body_ref"].as_str().expect("prepared_body_ref 2");
+        let parsed2: serde_json::Value = serde_json::from_slice(
+            &super::super::body_store::find_prepared(ref2).expect("stored bytes 2"),
+        )
+        .expect("valid json 2");
+        assert_eq!(parsed2["model"], "m");
+        assert_eq!(parsed2["stream"], true);
+        assert_eq!(parsed2["stream_options"]["include_usage"], true);
+        assert!(parsed2.get("temperature").is_none());
+        assert!(parsed2.get("top_p").is_none());
+
+        // read_body fallback returns original input body.
+        let raw = super::read_body(&json!({ "body_ref": scope.id() })).expect("read_body");
+        assert_eq!(raw["model"], "minimax-m3.1-flash");
+
+        drop(scope);
+        assert!(super::super::body_store::find_prepared(prepared_ref).is_none());
+        assert!(super::super::body_store::find_prepared(ref2).is_none());
+        let err = convert(&json!({ "protocol": "chat", "model": "m", "body_ref": "expired-id" }))
+            .expect_err("expired ref must fail");
+        assert_eq!(err.code.as_deref(), Some("bad_params"));
     }
 }

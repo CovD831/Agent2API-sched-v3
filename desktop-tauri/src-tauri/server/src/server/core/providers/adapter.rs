@@ -1126,6 +1126,15 @@ pub trait ProviderAdapter: Send + Sync {
         self.is_stateful()
     }
 
+    /// 是否允许在首包/响应头到达前启用 TTFT 救援切换。
+    ///
+    /// 默认与 `!self.is_stateful()` 一致；脚本插件宿主（如 `minimax-code`）虽通过
+    /// `stateful: true` 复用 `forward_conversation`，但远端上游仍是单次无状态 HTTP POST，
+    /// 因此可在 `RpcAdapter` 上显式放行（本机 CLI `stop_on_error` 除外）。
+    fn allows_ttft_rescue(&self) -> bool {
+        !self.is_stateful()
+    }
+
     fn supports_account_user_agent(&self) -> bool {
         !self.forwards_response()
     }
@@ -2092,6 +2101,9 @@ impl ProviderAdapter for BuiltinAdapter {
     }
     fn forwards_response(&self) -> bool {
         adapter_for(self.0).forwards_response()
+    }
+    fn allows_ttft_rescue(&self) -> bool {
+        adapter_for(self.0).allows_ttft_rescue()
     }
     fn supports_account_user_agent(&self) -> bool {
         adapter_for(self.0).supports_account_user_agent()

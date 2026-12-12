@@ -10,6 +10,39 @@ use crate::server::errors::GatewayError;
 
 use super::{error_policy, ForwardOutcome, usage::RequestTelemetry};
 
+pub(super) async fn with_ttft_rescue<F>(
+    allow_ttft_rescue: bool,
+    telemetry: &Arc<RequestTelemetry>,
+    call: F,
+) -> Result<ForwardOutcome, GatewayError>
+where
+    F: std::future::Future<Output = Result<ForwardOutcome, GatewayError>>,
+{
+    let deadline_ms = telemetry
+        .attempt_deadline_ms()
+        .filter(|_| allow_ttft_rescue && !telemetry.response_started());
+    tokio::pin!(call);
+    if let Some(ms) = deadline_ms {
+        let mut timer = std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(ms)));
+        tokio::select! {
+            biased;
+            res = &mut call => res,
+            _ = &mut timer => {
+                if !telemetry.replay_guard().blocked() && !telemetry.response_started() {
+                    return Err(GatewayError::with_status(
+                        504,
+                        format!("上游首包响应超过救援时限({ms}ms)，自动切换备选账号"),
+                    )
+                    .with_code("ttft_deadline_exceeded"));
+                }
+                call.await
+            }
+        }
+    } else {
+        call.await
+    }
+}
+
 pub(super) async fn forward(
     adapter: &dyn ProviderAdapter,
     store: &AccountStore,
@@ -26,30 +59,12 @@ pub(super) async fn forward(
     let model = body["model"].as_str().unwrap_or("");
     loop {
         if telemetry.replay_guard().blocked() { return Err(last_error.unwrap_or_else(super::replay_guard::blocked_error)); }
-        let deadline_ms = telemetry
-            .attempt_deadline_ms()
-            .filter(|_| !adapter.is_stateful() && !telemetry.response_started());
-        let call = adapter.forward_conversation(store, account, body, headers, proxy.clone(), stream, telemetry);
-        tokio::pin!(call);
-        let result = if let Some(ms) = deadline_ms {
-            let mut timer = std::pin::pin!(tokio::time::sleep(std::time::Duration::from_millis(ms)));
-            tokio::select! {
-                biased;
-                res = &mut call => res,
-                _ = &mut timer => {
-                    if !telemetry.replay_guard().blocked() && !telemetry.response_started() {
-                        return Err(GatewayError::with_status(
-                            504,
-                            format!("上游首包响应超过救援时限({ms}ms)，自动切换备选账号"),
-                        )
-                        .with_code("ttft_deadline_exceeded"));
-                    }
-                    call.await
-                }
-            }
-        } else {
-            call.await
-        };
+        let result = with_ttft_rescue(
+            adapter.allows_ttft_rescue(),
+            telemetry,
+            adapter.forward_conversation(store, account, body, headers, proxy.clone(), stream, telemetry),
+        )
+        .await;
         let Err(mut error) = result else { return result; };
         if !telemetry.response_started() && is_explicit_pre_exec_rejection(&error) {
             telemetry.replay_guard().unfreeze_on_explicit_rejection();
@@ -204,5 +219,51 @@ mod tests {
         let generic_403 = GatewayError::with_status(403, "ModelArts.81011: forbidden");
         assert!(is_explicit_pre_exec_rejection(&busy));
         assert!(!is_explicit_pre_exec_rejection(&generic_403));
+    }
+
+    #[tokio::test]
+    async fn ttft_rescue_fires_when_allowed_and_respects_disallow_or_response_started() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use serde_json::json;
+        use crate::server::core::upstream::{ForwardOutcome, usage::RequestTelemetry};
+
+        // 1. Enabled & slow before response_started -> returns 504 ttft_deadline_exceeded.
+        let telemetry = Arc::new(RequestTelemetry::default());
+        telemetry.set_attempt_deadline_ms(Some(25));
+        let err = super::with_ttft_rescue(true, &telemetry, async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(ForwardOutcome::Completion { body: json!({}) })
+        })
+        .await
+        .err()
+        .expect("should trip TTFT rescue");
+        assert_eq!(err.status_code, 504);
+        assert_eq!(err.code.as_deref(), Some("ttft_deadline_exceeded"));
+
+        // 2. Disallowed (e.g. truly stateful or local CLI) -> waits for completion.
+        let telemetry = Arc::new(RequestTelemetry::default());
+        telemetry.set_attempt_deadline_ms(Some(15));
+        let outcome = super::with_ttft_rescue(false, &telemetry, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(ForwardOutcome::Completion { body: json!({ "ok": true }) })
+        })
+        .await
+        .expect("disallowed rescue must not abort");
+        assert!(matches!(outcome, ForwardOutcome::Completion { .. }));
+
+        // 3. Response already started before deadline expires -> must not abort.
+        let telemetry = Arc::new(RequestTelemetry::default());
+        telemetry.set_attempt_deadline_ms(Some(30));
+        let t_clone = telemetry.clone();
+        let outcome = super::with_ttft_rescue(true, &telemetry, async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            t_clone.note_first_frame();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(ForwardOutcome::Completion { body: json!({ "ok": true }) })
+        })
+        .await
+        .expect("started response must not be aborted by TTFT rescue");
+        assert!(matches!(outcome, ForwardOutcome::Completion { .. }));
     }
 }
