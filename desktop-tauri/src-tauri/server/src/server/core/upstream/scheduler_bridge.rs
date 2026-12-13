@@ -1285,6 +1285,13 @@ pub(super) fn report_attempt_failure(
     };
     let now_ms = logging::now_ms();
     let msg = error.message.as_str();
+    if is_client_content_policy_rejection(error.status_code, msg) {
+        if let Some(provider) = service.store.account_provider_of(node_id) {
+            service
+                .governance
+                .refund_rhythm_dispatch(&provider, node_id, now_ms);
+        }
+    }
     let kind = if error.code.as_deref() == Some("ttft_deadline_exceeded") {
         AttemptFeedbackKind::TtftTimeout {
             elapsed_ms: attempt_deadline_ms.unwrap_or(20_000),
@@ -1300,12 +1307,20 @@ pub(super) fn report_attempt_failure(
                 // 否则整号 band=Exhausted 会拦掉该账号的其他模型。改为按模型记退避——
                 // `RateLimited { reset_at_ms: Some(..) }` 在 llm-pool-scheduler 中只写
                 // `model_cooldowns[model]`，账号 health 保持 Active，其他模型照常可调度。
-                // reset：优先用文案里解析出的重置时刻；解析不出则默认 30 分钟。
-                // 30 分钟是有界探活间隔：免费档通常按小时/日重置，足够停掉对死档的无效重试，
-                // 又能让当日恢复的额度自愈；与本函数既有 401 APIG.1009 分支的 1_800_000ms 先例一致。
+                // reset：优先用文案里解析出的重置时刻；若为免费额度耗尽（通常次日零点或付费升级恢复），
+                // 冷却至下一个北京时间 00:00（下限 30 分钟），避免全天每 30 分钟反复醒来撞 429；
+                // 其他模型级额度耗尽默认 30 分钟有界探活间隔。
                 let parsed = errors::parse_quota_reset_at(msg);
                 let reset = if parsed > now_ms {
                     parsed
+                } else if msg.contains("免费额度已用完")
+                    || msg.contains("升级基础套餐")
+                    || msg.contains("开通连续包月")
+                {
+                    let (_, next_bj_midnight) = crate::server::core::beijing::day_bounds_ms(
+                        crate::server::core::beijing::day_index(now_ms),
+                    );
+                    next_bj_midnight.max(now_ms.saturating_add(1_800_000))
                 } else {
                     now_ms + 1_800_000
                 };
@@ -1615,6 +1630,13 @@ pub(crate) fn quota_error_scope(status: i32, msg: &str) -> Option<QuotaScope> {
 
 pub(super) fn is_dead_account_error(status: i32, msg: &str) -> bool {
     crate::server::core::usage_records::is_dead_account_error(status, msg)
+}
+
+pub(super) fn is_client_content_policy_rejection(status: i32, msg: &str) -> bool {
+    matches!(status, 400 | 403)
+        && (msg.contains("ModelArts.81011")
+            || msg.contains("Input text may contain sensitive information")
+            || msg.contains("内容审核拒绝了请求"))
 }
 
 fn usage_record_is_dead(rec: &crate::server::core::usage_records::UsageRecord) -> bool {
@@ -2086,6 +2108,22 @@ mod tests {
         assert!(!is_dead_account_error(
             401,
             "{\"code\":1009,\"credentialScope\":\"model\",\"message\":\"APIG.1009\"}"
+        ));
+        assert!(is_dead_account_error(
+            401,
+            "Trae 登录凭据已被拒绝，需要续期或重新登录"
+        ));
+        assert!(is_dead_account_error(
+            406,
+            "上游返回 406: 已不在该团队，请重新选择团队或切回个人"
+        ));
+        assert!(super::is_client_content_policy_rejection(
+            403,
+            r#"上游返回 403：{"code":81011,"message":"ModelArts.81011: Input text may contain sensitive information."}"#
+        ));
+        assert!(!super::is_client_content_policy_rejection(
+            403,
+            "当前使用人数较多，请稍后再试"
         ));
     }
 

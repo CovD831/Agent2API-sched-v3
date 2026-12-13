@@ -12,10 +12,14 @@ struct MemoryState {
 impl Drop for MemoryState {
     fn drop(&mut self) {
         let bytes = *self.bytes.lock().unwrap_or_else(|error| error.into_inner());
-        let mut state = self.manager.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.memory = state.memory.saturating_sub(bytes);
-        drop(state);
-        self.manager.changed.notify_waiters();
+        let should_dispatch = {
+            let mut state = self.manager.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.memory = state.memory.saturating_sub(bytes);
+            bytes > 0 && !state.waiters.is_empty()
+        };
+        if should_dispatch {
+            super::queue::dispatch_all();
+        }
     }
 }
 
@@ -59,10 +63,14 @@ impl MemoryBudget {
         let mut local = self.state.bytes.lock().unwrap_or_else(|error| error.into_inner());
         let removed = bytes.min(*local);
         *local -= removed;
-        let mut state = self.state.manager.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.memory = state.memory.saturating_sub(removed);
-        drop(state);
-        self.state.manager.changed.notify_waiters();
+        let should_dispatch = {
+            let mut state = self.state.manager.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.memory = state.memory.saturating_sub(removed);
+            removed > 0 && !state.waiters.is_empty()
+        };
+        if should_dispatch {
+            super::queue::dispatch_all();
+        }
     }
 
     pub fn bytes(&self) -> usize { *self.state.bytes.lock().unwrap_or_else(|error| error.into_inner()) }

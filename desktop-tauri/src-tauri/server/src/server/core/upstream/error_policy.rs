@@ -796,4 +796,39 @@ mod tests {
         };
         assert!(!plugin_stops("officeace", &policy, &class, 401, &body));
     }
+
+    #[test]
+    fn loomy_406_not_in_team_switches_account_without_hard_stop() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let msg = "上游返回 406: 已不在该团队，请重新选择团队或切回个人";
+        let class = UpstreamErrorClass::Fatal {
+            status: 406,
+            message: msg.to_string(),
+            upstream_code: None,
+        };
+        let body = json!({ "message": msg });
+        let decision = decide_with(
+            &snapshot,
+            "loomy",
+            "glm-5.3-flash",
+            &class,
+            406,
+            &body,
+            false,
+            false,
+        );
+        assert_eq!(decision.kind, ErrorKind::Auth);
+        assert!(!decision.hard_stop);
+        assert_eq!(decision.action, ErrorAction::SwitchAccount);
+        assert_eq!(decision.scope, CooldownScope::Account);
+        assert!(decision.switches());
+
+        let policy = ErrorPolicy {
+            stop: true,
+            stop_switching: true,
+            suspend_account: false,
+            ..Default::default()
+        };
+        assert!(!plugin_stops("loomy", &policy, &class, 406, &body));
+    }
 }

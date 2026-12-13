@@ -804,15 +804,19 @@ impl RhythmTracker {
         }
     }
 
-    fn export_json(&mut self, now_ms: i64) -> Option<String> {
+    fn export_snapshot(&mut self, now_ms: i64) -> PersistedRhythmSnapshot {
         self.accounts.retain(|_, st| {
             st.prune_hour(now_ms);
             st.is_fresh(now_ms)
         });
-        let snap = PersistedRhythmSnapshot {
+        PersistedRhythmSnapshot {
             saved_at_ms: now_ms,
             accounts: self.accounts.clone(),
-        };
+        }
+    }
+
+    fn export_json(&mut self, now_ms: i64) -> Option<String> {
+        let snap = self.export_snapshot(now_ms);
         serde_json::to_string(&snap).ok()
     }
 
@@ -825,6 +829,23 @@ impl RhythmTracker {
         }
         let state = self.accounts.entry(account_id.to_string()).or_default();
         state.record_dispatch(rule, account_id, now_ms);
+    }
+
+    /// 当本次派发被上游内容审核直接拒绝（如 403 ModelArts.81011，未进入真实推理/限速路径）时，
+    /// 退回最近 120 秒内的那条小时计数与突发计数，防止高拒答客户端把健康账号的节律配额抽干。
+    pub fn refund_dispatch(&mut self, account_id: &str, now_ms: i64) -> bool {
+        let Some(state) = self.accounts.get_mut(account_id) else {
+            return false;
+        };
+        let Some(&last_ts) = state.hour_log.back() else {
+            return false;
+        };
+        if now_ms.saturating_sub(last_ts) > 120_000 {
+            return false;
+        }
+        state.hour_log.pop_back();
+        state.dispatches_in_burst = state.dispatches_in_burst.saturating_sub(1);
+        true
     }
 
     pub fn partition_keys_with_summary<'a>(
@@ -1083,6 +1104,23 @@ impl UsageRhythmController {
         self.maybe_schedule_persist(now_ms);
     }
 
+    pub fn refund_dispatch(&self, provider: &str, account_id: &str, now_ms: i64) {
+        if account_id.is_empty() || provider.trim().is_empty() {
+            return;
+        }
+        let cfg = self.current_config(now_ms);
+        if cfg.rule_for(provider).is_none() {
+            return;
+        }
+        let refunded = {
+            let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.refund_dispatch(account_id, now_ms)
+        };
+        if refunded {
+            self.dirty.store(true, Ordering::Release);
+        }
+    }
+
     fn maybe_schedule_persist(&self, now_ms: i64) {
         let Some(ref db) = self.db else {
             return;
@@ -1102,17 +1140,16 @@ impl UsageRhythmController {
             return;
         }
         self.dirty.store(false, Ordering::Release);
-        let payload = {
+        let snap = {
             let mut guard = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
-            guard.export_json(now_ms)
-        };
-        let Some(json_text) = payload else {
-            return;
+            guard.export_snapshot(now_ms)
         };
         let db_owned = db.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                persist_state_payload(&db_owned, &json_text);
+                if let Ok(json_text) = serde_json::to_string(&snap) {
+                    persist_state_payload(&db_owned, &json_text);
+                }
             });
         }
     }
@@ -1602,5 +1639,32 @@ mod tests {
 
         let t_check = t0 + DEFAULT_KV_REFRESH_INTERVAL_MS + 100;
         assert!(ctrl.current_config(t_check).is_active());
+    }
+
+    #[test]
+    fn refund_dispatch_reverts_recent_content_reject_and_ignores_stale_entries() {
+        let mut tracker = RhythmTracker::new();
+        let rule = ProviderRhythmRule {
+            enabled: true,
+            max_per_hour: 2,
+            burst_minutes: 30,
+            rest_minutes: 10,
+            min_active_accounts: 0,
+            ..Default::default()
+        };
+        let t0 = 1_700_000_000_000i64;
+        tracker.note_dispatch(&rule, "oa-1", t0);
+        tracker.note_dispatch(&rule, "oa-1", t0 + 1_000);
+        assert_eq!(tracker.accounts["oa-1"].hour_log.len(), 2);
+        assert_eq!(tracker.accounts["oa-1"].dispatches_in_burst, 2);
+
+        // 2s later 403 ModelArts.81011 returns -> refund removes last dispatch
+        assert!(tracker.refund_dispatch("oa-1", t0 + 3_000));
+        assert_eq!(tracker.accounts["oa-1"].hour_log.len(), 1);
+        assert_eq!(tracker.accounts["oa-1"].dispatches_in_burst, 1);
+
+        // Stale refund (>120s after dispatch) must NOT pop unrelated older dispatches
+        assert!(!tracker.refund_dispatch("oa-1", t0 + 200_000));
+        assert_eq!(tracker.accounts["oa-1"].hour_log.len(), 1);
     }
 }

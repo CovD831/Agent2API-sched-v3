@@ -74,7 +74,12 @@ pub(super) async fn forward(
         let status = u16::try_from(error.status_code).unwrap_or(502);
         let class = adapter.classify_conversation_error(&error);
         let detail = error_policy::detail(&error);
-        let policy = adapter.error_policy_async(status, &detail).await;
+        // 高频内容审核拒答（如 ModelArts.81011）固定 hard_stop，无需再实例化一次 WASM error.policy。
+        let policy = if is_fast_content_policy_hard_stop(status, &class, &error.message) {
+            crate::server::core::providers::policy::ErrorPolicy::default()
+        } else {
+            adapter.error_policy_async(status, &detail).await
+        };
         let stop = error_policy::plugin_stops(adapter.provider_id(), &policy, &class, status, &detail);
         let decision = error_policy::decide_with(&budget.policy, adapter.provider_id(), model, &class, status, &detail,
             error.conversation_class.is_none() && error.native_response.is_none(), stop);
@@ -137,8 +142,28 @@ pub(super) async fn forward(
     }
 }
 
+fn is_fast_content_policy_hard_stop(
+    status: u16,
+    class: &crate::server::core::providers::adapter::UpstreamErrorClass,
+    message: &str,
+) -> bool {
+    if matches!(
+        class,
+        crate::server::core::providers::adapter::UpstreamErrorClass::ContentBlocked { .. }
+    ) {
+        return true;
+    }
+    matches!(status, 400 | 403)
+        && (message.contains("ModelArts.81011")
+            || message.contains("Input text may contain sensitive information")
+            || message.contains("内容审核拒绝了请求"))
+}
+
 fn is_explicit_pre_exec_rejection(error: &GatewayError) -> bool {
     if matches!(error.status_code, 401 | 402 | 413 | 429) {
+        return true;
+    }
+    if error.status_code == 406 && error.message.contains("已不在该团队") {
         return true;
     }
     if matches!(
@@ -219,6 +244,21 @@ mod tests {
         let generic_403 = GatewayError::with_status(403, "ModelArts.81011: forbidden");
         assert!(is_explicit_pre_exec_rejection(&busy));
         assert!(!is_explicit_pre_exec_rejection(&generic_403));
+
+        let loomy_406 = GatewayError::with_status(
+            406,
+            "上游返回 406: 已不在该团队，请重新选择团队或切回个人",
+        );
+        assert!(is_explicit_pre_exec_rejection(&loomy_406));
+        assert!(super::is_fast_content_policy_hard_stop(
+            403,
+            &crate::server::core::providers::adapter::UpstreamErrorClass::Fatal {
+                status: 403,
+                message: "ModelArts.81011".into(),
+                upstream_code: Some(81011),
+            },
+            "上游返回 403：ModelArts.81011 Input text may contain sensitive information",
+        ));
     }
 
     #[tokio::test]

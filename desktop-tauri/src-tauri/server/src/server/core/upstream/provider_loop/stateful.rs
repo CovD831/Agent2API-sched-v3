@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 
@@ -13,6 +14,163 @@ use super::super::{
     ForwardOutcome, InFlightGuard, RouteTarget, UpstreamService,
 };
 use super::{cap_cleared, limit_model_label, model_of, take_switch, try_skip_unavailable_provider, QueueState};
+
+/// 账号凭证经 `ensure_access_token` 确认有效后的短 TTL 缓存（避免对旧 `expiresAt`/静态凭据的账号每请求重复进 WASM）。
+const STATEFUL_TOKEN_OK_TTL_MS: i64 = 120_000;
+const STATEFUL_TOKEN_FASTPATH_MIN_LEAD_MS: i64 = 300_000;
+const STATEFUL_TOKEN_OK_CACHE_MAX: usize = 8_192;
+
+#[derive(Clone, Copy)]
+enum TokenCacheEntry {
+    Ok { updated_at: i64, valid_until: i64 },
+    ForceEnsure { updated_at: i64 },
+}
+
+fn stateful_token_ok_cache() -> &'static Mutex<HashMap<String, TokenCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, TokenCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn json_i64(value: Option<&Value>) -> i64 {
+    let Some(value) = value else { return 0 };
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().map(|v| v.min(i64::MAX as u64) as i64))
+        .or_else(|| value.as_f64().filter(|v| v.is_finite()).map(|v| v as i64))
+        .unwrap_or(0)
+}
+
+fn account_best_expiry_ms(account: &Value) -> i64 {
+    [
+        "accessTokenExpiresAt",
+        "tokenExpiresAt",
+        "expiresAt",
+        "expiresAtMs",
+        "tokenExpireAt",
+    ]
+    .into_iter()
+    .map(|key| json_i64(account.get(key)))
+    .max()
+    .unwrap_or(0)
+}
+
+fn stateful_token_cache_lookup(account_id: &str) -> Option<TokenCacheEntry> {
+    let cache = stateful_token_ok_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.get(account_id).copied()
+}
+
+fn note_stateful_token_ok(account_id: &str, updated_at: i64, now_ms: i64) {
+    let mut cache = stateful_token_ok_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= STATEFUL_TOKEN_OK_CACHE_MAX {
+        cache.retain(|_, entry| match *entry {
+            TokenCacheEntry::Ok { valid_until, .. } => now_ms < valid_until,
+            TokenCacheEntry::ForceEnsure { .. } => true,
+        });
+        if cache.len() >= STATEFUL_TOKEN_OK_CACHE_MAX {
+            cache.clear();
+        }
+    }
+    cache.insert(
+        account_id.to_string(),
+        TokenCacheEntry::Ok {
+            updated_at,
+            valid_until: now_ms.saturating_add(STATEFUL_TOKEN_OK_TTL_MS),
+        },
+    );
+}
+
+pub(crate) fn invalidate_stateful_token_ok(account_id: &str, updated_at: Option<i64>) {
+    if account_id.is_empty() {
+        return;
+    }
+    let mut cache = stateful_token_ok_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(stamp) = updated_at {
+        if cache.len() >= STATEFUL_TOKEN_OK_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(
+            account_id.to_string(),
+            TokenCacheEntry::ForceEnsure { updated_at: stamp },
+        );
+    } else {
+        cache.remove(account_id);
+    }
+}
+
+/// 当有状态（WASM/脚本）账号在内存快照中已明确具备未临期凭据、或无刷新能力、或近期已通过
+/// `token.ensure` 校验且账号未变更时，跳过热路径上冗余的 `token.ensure`（该调用在有状态路径
+/// 中只用于临期懒刷新且丢弃返回值，但每条请求都会消耗一次完整 WASM 实例化和 `Class::Interactive` 槽位）。
+fn can_skip_stateful_token_ensure_flags(
+    provider_id: &str,
+    account_id: &str,
+    account: Option<&Value>,
+    is_stateful: bool,
+    supports_refresh: bool,
+    now_ms: i64,
+) -> bool {
+    if !is_stateful || account_id.is_empty() {
+        return false;
+    }
+    let Some(acc) = account else {
+        return false;
+    };
+    if acc.get("enabled").and_then(Value::as_bool) == Some(false)
+        || acc.get("needsRelogin").and_then(Value::as_bool) == Some(true)
+        || acc.get("hasCredentials").and_then(Value::as_bool) != Some(true)
+        || acc.get("refreshDue").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    if crate::server::core::plugin_host::wasm::catalog::needs_permission_refresh(
+        provider_id,
+        account_id,
+    ) {
+        return false;
+    }
+    let updated_at = json_i64(acc.get("updatedAt"));
+    let cached = stateful_token_cache_lookup(account_id);
+    // 若该账号在当前凭据版本下刚触发过 401/认证失败，强制执行一次 token.ensure，不信任本地 expiresAt。
+    if matches!(cached, Some(TokenCacheEntry::ForceEnsure { updated_at: stamp }) if stamp == updated_at) {
+        return false;
+    }
+    let scoped = crate::server::core::providers::is_scoped_runtime_provider(provider_id);
+    if !scoped && (!supports_refresh || acc.get("canRefresh").and_then(Value::as_bool) == Some(false)) {
+        return true;
+    }
+    let lead_ms = json_i64(acc.get("refreshLeadMs")).max(STATEFUL_TOKEN_FASTPATH_MIN_LEAD_MS);
+    let best_exp = account_best_expiry_ms(acc);
+    if best_exp > now_ms.saturating_add(lead_ms) {
+        return true;
+    }
+    matches!(
+        cached,
+        Some(TokenCacheEntry::Ok { updated_at: stamp, valid_until })
+            if stamp == updated_at && now_ms < valid_until
+    )
+}
+
+fn can_skip_stateful_token_ensure(
+    provider_id: &str,
+    account_id: &str,
+    account: Option<&Value>,
+    adapter: &dyn ProviderAdapter,
+    now_ms: i64,
+) -> bool {
+    can_skip_stateful_token_ensure_flags(
+        provider_id,
+        account_id,
+        account,
+        adapter.is_stateful(),
+        adapter.supports_refresh(),
+        now_ms,
+    )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_stateful_attempt<'a>(
@@ -60,6 +218,20 @@ pub(super) async fn run_stateful_attempt<'a>(
             Ok(Some(crate::server::core::plugin_host::hold_adapter(outcome, adapter_handle)))
         }
         Err(mut error) => {
+            if let Some(account_id) = stateful_account_id.as_deref() {
+                if error.status_code == 401
+                    || super::super::scheduler_bridge::is_dead_account_error(
+                        error.status_code,
+                        &error.message,
+                    )
+                {
+                    let updated_at = failed_target
+                        .account
+                        .as_ref()
+                        .map(|acc| json_i64(acc.get("updatedAt")));
+                    invalidate_stateful_token_ok(account_id, updated_at);
+                }
+            }
             if ctx.telemetry.replay_guard().blocked() {
                 return Err(error);
             }
@@ -187,40 +359,61 @@ async fn attempt_stateful(
         ));
     }
     if let Some(account_id) = target.account_id.clone() {
-        let token_result = {
-            let _refresh_guard =
-                super::super::scheduler_bridge::acquire_refresh_guard(&account_id).await;
-            adapter.ensure_access_token(&service.store, &account_id).await
-        };
-        if let Err(error) = token_result {
-            if ctx.telemetry.replay_guard().blocked() {
-                return Err(error);
+        let now_ms = logging::now_ms();
+        if !can_skip_stateful_token_ensure(
+            provider_id,
+            &account_id,
+            target.account.as_ref(),
+            adapter,
+            now_ms,
+        ) {
+            let token_result = {
+                let _refresh_guard =
+                    super::super::scheduler_bridge::acquire_refresh_guard(&account_id).await;
+                adapter.ensure_access_token(&service.store, &account_id).await
+            };
+            match token_result {
+                Ok(_) => {
+                    let latest = service.store.plugin_account(&account_id);
+                    let updated_at = latest
+                        .as_ref()
+                        .or(target.account.as_ref())
+                        .map(|acc| json_i64(acc.get("updatedAt")))
+                        .unwrap_or(0);
+                    note_stateful_token_ok(&account_id, updated_at, logging::now_ms());
+                }
+                Err(error) => {
+                    invalidate_stateful_token_ok(&account_id, None);
+                    if ctx.telemetry.replay_guard().blocked() {
+                        return Err(error);
+                    }
+                    if crate::server::core::providers::is_scoped_runtime_provider(provider_id)
+                        || adapter.forwards_response() && !adapter.is_stateful()
+                        || super::super::scheduler_bridge::is_dead_account_error(
+                            error.status_code,
+                            &error.message,
+                        )
+                        || crate::server::core::plugin_host::wasm::catalog::needs_permission_refresh(
+                            provider_id,
+                            &account_id,
+                        )
+                    {
+                        let name = account_label(target.account.as_ref(), &account_id, &Value::Null);
+                        ctx.telemetry.note_attempt(Some(&account_id), &name, provider_id);
+                        ctx.telemetry.note_attempt_started(provider_id, &name);
+                        ctx.telemetry
+                            .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
+                        return Err(error); // FULL CAS/来源/出口/明确坏号/缺目录账号的凭证准备失败不能吞错再发。
+                    }
+                    logging::verbose(
+                        "[Upstream]",
+                        &format!(
+                            "账号 {account_id} 的凭证准备失败（继续尝试转发）: {}",
+                            error.message
+                        ),
+                    );
+                }
             }
-            if crate::server::core::providers::is_scoped_runtime_provider(provider_id)
-                || adapter.forwards_response() && !adapter.is_stateful()
-                || super::super::scheduler_bridge::is_dead_account_error(
-                    error.status_code,
-                    &error.message,
-                )
-                || crate::server::core::plugin_host::wasm::catalog::needs_permission_refresh(
-                    provider_id,
-                    &account_id,
-                )
-            {
-                let name = account_label(target.account.as_ref(), &account_id, &Value::Null);
-                ctx.telemetry.note_attempt(Some(&account_id), &name, provider_id);
-                ctx.telemetry.note_attempt_started(provider_id, &name);
-                ctx.telemetry
-                    .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));
-                return Err(error); // FULL CAS/来源/出口/明确坏号/缺目录账号的凭证准备失败不能吞错再发。
-            }
-            logging::verbose(
-                "[Upstream]",
-                &format!(
-                    "账号 {account_id} 的凭证准备失败（继续尝试转发）: {}",
-                    error.message
-                ),
-            );
         }
     }
     let send = send_body(ctx, provider_id, target.account.as_ref(), degraded).await;
@@ -438,5 +631,84 @@ impl futures::Stream for SlotHoldingStream {
     ) -> std::task::Poll<Option<Self::Item>> {
         use futures::StreamExt;
         self.get_mut().inner.poll_next_unpin(cx)
+    }
+}
+
+#[cfg(test)]
+mod token_fastpath_tests {
+    use serde_json::json;
+    use super::*;
+
+    #[test]
+    fn skips_token_ensure_when_fresh_or_unrefreshable_or_cached() {
+        let now = 1_797_138_000_000i64;
+
+        let fresh = json!({
+            "enabled": true,
+            "needsRelogin": false,
+            "hasCredentials": true,
+            "canRefresh": true,
+            "expiresAt": now + 3_600_000,
+            "updatedAt": now - 10_000
+        });
+        assert!(can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-fresh-test", Some(&fresh), true, true, now
+        ));
+
+        // 401 early revocation forces one token.ensure even while expiresAt looks fresh
+        invalidate_stateful_token_ok("oa-fresh-test", Some(now - 10_000));
+        assert!(!can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-fresh-test", Some(&fresh), true, true, now
+        ));
+        note_stateful_token_ok("oa-fresh-test", now - 10_000, now);
+        assert!(can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-fresh-test", Some(&fresh), true, true, now + 1_000
+        ));
+
+        // Within refreshLeadMs (15m for codearts) -> must NOT skip
+        let codearts_expiring = json!({
+            "enabled": true,
+            "needsRelogin": false,
+            "hasCredentials": true,
+            "canRefresh": true,
+            "refreshLeadMs": 900_000,
+            "expiresAt": now + 600_000,
+            "updatedAt": now - 10_000
+        });
+        assert!(!can_skip_stateful_token_ensure_flags(
+            "codearts", "ca-exp-test", Some(&codearts_expiring), true, true, now
+        ));
+
+        // Unrefreshable provider (loomy / raccoon) -> skip when credentials present
+        let loomy = json!({
+            "enabled": true,
+            "needsRelogin": false,
+            "hasCredentials": true,
+            "canRefresh": false
+        });
+        assert!(can_skip_stateful_token_ensure_flags(
+            "loomy", "lm-1-test", Some(&loomy), true, false, now
+        ));
+
+        // Stale expiresAt -> first time misses, after note_stateful_token_ok hits, after invalidate misses
+        let stale = json!({
+            "enabled": true,
+            "needsRelogin": false,
+            "hasCredentials": true,
+            "canRefresh": true,
+            "expiresAt": now - 86_400_000,
+            "updatedAt": now - 5_000
+        });
+        assert!(!can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-stale-test", Some(&stale), true, true, now
+        ));
+        note_stateful_token_ok("oa-stale-test", now - 5_000, now);
+        assert!(can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-stale-test", Some(&stale), true, true, now + 10_000
+        ));
+        invalidate_stateful_token_ok("oa-stale-test", Some(now - 5_000));
+        assert!(!can_skip_stateful_token_ensure_flags(
+            "officeace", "oa-stale-test", Some(&stale), true, true, now + 10_000
+        ));
     }
 }

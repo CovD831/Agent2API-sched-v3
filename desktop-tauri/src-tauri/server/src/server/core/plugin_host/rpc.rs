@@ -697,6 +697,9 @@ impl ProviderAdapter for RpcAdapter {
         error_body: &'a Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = UpstreamErrorClass> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(blocked) = fast_content_blocked_class(status, error_body) {
+                return blocked;
+            }
             let mut params = self.base();
             params.insert("status".into(), Value::from(status));
             params.insert("body".into(), error_body.clone());
@@ -709,10 +712,21 @@ impl ProviderAdapter for RpcAdapter {
                     if strict::applies(self.id) {
                         return strict::cached_class(self.id, &strict::fatal(self.id, status, "runtime_classification_unavailable"));
                     }
-                    // 分类拿不到 = 插件挂了。返回 Fatal 是安全兜底：不罚账号、
+                    // 宿主机容量/超时导致的 503 不得伪装成上游原状态码（如 403），保留 503 语义。
+                    let fallback_status = if e.status_code == 503
+                        || matches!(
+                            e.code.as_deref(),
+                            Some("plugin_busy" | "gateway_busy" | "timeout" | "plugin_unavailable")
+                        )
+                    {
+                        503
+                    } else {
+                        status
+                    };
+                    // 分类拿不到 = 插件挂了或宿主机繁忙。返回 Fatal 是安全兜底：不罚账号、
                     // 不重试，只把错误透传 —— 与「未覆写的家」同一处置。
                     return UpstreamErrorClass::Fatal {
-                        status,
+                        status: fallback_status,
                         message: format!("提供商插件无法分类错误：{}", e.message),
                         upstream_code: None,
                     };
@@ -2637,6 +2651,30 @@ fn headers_json(headers: &HeaderMap) -> Value {
         }
     }
     Value::Object(map)
+}
+
+/// 高频确定的内容审核拦截（如华为 ModelArts.81011）直接在宿主机短路，避免无意义的 WASM 实例化。
+fn fast_content_blocked_class(status: u16, body: &Value) -> Option<UpstreamErrorClass> {
+    if !matches!(status, 400 | 403) {
+        return None;
+    }
+    let text = body
+        .get("message")
+        .or_else(|| body.pointer("/error/message"))
+        .or_else(|| body.get("error_msg"))
+        .and_then(Value::as_str)?;
+    let is_modelarts_81011 = text.contains("ModelArts.81011")
+        || text.contains("Input text may contain sensitive information")
+        || body.get("error_code").and_then(Value::as_str) == Some("ModelArts.81011")
+        || body.pointer("/error/code").and_then(Value::as_str) == Some("ModelArts.81011");
+    if is_modelarts_81011 {
+        return Some(UpstreamErrorClass::ContentBlocked {
+            status,
+            message: text.to_string(),
+            upstream_code: Some(81011),
+        });
+    }
+    None
 }
 
 /// 脚本宿主默认刷新提前量（与 `script/host/accounts.mjs::refreshLead` 默认值一致：5 分钟）。

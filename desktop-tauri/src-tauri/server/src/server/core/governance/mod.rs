@@ -539,6 +539,10 @@ impl GovernanceEngine {
         self.usage_rhythm.note_dispatch(provider, account_id, now_ms);
     }
 
+    pub fn refund_rhythm_dispatch(&self, provider: &str, account_id: &str, now_ms: i64) {
+        self.usage_rhythm.refund_dispatch(provider, account_id, now_ms);
+    }
+
     pub(crate) fn partition_rhythm_for_providers(
         &self,
         snapshot: &RoutingSnapshot,

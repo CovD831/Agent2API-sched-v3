@@ -7,12 +7,12 @@ pub(crate) use memory::{Allocation, MemoryBudget};
 pub(crate) use queue::{acquire_detailed, record_slot_rejection, try_acquire, Ticket};
 pub(crate) use scope::{background, background_if, background_scope, caller, caller_scope};
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use agent2api_provider_protocol as proto;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 
 use crate::server::config::runtime_capacity::{self, CapacityMode, CapacitySettings};
 
@@ -56,15 +56,20 @@ impl Limits {
 
 pub(super) struct Manager {
     state: Mutex<queue::State>,
-    changed: Notify,
+    recheck_active: AtomicBool,
 }
 
 pub(super) fn manager() -> &'static Arc<Manager> {
     static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
-    MANAGER.get_or_init(|| Arc::new(Manager { state: Mutex::new(queue::State::default()), changed: Notify::new() }))
+    MANAGER.get_or_init(|| {
+        Arc::new(Manager {
+            state: Mutex::new(queue::State::default()),
+            recheck_active: AtomicBool::new(false),
+        })
+    })
 }
 
-pub fn changed() { manager().changed.notify_waiters(); }
+pub fn changed() { queue::dispatch_all(); }
 
 pub fn limits() -> Limits {
     snapshot_inputs().0

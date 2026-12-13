@@ -127,6 +127,7 @@ pub(super) fn is_account_auth_refresh_failure(status: u16, code: &str, body: &Va
             || text.contains("invalid_grant")
             || text.contains("codearts_access_expired")
             || text.contains("authorization_verify_error")
+            || text.contains("已不在该团队")
     })
 }
 

@@ -245,6 +245,7 @@ pub(crate) fn is_dead_account_error(status: i32, msg: &str) -> bool {
         "authorization_verify_error",
         "TM.00001005",
         "Account banned",
+        "已不在该团队",
     ];
     if DEAD_MARKERS.iter().any(|m| msg.contains(m)) {
         return true;
@@ -252,6 +253,8 @@ pub(crate) fn is_dead_account_error(status: i32, msg: &str) -> bool {
     status == 401
         && (msg.contains("请重新登录")
             || msg.contains("需重新登录")
+            || msg.contains("需要续期或重新登录")
+            || msg.contains("登录凭据已被拒绝")
             || msg.contains("临时凭据已到期")
             || msg.contains("Token 无效")
             || msg.contains("续期失败")

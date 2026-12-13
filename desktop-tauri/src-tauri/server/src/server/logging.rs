@@ -48,6 +48,17 @@ enum WriterMsg {
 
 /// 是否需要把 debug 级别也上报入库（对应 Node 版 `opts.verbose`）
 static VERBOSE: OnceLock<bool> = OnceLock::new();
+/// 允许通过环境变量 `AGENT2API_CONSOLE_VERBOSE=1` 单独打开控制台 verbose 输出，
+/// 避免高并发生产环境每请求 6-10 行 `eprintln!` 拖垮 stderr 锁与 Docker 日志盘。
+static CONSOLE_VERBOSE: OnceLock<bool> = OnceLock::new();
+
+fn console_verbose_enabled() -> bool {
+    *CONSOLE_VERBOSE.get_or_init(|| {
+        std::env::var("AGENT2API_CONSOLE_VERBOSE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
 
 /// 日志文件通道：`Some(...)` = 已启用（服务形态），`None` = 不启用（前台形态）。
 ///
@@ -382,11 +393,14 @@ pub fn log_with_level(tag: &str, text: &str, level: &str) {
     });
 }
 
-/// 调试日志：只有开关打开时才入库（对应 Node 版 verbose()）。
-/// 控制台始终输出，方便排障时用普通启动也能看到细节。
+/// 调试日志：仅在开启 `--verbose` 或 `AGENT2API_CONSOLE_VERBOSE=1` 时输出控制台；
+/// 仅在开启 `--verbose` 时入库，避免百万级生产流量下的无条件 `eprintln!` 锁争抢与磁盘日志风暴。
 pub fn verbose(tag: &str, text: &str) {
-    console_line(tag, text);
-    if !is_verbose() {
+    let verbose_on = is_verbose();
+    if verbose_on || console_verbose_enabled() {
+        console_line(tag, text);
+    }
+    if !verbose_on {
         return;
     }
     let trimmed = text.trim();
