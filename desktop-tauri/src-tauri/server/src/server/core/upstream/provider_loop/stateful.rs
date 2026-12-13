@@ -446,6 +446,59 @@ async fn attempt_stateful(
     if let Some(notice) = target.proxy_notice.as_deref() {
         ctx.telemetry.note_attempt_notice(notice);
     }
+    let uses_native_script = ctx.images.is_none()
+        && ctx.native.is_some_and(|native| {
+            crate::server::core::plugin_host::script::native::protocol(provider_id, wire_model)
+                == Some(native.protocol)
+                && native.protocol != crate::server::core::protocol::native::WireProtocol::Chat
+        });
+    let cache_eligible = ctx.images.is_none() && !uses_native_script;
+    let now_for_cache = logging::now_ms();
+    let content_block_key = if cache_eligible
+        && super::super::content_block_cache::has_active_provider(provider_id, now_for_cache)
+    {
+        super::super::content_block_cache::compute_key(provider_id, wire_model, body)
+    } else {
+        None
+    };
+    if let Some(key) = content_block_key.as_ref() {
+        if let Some(cached) = super::super::content_block_cache::lookup(key, now_for_cache) {
+            let mut err = GatewayError::with_status(cached.status_code, cached.message.as_ref());
+            err.upstream_code = cached.upstream_code;
+            let status_u16 = u16::try_from(err.status_code).unwrap_or(403);
+            let class = crate::server::core::providers::adapter::UpstreamErrorClass::ContentBlocked {
+                status: status_u16,
+                message: err.message.clone(),
+                upstream_code: err.upstream_code,
+            };
+            let detail = super::super::error_policy::detail(&err);
+            let decision = super::super::error_policy::decide_with(
+                &budget.policy,
+                provider_id,
+                wire_model,
+                &class,
+                status_u16,
+                &detail,
+                true,
+                false,
+            );
+            super::super::error_policy::attach(&mut err, &decision);
+            super::super::error_policy::note(ctx.telemetry, &decision, None);
+            ctx.telemetry
+                .note_attempt_notice("命中重复内容审核负缓存，已零开销快速拒绝（跳过上游与 WASM）");
+            ctx.telemetry
+                .finish_last_attempt(Some(i64::from(err.status_code)), Some(&err.message));
+            logging::verbose(
+                "[Upstream]",
+                &format!(
+                    "命中内容审核负缓存 provider={provider_id} model={} status={}",
+                    limit_model_label(&model, wire_model),
+                    err.status_code
+                ),
+            );
+            return Err(err);
+        }
+    }
     let started_at = logging::now_ms();
     logging::verbose(
         "[Upstream]",
@@ -572,6 +625,26 @@ async fn attempt_stateful(
             Ok(attach_slot(outcome, slot, connections))
         }
         Err(error) => {
+            if cache_eligible
+                && !ctx.telemetry.response_started()
+                && super::super::content_block_cache::is_cacheable_input_moderation(
+                    error.status_code,
+                    &error.message,
+                )
+            {
+                if let Some(key) = content_block_key.or_else(|| {
+                    super::super::content_block_cache::compute_key(provider_id, wire_model, body)
+                }) {
+                    super::super::content_block_cache::insert(
+                        provider_id,
+                        key,
+                        error.status_code,
+                        &error.message,
+                        error.upstream_code.or(Some(81011)),
+                        logging::now_ms(),
+                    );
+                }
+            }
             logging::console_line("[Upstream]", &format!("❌ {}", error.message));
             ctx.telemetry
                 .finish_last_attempt(Some(i64::from(error.status_code)), Some(&error.message));

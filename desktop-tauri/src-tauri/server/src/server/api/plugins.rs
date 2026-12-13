@@ -36,6 +36,7 @@ pub async fn list(
     result["scripts"] = plugin_host::script::snapshot();
     result["startup"] = plugin_host::startup::snapshot();
     result["capacity"] = crate::server::core::runtime_capacity::snapshot();
+    result["contentBlockCache"] = crate::server::core::upstream::content_block_cache::snapshot();
     let accounts = crate::server::core::blocking::in_place(|| state.store().plugin_account_summary());
     result["accountCounts"] = accounts["counts"].clone();
     result["hiddenAccounts"] = accounts["hidden"].clone();

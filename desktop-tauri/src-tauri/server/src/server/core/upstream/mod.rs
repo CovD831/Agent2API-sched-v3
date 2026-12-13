@@ -49,6 +49,7 @@ mod account_admission;
 pub mod aggregate;
 pub mod cancellation;
 pub mod connections;
+pub(crate) mod content_block_cache;
 pub mod continuation;
 mod image_tasks;
 mod images;
