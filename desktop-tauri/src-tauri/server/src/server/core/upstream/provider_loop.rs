@@ -50,6 +50,8 @@ struct QueueState<'a> {
     switch_total: usize,
     send_cache: HashMap<(&'static str, String, String, bool), SendBody<'a>>,
     last_error: Option<GatewayError>,
+    content_fallback_provider: Option<String>,
+    content_fallback_used: bool,
 }
 
 /// 上游一次请求的失败（已分类 + 已构好给客户端的错误）。
@@ -622,6 +624,8 @@ async fn attempt_queue<'a>(
         switch_total,
         send_cache: HashMap::new(),
         last_error: None,
+        content_fallback_provider: None,
+        content_fallback_used: false,
     };
 
     let mut effective_providers: Vec<&str> = provider_ids.to_vec();
@@ -663,6 +667,15 @@ async fn attempt_queue<'a>(
                 }
             }
         }
+        if let Some(fallback_prov) = state.content_fallback_provider.as_deref() {
+            effective_providers.retain(|p| p.eq_ignore_ascii_case(fallback_prov));
+            if effective_providers.is_empty() {
+                super::content_block_cache::record_fallback_failed();
+                if let Some(prev) = state.last_error.take() {
+                    return Err(prev);
+                }
+            }
+        }
         let mut target = match super::account_admission::select(
             service,
             &effective_providers,
@@ -678,6 +691,12 @@ async fn attempt_queue<'a>(
         {
             Ok(target) => target,
             Err(err) => {
+                if state.content_fallback_used {
+                    super::content_block_cache::record_fallback_failed();
+                    if let Some(prev) = state.last_error.take() {
+                        return Err(prev);
+                    }
+                }
                 if let Some(prev) = state.last_error.take() {
                     if prev.code.as_deref() == Some("ttft_deadline_exceeded")
                         || is_plugin_unavailable_error(&prev)

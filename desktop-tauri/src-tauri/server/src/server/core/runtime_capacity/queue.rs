@@ -537,6 +537,17 @@ pub fn record_slot_rejection(class: Class, waited: Duration) -> CapacityRejectio
     record_rejection(&mut state, RejectReason::PluginSlotLimit, class, waited, &limits, resources)
 }
 
+pub fn provider_active(class: Class, provider: &str) -> usize {
+    let state = super::manager()
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.providers[class.index()]
+        .get(provider)
+        .copied()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;

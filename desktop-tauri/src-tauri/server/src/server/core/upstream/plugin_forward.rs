@@ -166,6 +166,9 @@ fn is_explicit_pre_exec_rejection(error: &GatewayError) -> bool {
     if error.status_code == 406 && error.message.contains("已不在该团队") {
         return true;
     }
+    if super::content_block_cache::is_modelarts_input_moderation(error.status_code, &error.message) {
+        return true;
+    }
     if matches!(
         error.code.as_deref(),
         Some("payload_too_large" | "request_too_large" | "plugin_request_too_large")
@@ -241,9 +244,11 @@ mod tests {
             403,
             "上游返回 403：当前使用人数较多，系统繁忙，请稍后再试",
         );
-        let generic_403 = GatewayError::with_status(403, "ModelArts.81011: forbidden");
+        let generic_403 = GatewayError::with_status(403, "upstream forbidden");
+        let modelarts_403 = GatewayError::with_status(403, "ModelArts.81011: forbidden");
         assert!(is_explicit_pre_exec_rejection(&busy));
         assert!(!is_explicit_pre_exec_rejection(&generic_403));
+        assert!(is_explicit_pre_exec_rejection(&modelarts_403));
 
         let loomy_406 = GatewayError::with_status(
             406,

@@ -22,6 +22,7 @@ use crate::server::logging;
 
 pub(crate) const DEFAULT_TTL_MS: i64 = 10 * 60 * 1_000;
 pub(crate) const DEFAULT_MAX_ENTRIES: usize = 16_384;
+pub(crate) const DEFAULT_FALLBACK_MAX_CONCURRENT: usize = 64;
 const MAX_HASHABLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HASH_DEPTH: usize = 64;
 const MAX_CACHED_MESSAGE_BYTES: usize = 1_024;
@@ -55,6 +56,10 @@ struct ContentBlockCache {
     active_providers: Mutex<HashMap<String, i64>>,
     hits: AtomicU64,
     inserts: AtomicU64,
+    fallback_attempted: AtomicU64,
+    fallback_succeeded: AtomicU64,
+    fallback_failed: AtomicU64,
+    fallback_skipped_busy: AtomicU64,
 }
 
 impl ContentBlockCache {
@@ -66,6 +71,10 @@ impl ContentBlockCache {
             active_providers: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            fallback_attempted: AtomicU64::new(0),
+            fallback_succeeded: AtomicU64::new(0),
+            fallback_failed: AtomicU64::new(0),
+            fallback_skipped_busy: AtomicU64::new(0),
         }
     }
 
@@ -145,6 +154,12 @@ impl ContentBlockCache {
             "inserts": self.inserts.load(Ordering::Relaxed),
             "maxEntries": self.max_entries,
             "ttlSeconds": self.ttl_ms / 1_000,
+            "fallbackMaxConcurrent": fallback_max_concurrent(),
+            "fallbackProviders": fallback_providers(),
+            "fallbackAttempted": self.fallback_attempted.load(Ordering::Relaxed),
+            "fallbackSucceeded": self.fallback_succeeded.load(Ordering::Relaxed),
+            "fallbackFailed": self.fallback_failed.load(Ordering::Relaxed),
+            "fallbackSkippedBusy": self.fallback_skipped_busy.load(Ordering::Relaxed),
         })
     }
 }
@@ -154,13 +169,123 @@ fn shared() -> &'static ContentBlockCache {
     CACHE.get_or_init(|| ContentBlockCache::new(DEFAULT_TTL_MS, DEFAULT_MAX_ENTRIES))
 }
 
-/// 仅匹配确定性的输入内容审核拒答（华为 ModelArts.81011）。
-/// 绝不缓存通用 400/403、406、或输出阶段拒答。
-pub(crate) fn is_cacheable_input_moderation(status_code: i32, message: &str) -> bool {
+fn fallback_max_concurrent() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("AGENT2API_CONTENT_FALLBACK_MAX_CONCURRENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_FALLBACK_MAX_CONCURRENT)
+    })
+}
+
+fn fallback_providers() -> &'static [String] {
+    static ALLOW: OnceLock<Vec<String>> = OnceLock::new();
+    ALLOW.get_or_init(|| {
+        match std::env::var("AGENT2API_CONTENT_FALLBACK_PROVIDERS") {
+            Ok(raw) => raw
+                .split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Err(_) => vec!["loomy".to_string()],
+        }
+    })
+}
+
+/// 仅匹配华为云 ModelArts 确定性输入内容审核拦截（用于触发负缓存 + 有界跨源无审兜底）。
+pub(crate) fn is_modelarts_input_moderation(status_code: i32, message: &str) -> bool {
     matches!(status_code, 400 | 403)
         && (message.contains("ModelArts.81011")
             || message.contains("Input text may contain sensitive information")
             || message.contains("Input image may contain sensitive information"))
+}
+
+/// 可写入负缓存的确定性输入内容审核拦截（含华为 ModelArts.81011 及 Loomy 400 敏感内容拦截）。
+/// 绝不缓存通用 400/403、406、或输出阶段拒答。
+pub(crate) fn is_cacheable_input_moderation(status_code: i32, message: &str) -> bool {
+    is_modelarts_input_moderation(status_code, message)
+        || (status_code == 400 && message.contains("内容可能包含敏感信息"))
+}
+
+fn select_fallback_provider_with<'a, FActive, FLimit>(
+    cache: &ContentBlockCache,
+    failed_provider: &str,
+    candidates: &[&'a str],
+    status_code: i32,
+    message: &str,
+    allowlist: &[String],
+    max_concurrent: usize,
+    mut active_fn: FActive,
+    mut limit_fn: FLimit,
+) -> Option<&'a str>
+where
+    FActive: FnMut(&str) -> usize,
+    FLimit: FnMut(&str) -> Option<usize>,
+{
+    if max_concurrent == 0 || allowlist.is_empty() {
+        return None;
+    }
+    if !is_modelarts_input_moderation(status_code, message) {
+        return None;
+    }
+    let mut saw_busy = false;
+    for &candidate in candidates {
+        if candidate.eq_ignore_ascii_case(failed_provider) {
+            continue;
+        }
+        if !allowlist.iter().any(|p| p.eq_ignore_ascii_case(candidate)) {
+            continue;
+        }
+        let effective_cap = match limit_fn(candidate) {
+            Some(limit) if limit > 0 => max_concurrent.min((limit.saturating_mul(2) / 3).max(1)),
+            _ => max_concurrent,
+        };
+        if active_fn(candidate) < effective_cap {
+            cache.fallback_attempted.fetch_add(1, Ordering::Relaxed);
+            return Some(candidate);
+        }
+        saw_busy = true;
+    }
+    if saw_busy {
+        cache.fallback_skipped_busy.fetch_add(1, Ordering::Relaxed);
+    }
+    None
+}
+
+/// 当上游返回 ModelArts.81011 时，在候选链 `candidates` 中挑选一个处于允许列表且并发仍有安全余量的低成本无审兜底渠道（默认仅 `loomy`，并发上限 min(64, 2/3*provider_limit)）。
+pub(crate) fn select_fallback_provider<'a>(
+    failed_provider: &str,
+    candidates: &[&'a str],
+    status_code: i32,
+    message: &str,
+) -> Option<&'a str> {
+    let configured = crate::server::config::runtime_capacity::current();
+    let provider_limits = &configured.settings.provider_limits;
+    select_fallback_provider_with(
+        shared(),
+        failed_provider,
+        candidates,
+        status_code,
+        message,
+        fallback_providers(),
+        fallback_max_concurrent(),
+        |prov| {
+            crate::server::core::runtime_capacity::provider_active(
+                crate::server::core::runtime_capacity::Class::Conversation,
+                prov,
+            )
+        },
+        |prov| provider_limits.get(prov).copied(),
+    )
+}
+
+pub(crate) fn record_fallback_succeeded() {
+    shared().fallback_succeeded.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_fallback_failed() {
+    shared().fallback_failed.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 计算 `(provider_id, wire_model, 规范化输入内容)` 的 SHA-256 键。
@@ -412,5 +537,47 @@ mod tests {
         let huge = "x".repeat(MAX_HASHABLE_BYTES + 10);
         let body = json!({"messages": [{"role": "user", "content": huge}]});
         assert!(compute_key("officeace", "deepseek-v4.1-flash", &body).is_none());
+    }
+
+    #[test]
+    fn fallback_provider_enforces_allowlist_and_concurrency_headroom() {
+        let cache = ContentBlockCache::new(60_000, 16);
+        let allow = vec!["loomy".to_string()];
+        let candidates = ["officeace", "codearts", "loomy"];
+        let msg = r#"上游返回 403：{"error":{"code":"ModelArts.81011","message":"Input text may contain sensitive information."}}"#;
+
+        // Idle loomy -> selected, skipping codearts (not in allowlist)
+        let picked = select_fallback_provider_with(
+            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 10, |_| Some(120),
+        );
+        assert_eq!(picked, Some("loomy"));
+        assert_eq!(cache.fallback_attempted.load(Ordering::Relaxed), 1);
+
+        // Busy loomy (active=64 >= min(64, 80)) -> rejected cleanly and increments skipped_busy
+        let busy = select_fallback_provider_with(
+            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 64, |_| Some(120),
+        );
+        assert_eq!(busy, None);
+        assert_eq!(cache.fallback_skipped_busy.load(Ordering::Relaxed), 1);
+
+        // Smaller provider_limit=30 -> 2/3 headroom cap=20 clamps max_concurrent=64
+        let clamped = select_fallback_provider_with(
+            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 20, |_| Some(30),
+        );
+        assert_eq!(clamped, None);
+
+        // Disabled via max_concurrent=0 -> never falls back
+        let disabled = select_fallback_provider_with(
+            &cache, "officeace", &candidates, 403, msg, &allow, 0, |_| 0, |_| Some(120),
+        );
+        assert_eq!(disabled, None);
+
+        // Loomy's own 400 content error is cached but MUST NOT trigger another fallback
+        assert!(is_cacheable_input_moderation(400, "上游返回 400: 内容可能包含敏感信息，无法处理"));
+        assert!(!is_modelarts_input_moderation(400, "上游返回 400: 内容可能包含敏感信息，无法处理"));
+        let no_bounce = select_fallback_provider_with(
+            &cache, "loomy", &candidates, 400, "上游返回 400: 内容可能包含敏感信息，无法处理", &allow, 64, |_| 0, |_| Some(120),
+        );
+        assert_eq!(no_bounce, None);
     }
 }

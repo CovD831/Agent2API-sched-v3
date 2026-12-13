@@ -4,7 +4,7 @@ mod queue;
 mod scope;
 
 pub(crate) use memory::{Allocation, MemoryBudget};
-pub(crate) use queue::{acquire_detailed, record_slot_rejection, try_acquire, Ticket};
+pub(crate) use queue::{acquire_detailed, provider_active, record_slot_rejection, try_acquire, Ticket};
 pub(crate) use scope::{background, background_if, background_scope, caller, caller_scope};
 
 use std::sync::atomic::AtomicBool;

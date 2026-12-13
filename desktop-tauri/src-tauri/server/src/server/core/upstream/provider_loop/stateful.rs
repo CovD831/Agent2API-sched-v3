@@ -202,7 +202,14 @@ pub(super) async fn run_stateful_attempt<'a>(
     .await
     {
         Ok(outcome) => {
-            if let Some(account_id) = stateful_account_id.as_deref() {
+            if state.content_fallback_used {
+                // 跨源内容审核兜底成功：绝不写粘性绑定，避免后续正常对话轮次长期锁死在兜底池把低成本池打爆。
+                super::super::content_block_cache::record_fallback_succeeded();
+                if let Some(account_id) = stateful_account_id.as_deref() {
+                    service.route.backoff_clear(account_id);
+                    service.route.sink_clear(account_id);
+                }
+            } else if let Some(account_id) = stateful_account_id.as_deref() {
                 service.route.sticky_bind(
                     &state.conv_key,
                     &state.model,
@@ -253,6 +260,55 @@ pub(super) async fn run_stateful_attempt<'a>(
                 failed_target.attempt_deadline_ms,
                 &error,
             );
+            if state.content_fallback_used {
+                super::super::content_block_cache::record_fallback_failed();
+                if !ctx.telemetry.response_started() {
+                    if let Some(orig) = state.last_error.take() {
+                        return Err(orig);
+                    }
+                }
+                return Err(error);
+            }
+            if !ctx.telemetry.response_started()
+                && ctx.pinned_account.is_none()
+                && ctx.images.is_none()
+                && super::super::content_block_cache::is_modelarts_input_moderation(
+                    error.status_code,
+                    &error.message,
+                )
+            {
+                if let Some(fallback_prov) =
+                    super::super::content_block_cache::select_fallback_provider(
+                        provider_id,
+                        provider_ids,
+                        error.status_code,
+                        &error.message,
+                    )
+                {
+                    if stateful_account_id.is_some()
+                        && !state.tried_ids.iter().any(|id| id == attempt_key)
+                    {
+                        state.tried_ids.push(attempt_key.to_string());
+                    }
+                    state.content_fallback_used = true;
+                    state.content_fallback_provider = Some(fallback_prov.to_string());
+                    state.last_error = Some(error);
+                    // 清除本请求在 llm-pool-scheduler 内的粘性写回，防止兜底成功后把会话长期粘死在兜底池。
+                    ctx.telemetry.set_scheduler_settle(std::sync::Arc::new(
+                        super::super::scheduler_bridge::SchedulerSettleContext {
+                            scheduler: service.scheduler.clone(),
+                            request_model: state.model.clone(),
+                            sticky_key: String::new(),
+                            sticky_ttl_ms: 0,
+                            request_body_bytes: ctx.routing.request_body_bytes,
+                        },
+                    ));
+                    ctx.telemetry.note_attempt_notice(&format!(
+                        "触发 ModelArts 内容审核拦截，转入有界空闲兜底渠道 {fallback_prov} 重试一次"
+                    ));
+                    return Ok(None);
+                }
+            }
             if error.code.as_deref() == Some("ttft_deadline_exceeded")
                 && !ctx.telemetry.response_started()
                 && ctx.pinned_account.is_none()
