@@ -14,7 +14,12 @@ pub(super) const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const MAX_URL_BYTES: usize = 8192;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// 单次建立连接并等待响应头的超时
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// 接收图片正文时相邻两片数据的最大空闲间隔：只要持续有字节到达就不半路掐断
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+/// 整图下载兜底总上限
+const SINGLE_ROUTE_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub(super) struct Image {
     pub bytes: Vec<u8>,
@@ -139,7 +144,7 @@ pub(super) async fn download(url: &str, remaining: usize, downloaded: &mut usize
     ordinary.check_public_url(url)?;
     let url = Url::parse(url).map_err(|_| invalid("公共图片地址格式无效"))?;
     // 不 spawn：宿主取消/关闭实例会直接 drop 此 future 和响应体；预算按已读取字节立即记账。
-    tokio::time::timeout(DOWNLOAD_TIMEOUT, request(url, remaining, downloaded, ordinary)).await
+    tokio::time::timeout(SINGLE_ROUTE_TIMEOUT, request(url, remaining, downloaded, ordinary)).await
         .map_err(|_| proto::WireError::with_code("公共图片下载超时", "timeout"))?
 }
 
@@ -154,11 +159,23 @@ async fn request(mut url: Url, remaining: usize, downloaded: &mut usize,
         // TLS 仍验证 URL 的原始域名，不使用插件/账号/系统代理及任何凭据头。
         let client = crate::server::core::egress::image_download_client(None, false, &host, &addresses)
             .map_err(|_| super::error("无法创建公共图片下载连接"))?;
-        let mut response = client.get(url.clone()).timeout(DOWNLOAD_TIMEOUT)
+        // 不在 reqwest 请求上绑死整包超时，改由下方分别守护响应头超时与逐分片空闲超时，
+        // 避免高清大图正在稳定传输时被整包短超时半路掐断。
+        let send = client.get(url.clone())
             .header("user-agent", "Agent2API-PublicImages/1.0")
             .header("accept", "image/png, image/jpeg, image/webp")
             .header("accept-encoding", "identity")
-            .send().await.map_err(|_| super::error("公共图片下载连接失败"))?;
+            .send();
+        let mut response = tokio::time::timeout(HEADER_TIMEOUT, send)
+            .await
+            .map_err(|_| proto::WireError::with_code("公共图片下载超时", "timeout"))?
+            .map_err(|err| {
+                if err.is_timeout() {
+                    proto::WireError::with_code("公共图片下载超时", "timeout")
+                } else {
+                    super::error("公共图片下载连接失败")
+                }
+            })?;
         if response.status().is_redirection() {
             if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Err(super::error("公共图片返回了不支持的跳转状态"));
@@ -187,7 +204,18 @@ async fn request(mut url: Url, remaining: usize, downloaded: &mut usize,
         }
         let memory = crate::server::core::runtime_capacity::MemoryBudget::new();
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| super::error("公共图片下载中断"))? {
+        loop {
+            let chunk = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, response.chunk())
+                .await
+                .map_err(|_| proto::WireError::with_code("公共图片下载超时", "timeout"))?
+                .map_err(|err| {
+                    if err.is_timeout() {
+                        proto::WireError::with_code("公共图片下载超时", "timeout")
+                    } else {
+                        super::error("公共图片下载中断")
+                    }
+                })?;
+            let Some(chunk) = chunk else { break; };
             // 即使这片越界、之后图片无效或下载失败，也不返还已经读取的累计预算。
             *downloaded = (*downloaded).saturating_add(chunk.len());
             if *downloaded > MAX_TOTAL_BYTES || bytes.len().saturating_add(chunk.len()) > budget {
