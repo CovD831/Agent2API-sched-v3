@@ -72,6 +72,24 @@ async fn forward_chat(
     scope: Option<KeyScope>,
     telemetry: Arc<RequestTelemetry>,
 ) -> Result<ForwardOutcome, GatewayError> {
+    // 内容门：与 chat 入口同口径（影子记录 + 三档拦截，fail-open）。
+    let gate_model = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let (gate_error, gate_ctx) = crate::server::core::content_gate::check(
+        &payload,
+        client_headers,
+        &telemetry.snapshot().id,
+        &gate_model,
+    );
+    if let Some(gate_ctx) = gate_ctx {
+        telemetry.set_gate_ctx(gate_ctx);
+    }
+    if let Some(error) = gate_error {
+        return Err(error);
+    }
     // 自动续写的上下文（开关 `autoContinue` **默认关**，关着时不做任何 clone）。
     // 放在这条公共前半段里是有意的：两个协议入口都走这里，而此刻 `payload`
     // 已经是 **Chat 形态**（`chat_from_responses` / `chat_from_anthropic` 之后），

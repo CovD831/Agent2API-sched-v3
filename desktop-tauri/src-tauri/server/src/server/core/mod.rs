@@ -88,6 +88,9 @@ pub mod checkin_schedules;
 pub mod clash;
 pub mod client;
 pub(crate) mod compact_routing;
+// 内容门影子层（2026-12-14 重实现，见模块头）：全站影子只记录、
+// bl 单客户硬拦达标才开。删本行即删消费者——snapshot 自检会告警。
+pub(crate) mod content_gate;
 // 客户端标题生成请求的识别与模型改写（配置在 `config::title_routes`）
 pub(crate) mod title_routing;
 // 云同步（设置页「数据 → 云同步」）：WebDAV / S3 兼容存储上的业务数据快照。

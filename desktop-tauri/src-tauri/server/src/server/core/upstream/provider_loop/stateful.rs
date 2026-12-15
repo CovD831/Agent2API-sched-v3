@@ -204,7 +204,11 @@ pub(super) async fn run_stateful_attempt<'a>(
         Ok(outcome) => {
             if state.content_fallback_used {
                 // 跨源内容审核兜底成功：绝不写粘性绑定，避免后续正常对话轮次长期锁死在兜底池把低成本池打爆。
-                super::super::content_block_cache::record_fallback_succeeded();
+                if ctx.telemetry.gate_preroute() {
+                    super::super::content_block_cache::record_preroute_succeeded();
+                } else {
+                    super::super::content_block_cache::record_fallback_succeeded();
+                }
                 if let Some(account_id) = stateful_account_id.as_deref() {
                     service.route.backoff_clear(account_id);
                     service.route.sink_clear(account_id);
@@ -261,7 +265,11 @@ pub(super) async fn run_stateful_attempt<'a>(
                 &error,
             );
             if state.content_fallback_used {
-                super::super::content_block_cache::record_fallback_failed();
+                if ctx.telemetry.gate_preroute() {
+                    super::super::content_block_cache::record_preroute_failed();
+                } else {
+                    super::super::content_block_cache::record_fallback_failed();
+                }
                 if !ctx.telemetry.response_started() {
                     if let Some(orig) = state.last_error.take() {
                         return Err(orig);
@@ -540,6 +548,7 @@ async fn attempt_stateful(
             );
             super::super::error_policy::attach(&mut err, &decision);
             super::super::error_policy::note(ctx.telemetry, &decision, None);
+            ctx.telemetry.mark_gate_negcache_hit();
             ctx.telemetry
                 .note_attempt_notice("命中重复内容审核负缓存，已零开销快速拒绝（跳过上游与 WASM）");
             ctx.telemetry
@@ -688,6 +697,14 @@ async fn attempt_stateful(
                     &error.message,
                 )
             {
+                if matches!(provider_id, "officeace" | "codearts")
+                    && super::super::content_block_cache::is_modelarts_input_moderation(
+                        error.status_code,
+                        &error.message,
+                    )
+                {
+                    ctx.telemetry.mark_gate_real_81011();
+                }
                 if let Some(key) = content_block_key.or_else(|| {
                     super::super::content_block_cache::compute_key(provider_id, wire_model, body)
                 }) {

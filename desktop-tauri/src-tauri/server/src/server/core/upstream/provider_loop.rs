@@ -547,8 +547,42 @@ fn try_skip_unavailable_provider(
     true
 }
 
-/// 账号队列循环：选定账号并分发到自定义 / 有状态 / 无状态执行路径。
+/// 内容门三档终局回写（2026-12-15）：只认真实上游结果——任一华为腿
+/// attempt 真 81011=拒绝；终局成功且真打过华为腿且无负缓存合成
+/// =通过。灰区预路由（直送救援）与硬拦不回写，防本地判定污染
+/// 指纹拒绝率。无 gate_ctx（非标签流量）零动作。
+fn gate_settle(ctx: &ProviderContext<'_>, success: bool) {
+    let Some(gate_ctx) = ctx.telemetry.gate_ctx() else {
+        return;
+    };
+    if ctx.telemetry.gate_preroute() {
+        return;
+    }
+    if ctx.telemetry.gate_real_81011() {
+        crate::server::core::content_gate::record_outcome(&gate_ctx, true);
+    } else if success
+        && ctx.telemetry.gate_huawei_attempt()
+        && !ctx.telemetry.gate_negcache_hit()
+    {
+        crate::server::core::content_gate::record_outcome(&gate_ctx, false);
+    }
+}
+
+/// 账号队列循环入口：终局统一做三档账本回写后透传结果。
 async fn attempt_queue<'a>(
+    service: &UpstreamService,
+    ctx: &ProviderContext<'a>,
+    provider_ids: &[&str],
+    slot: &mut Option<InFlightGuard>,
+    connections: &mut ConnectionGuard,
+) -> Result<ForwardOutcome, GatewayError> {
+    let result = attempt_queue_inner(service, ctx, provider_ids, slot, connections).await;
+    gate_settle(ctx, result.is_ok());
+    result
+}
+
+/// 账号队列循环：选定账号并分发到自定义 / 有状态 / 无状态执行路径。
+async fn attempt_queue_inner<'a>(
     service: &UpstreamService,
     ctx: &ProviderContext<'a>,
     provider_ids: &[&str],
@@ -628,6 +662,44 @@ async fn attempt_queue<'a>(
         content_fallback_used: false,
     };
 
+    // 内容门灰区预路由（2026-12-15 三档）：判定灰区且开关开启时，
+    // 跳过华为腿直送救援——复用负缓存直送语义（content_fallback
+    // 状态机：救援成功不写粘性、失败回合成 81011 错误）。救援容量/
+    // 成功率守卫不过或候选链无救援腿时 fail-open 正常路由。
+    if let Some(gate_ctx) = ctx.telemetry.gate_ctx() {
+        if gate_ctx.grey_route
+            && ctx.pinned_account.is_none()
+            && ctx.images.is_none()
+            && !ctx.telemetry.response_started()
+        {
+            if let Some(rescue_prov) =
+                super::content_block_cache::select_preroute_provider(provider_ids)
+            {
+                state.content_fallback_used = true;
+                state.content_fallback_provider = Some(rescue_prov.to_string());
+                let mut synthetic = GatewayError::with_status(
+                    403,
+                    "上游返回 403：{\"error\":{\"code\":\"ModelArts.81011\",\"message\":\"Input text may contain sensitive information.\"}}",
+                );
+                synthetic.upstream_code = Some(81011);
+                state.last_error = Some(synthetic);
+                ctx.telemetry.mark_gate_preroute();
+                ctx.telemetry.set_scheduler_settle(std::sync::Arc::new(
+                    super::scheduler_bridge::SchedulerSettleContext {
+                        scheduler: service.scheduler.clone(),
+                        request_model: state.model.clone(),
+                        sticky_key: String::new(),
+                        sticky_ttl_ms: 0,
+                        request_body_bytes: ctx.routing.request_body_bytes,
+                    },
+                ));
+                ctx.telemetry.note_attempt_notice(&format!(
+                    "内容门灰区预路由，跳过华为腿直送兜底渠道 {rescue_prov}"
+                ));
+            }
+        }
+    }
+
     let mut effective_providers: Vec<&str> = provider_ids.to_vec();
     let mut effective_routing = ctx.routing.clone();
     let mut last_provider: Option<String> = None;
@@ -670,7 +742,11 @@ async fn attempt_queue<'a>(
         if let Some(fallback_prov) = state.content_fallback_provider.as_deref() {
             effective_providers.retain(|p| p.eq_ignore_ascii_case(fallback_prov));
             if effective_providers.is_empty() {
-                super::content_block_cache::record_fallback_failed();
+                if ctx.telemetry.gate_preroute() {
+                    super::content_block_cache::record_preroute_failed();
+                } else {
+                    super::content_block_cache::record_fallback_failed();
+                }
                 if let Some(prev) = state.last_error.take() {
                     return Err(prev);
                 }
@@ -692,7 +768,11 @@ async fn attempt_queue<'a>(
             Ok(target) => target,
             Err(err) => {
                 if state.content_fallback_used {
-                    super::content_block_cache::record_fallback_failed();
+                    if ctx.telemetry.gate_preroute() {
+                        super::content_block_cache::record_preroute_failed();
+                    } else {
+                        super::content_block_cache::record_fallback_failed();
+                    }
                     if let Some(prev) = state.last_error.take() {
                         return Err(prev);
                     }
@@ -713,6 +793,9 @@ async fn attempt_queue<'a>(
             }
         };
         last_provider = Some(target.provider.clone());
+        if matches!(target.provider.as_str(), "officeace" | "codearts") {
+            ctx.telemetry.mark_gate_huawei_attempt();
+        }
         ctx.telemetry.set_attempt_deadline_ms(target.attempt_deadline_ms);
         if let Some(override_proxy) = ctx.proxy_override {
             target.proxy = override_proxy.clone();

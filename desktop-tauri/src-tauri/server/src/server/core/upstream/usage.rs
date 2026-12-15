@@ -524,6 +524,12 @@ pub struct RequestTelemetry {
     /// 小浣熊加固已喂过的尝试序号（`attempts` 值；-1 = 尚未喂过）。
     /// 与健康统计同一去重纪律，见 [`Self::note_attempt_raccoon`]。
     raccoon_checked_attempt: Mutex<i64>,
+    /// 内容门三档上下文（2026-12-15）：入口 check() 判定后装入，
+    /// 转发层据此灰区预路由、终局回写指纹账本。仅标签流量有值。
+    gate_ctx: Mutex<Option<crate::server::core::content_gate::GateRequestCtx>>,
+    /// 三档过程标记位：1=负缓存合成命中 2=真实华为 81011
+    /// 4=灰区预路由已生效 8=真打过华为腿。
+    gate_flags: std::sync::atomic::AtomicU8,
 }
 
 impl Default for RequestTelemetry {
@@ -557,6 +563,8 @@ impl RequestTelemetry {
             model_gate_checked_attempt: Mutex::new(-1),
             health_checked_attempt: Mutex::new(-1),
             raccoon_checked_attempt: Mutex::new(-1),
+            gate_ctx: Mutex::new(None),
+            gate_flags: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -572,6 +580,59 @@ impl RequestTelemetry {
             .attempt_deadline_ms
             .load(std::sync::atomic::Ordering::Acquire);
         (v > 0).then_some(v)
+    }
+
+    pub(crate) fn set_gate_ctx(&self, ctx: crate::server::core::content_gate::GateRequestCtx) {
+        let mut guard = self
+            .gate_ctx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(ctx);
+    }
+
+    pub(crate) fn gate_ctx(&self) -> Option<crate::server::core::content_gate::GateRequestCtx> {
+        self.gate_ctx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn mark_gate_flag(&self, bit: u8) {
+        self.gate_flags
+            .fetch_or(bit, std::sync::atomic::Ordering::Release);
+    }
+
+    fn gate_flag(&self, bit: u8) -> bool {
+        self.gate_flags.load(std::sync::atomic::Ordering::Acquire) & bit != 0
+    }
+
+    /// 负缓存合成 81011 命中（非真实上游结果，不回写账本）。
+    pub(crate) fn mark_gate_negcache_hit(&self) {
+        self.mark_gate_flag(1);
+    }
+    pub(crate) fn gate_negcache_hit(&self) -> bool {
+        self.gate_flag(1)
+    }
+    /// 真实华为腿 attempt 返回 81011（账本拒绝回写判据）。
+    pub(crate) fn mark_gate_real_81011(&self) {
+        self.mark_gate_flag(2);
+    }
+    pub(crate) fn gate_real_81011(&self) -> bool {
+        self.gate_flag(2)
+    }
+    /// 灰区预路由已生效（直送救援，结果不回写账本）。
+    pub(crate) fn mark_gate_preroute(&self) {
+        self.mark_gate_flag(4);
+    }
+    pub(crate) fn gate_preroute(&self) -> bool {
+        self.gate_flag(4)
+    }
+    /// 本请求真打过华为腿（通过回写判据之一）。
+    pub(crate) fn mark_gate_huawei_attempt(&self) {
+        self.mark_gate_flag(8);
+    }
+    pub(crate) fn gate_huawei_attempt(&self) -> bool {
+        self.gate_flag(8)
     }
 
     pub(crate) fn mark_payload_size_fallback(&self) {

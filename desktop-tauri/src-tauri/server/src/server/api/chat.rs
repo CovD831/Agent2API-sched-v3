@@ -195,6 +195,41 @@ pub async fn chat_completions(
     // 守卫的 Drop 补一条 408 终态（详见 `DisconnectGuard` 的说明）。
     // 正常路径必须显式调 `complete()` / `handoff()`，见下面的三个出口。
     let mut guard = DisconnectGuard::new(state.request_stats(), telemetry.clone(), started_at);
+    // 内容门（core::content_gate）：影子记录 + 三档拦截（2026-12-15，
+    // 只对标签流量记分/动作，默认影子），fail-open。硬拦返回本地
+    // 400（不转发、不收费）；三档上下文挂 telemetry 供转发层灰区
+    // 预路由与终局账本回写。
+    let (gate_error, gate_ctx) = crate::server::core::content_gate::check(
+        &payload,
+        &headers,
+        &telemetry_id,
+        &requested_model,
+    );
+    if let Some(gate_ctx) = gate_ctx {
+        telemetry.set_gate_ctx(gate_ctx);
+    }
+    if let Some(error) = gate_error {
+        let status = i64::from(error.http_status().as_u16());
+        let message = error.message.clone();
+        record_entry(
+            &RecordContext {
+                stats: state.request_stats(),
+                telemetry,
+                started_at,
+                model: requested_model.clone(),
+                client_model,
+                client_reasoning,
+                status,
+                raw_request,
+                raw_response: None,
+                is_test: false,
+                source: request_source,
+            },
+            Some(message),
+        );
+        guard.complete();
+        return error.payload_response();
+    }
     // 在途回写：选路一定就把「谁在承载」、发送体一定稿就把「上游真名」写进这条
     // 进行中行（连同尝试链、首响、脱敏命中）—— 列表页 1 秒轮询，于是这些读数在
     // 转发期间就能看到，不必等收尾。接线在这里、core 只持有闭包，理由见

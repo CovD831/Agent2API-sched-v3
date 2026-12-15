@@ -26,6 +26,11 @@ pub(crate) const DEFAULT_FALLBACK_MAX_CONCURRENT: usize = 64;
 const MAX_HASHABLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HASH_DEPTH: usize = 64;
 const MAX_CACHED_MESSAGE_BYTES: usize = 1_024;
+/// 救援近窗环容量与灰区守卫：样本≥30 且成功率<25% 时灰区 fail-open
+/// 回正常路由（救援被打爆/熔断形态的代理判据，防灰区把救援压垮）。
+const RESCUE_RING_CAP: usize = 256;
+const PREROUTE_MIN_SAMPLES: usize = 30;
+const PREROUTE_MIN_SUCCESS_RATE: f64 = 0.25;
 
 /// 影响上游输入内容审核的全部文本/多模态内容字段（忽略 `stream`/`temperature`/`max_tokens` 等非内容参数）。
 const CONTENT_FIELDS: [&str; 6] = [
@@ -60,6 +65,14 @@ struct ContentBlockCache {
     fallback_succeeded: AtomicU64,
     fallback_failed: AtomicU64,
     fallback_skipped_busy: AtomicU64,
+    // 灰区预路由（2026-12-15 三档）：与 81011 后救援分开计数对账。
+    preroute_attempted: AtomicU64,
+    preroute_succeeded: AtomicU64,
+    preroute_failed: AtomicU64,
+    preroute_skipped_busy: AtomicU64,
+    preroute_skipped_degraded: AtomicU64,
+    /// 救援近窗结果环（fallback+preroute 合并，成功率骤降守卫）。
+    rescue_ring: Mutex<std::collections::VecDeque<bool>>,
 }
 
 impl ContentBlockCache {
@@ -75,7 +88,32 @@ impl ContentBlockCache {
             fallback_succeeded: AtomicU64::new(0),
             fallback_failed: AtomicU64::new(0),
             fallback_skipped_busy: AtomicU64::new(0),
+            preroute_attempted: AtomicU64::new(0),
+            preroute_succeeded: AtomicU64::new(0),
+            preroute_failed: AtomicU64::new(0),
+            preroute_skipped_busy: AtomicU64::new(0),
+            preroute_skipped_degraded: AtomicU64::new(0),
+            rescue_ring: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    fn note_rescue_result(&self, succeeded: bool) {
+        let mut ring = self.rescue_ring.lock().unwrap_or_else(|e| e.into_inner());
+        if ring.len() >= RESCUE_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(succeeded);
+    }
+
+    /// 救援近窗 (样本数, 成功率)；无样本成功率给 1.0（不拦）。
+    fn rescue_recent(&self) -> (usize, f64) {
+        let ring = self.rescue_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let n = ring.len();
+        if n == 0 {
+            return (0, 1.0);
+        }
+        let ok = ring.iter().filter(|&&v| v).count();
+        (n, ok as f64 / n as f64)
     }
 
     pub(crate) fn has_active_provider(&self, provider_id: &str, now_ms: i64) -> bool {
@@ -160,13 +198,41 @@ impl ContentBlockCache {
             "fallbackSucceeded": self.fallback_succeeded.load(Ordering::Relaxed),
             "fallbackFailed": self.fallback_failed.load(Ordering::Relaxed),
             "fallbackSkippedBusy": self.fallback_skipped_busy.load(Ordering::Relaxed),
+            "prerouteAttempted": self.preroute_attempted.load(Ordering::Relaxed),
+            "prerouteSucceeded": self.preroute_succeeded.load(Ordering::Relaxed),
+            "prerouteFailed": self.preroute_failed.load(Ordering::Relaxed),
+            "prerouteSkippedBusy": self.preroute_skipped_busy.load(Ordering::Relaxed),
+            "prerouteSkippedDegraded": self.preroute_skipped_degraded.load(Ordering::Relaxed),
+            "rescueRecentN": self.rescue_recent().0,
+            "rescueRecentRate": self.rescue_recent().1,
         })
     }
 }
 
+/// 负缓存 TTL/容量启动读 env（2026-12-14 量数：TTL 600s→1h 增量命中
+/// +1.8–3.4/min（流入 111/min 口径），6h 边际薄且逼容量不推荐；容量
+/// 16384 保持，1h 峰值上界约 7.9k）。默认 600/16384 与旧硬编码一致；
+/// 命中语义不变（合成 403 直送救援选择，非本地直拒）。
+fn ttl_ms_from_env() -> i64 {
+    std::env::var("AGENT2API_CONTENT_BLOCK_TTL_SECONDS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(|secs| secs.saturating_mul(1_000))
+        .unwrap_or(DEFAULT_TTL_MS)
+}
+
+fn max_entries_from_env() -> usize {
+    std::env::var("AGENT2API_CONTENT_BLOCK_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_MAX_ENTRIES)
+}
+
 fn shared() -> &'static ContentBlockCache {
     static CACHE: OnceLock<ContentBlockCache> = OnceLock::new();
-    CACHE.get_or_init(|| ContentBlockCache::new(DEFAULT_TTL_MS, DEFAULT_MAX_ENTRIES))
+    CACHE.get_or_init(|| ContentBlockCache::new(ttl_ms_from_env(), max_entries_from_env()))
 }
 
 fn fallback_max_concurrent() -> usize {
@@ -210,6 +276,7 @@ pub(crate) fn is_cacheable_input_moderation(status_code: i32, message: &str) -> 
 
 fn select_fallback_provider_with<'a, FActive, FLimit>(
     cache: &ContentBlockCache,
+    preroute: bool,
     failed_provider: &str,
     candidates: &[&'a str],
     status_code: i32,
@@ -242,13 +309,21 @@ where
             _ => max_concurrent,
         };
         if active_fn(candidate) < effective_cap {
-            cache.fallback_attempted.fetch_add(1, Ordering::Relaxed);
+            if preroute {
+                cache.preroute_attempted.fetch_add(1, Ordering::Relaxed);
+            } else {
+                cache.fallback_attempted.fetch_add(1, Ordering::Relaxed);
+            }
             return Some(candidate);
         }
         saw_busy = true;
     }
     if saw_busy {
-        cache.fallback_skipped_busy.fetch_add(1, Ordering::Relaxed);
+        if preroute {
+            cache.preroute_skipped_busy.fetch_add(1, Ordering::Relaxed);
+        } else {
+            cache.fallback_skipped_busy.fetch_add(1, Ordering::Relaxed);
+        }
     }
     None
 }
@@ -264,6 +339,7 @@ pub(crate) fn select_fallback_provider<'a>(
     let provider_limits = &configured.settings.provider_limits;
     select_fallback_provider_with(
         shared(),
+        false,
         failed_provider,
         candidates,
         status_code,
@@ -282,10 +358,54 @@ pub(crate) fn select_fallback_provider<'a>(
 
 pub(crate) fn record_fallback_succeeded() {
     shared().fallback_succeeded.fetch_add(1, Ordering::Relaxed);
+    shared().note_rescue_result(true);
 }
 
 pub(crate) fn record_fallback_failed() {
     shared().fallback_failed.fetch_add(1, Ordering::Relaxed);
+    shared().note_rescue_result(false);
+}
+
+pub(crate) fn record_preroute_succeeded() {
+    shared().preroute_succeeded.fetch_add(1, Ordering::Relaxed);
+    shared().note_rescue_result(true);
+}
+
+pub(crate) fn record_preroute_failed() {
+    shared().preroute_failed.fetch_add(1, Ordering::Relaxed);
+    shared().note_rescue_result(false);
+}
+
+/// 灰区预路由救援选择（2026-12-15 三档）：复用负缓存直送语义
+/// （allowlist 默认 loomy、并发上限 min(env cap, 2/3 provider_limit)），
+/// 另加救援成功率守卫。任一守卫不过返回 None，调用方 fail-open
+/// 回正常路由。候选链无救援腿同样 None。
+pub(crate) fn select_preroute_provider<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    let cache = shared();
+    let (samples, rate) = cache.rescue_recent();
+    if samples >= PREROUTE_MIN_SAMPLES && rate < PREROUTE_MIN_SUCCESS_RATE {
+        cache.preroute_skipped_degraded.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let configured = crate::server::config::runtime_capacity::current();
+    let provider_limits = &configured.settings.provider_limits;
+    select_fallback_provider_with(
+        cache,
+        true,
+        "",
+        candidates,
+        403,
+        "ModelArts.81011",
+        fallback_providers(),
+        fallback_max_concurrent(),
+        |prov| {
+            crate::server::core::runtime_capacity::provider_active(
+                crate::server::core::runtime_capacity::Class::Conversation,
+                prov,
+            )
+        },
+        |prov| provider_limits.get(prov).copied(),
+    )
 }
 
 /// 计算 `(provider_id, wire_model, 规范化输入内容)` 的 SHA-256 键。
@@ -548,27 +668,27 @@ mod tests {
 
         // Idle loomy -> selected, skipping codearts (not in allowlist)
         let picked = select_fallback_provider_with(
-            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 10, |_| Some(120),
+            &cache, false, "officeace", &candidates, 403, msg, &allow, 64, |_| 10, |_| Some(120),
         );
         assert_eq!(picked, Some("loomy"));
         assert_eq!(cache.fallback_attempted.load(Ordering::Relaxed), 1);
 
         // Busy loomy (active=64 >= min(64, 80)) -> rejected cleanly and increments skipped_busy
         let busy = select_fallback_provider_with(
-            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 64, |_| Some(120),
+            &cache, false, "officeace", &candidates, 403, msg, &allow, 64, |_| 64, |_| Some(120),
         );
         assert_eq!(busy, None);
         assert_eq!(cache.fallback_skipped_busy.load(Ordering::Relaxed), 1);
 
         // Smaller provider_limit=30 -> 2/3 headroom cap=20 clamps max_concurrent=64
         let clamped = select_fallback_provider_with(
-            &cache, "officeace", &candidates, 403, msg, &allow, 64, |_| 20, |_| Some(30),
+            &cache, false, "officeace", &candidates, 403, msg, &allow, 64, |_| 20, |_| Some(30),
         );
         assert_eq!(clamped, None);
 
         // Disabled via max_concurrent=0 -> never falls back
         let disabled = select_fallback_provider_with(
-            &cache, "officeace", &candidates, 403, msg, &allow, 0, |_| 0, |_| Some(120),
+            &cache, false, "officeace", &candidates, 403, msg, &allow, 0, |_| 0, |_| Some(120),
         );
         assert_eq!(disabled, None);
 
@@ -576,8 +696,35 @@ mod tests {
         assert!(is_cacheable_input_moderation(400, "上游返回 400: 内容可能包含敏感信息，无法处理"));
         assert!(!is_modelarts_input_moderation(400, "上游返回 400: 内容可能包含敏感信息，无法处理"));
         let no_bounce = select_fallback_provider_with(
-            &cache, "loomy", &candidates, 400, "上游返回 400: 内容可能包含敏感信息，无法处理", &allow, 64, |_| 0, |_| Some(120),
+            &cache, false, "loomy", &candidates, 400, "上游返回 400: 内容可能包含敏感信息，无法处理", &allow, 64, |_| 0, |_| Some(120),
         );
         assert_eq!(no_bounce, None);
+    }
+
+    #[test]
+    fn preroute_selection_counts_separately_and_rescue_ring_guards() {
+        let cache = ContentBlockCache::new(60_000, 16);
+        let allow = vec!["loomy".to_string()];
+        let candidates = ["officeace", "codearts", "loomy"];
+        let picked = select_fallback_provider_with(
+            &cache, true, "", &candidates, 403, "ModelArts.81011", &allow, 160, |_| 10,
+            |_| Some(240),
+        );
+        assert_eq!(picked, Some("loomy"));
+        assert_eq!(cache.preroute_attempted.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.fallback_attempted.load(Ordering::Relaxed), 0);
+        // 救援近窗成功率守卫判据
+        for _ in 0..40 {
+            cache.note_rescue_result(false);
+        }
+        let (n, rate) = cache.rescue_recent();
+        assert_eq!(n, 40);
+        assert!(rate < PREROUTE_MIN_SUCCESS_RATE);
+        for _ in 0..200 {
+            cache.note_rescue_result(true);
+        }
+        let (n, rate) = cache.rescue_recent();
+        assert_eq!(n, 240);
+        assert!(rate > 0.8);
     }
 }
