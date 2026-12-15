@@ -156,6 +156,34 @@ fn parse_allowlist(
     Ok(Some(out))
 }
 
+/// 从请求体里读可选 `accountPool` 字段（三态：缺失 → `None` 不动；`null` / `""` → 清空为默认标准池）。
+fn parse_account_pool(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Option<String>, Response> {
+    let Some(value) = object.get("accountPool") else {
+        return Ok(None);
+    };
+    let text = match value {
+        Value::Null => return Ok(Some(String::new())),
+        Value::String(s) => s.trim().to_ascii_lowercase(),
+        _ => return Err(errors::management_error(400, "accountPool 必须是字符串或 null")),
+    };
+    if text.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    if text.len() > 32
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return Err(errors::management_error(
+            400,
+            "accountPool 仅支持 1~32 位字母/数字/下划线/连字符（如 premium / standard / all）",
+        ));
+    }
+    Ok(Some(text))
+}
+
 fn body_object(body: &Bytes) -> Result<serde_json::Map<String, Value>, Response> {
     let payload = parse_body(body).map_err(|error| errors::management_error(400, error.message))?;
     payload
@@ -217,7 +245,17 @@ pub async fn create_key(State(state): State<ServerState>, body: Bytes) -> Respon
         Ok(value) => value.unwrap_or_default(),
         Err(response) => return response,
     };
-    match api_keys::add(name, key, allowed_providers, allowed_models) {
+    let account_pool = match parse_account_pool(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    match api_keys::add(
+        name,
+        key,
+        allowed_providers,
+        allowed_models,
+        account_pool.as_deref(),
+    ) {
         Ok(entry) => {
             logging::log("[Config]", &format!("✅ 新增 API Key「{}」，客户端需带 Authorization: Bearer <key>", entry.name));
             let mut payload = list_json(&state);
@@ -248,13 +286,17 @@ pub async fn update_key(State(state): State<ServerState>, Path(id): Path<String>
         Ok(value) => value,
         Err(response) => return response,
     };
+    let account_pool = match parse_account_pool(&object) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     if let Some(false) = enabled {
         // 停用受与删除同一道约束：它同样会让「启用的 Key」归零
         if let Err(response) = guard_last_active_key(&api_keys::list(), &id, "停用") {
             return response;
         }
     }
-    match api_keys::update(&id, name, enabled, allowed_providers, allowed_models) {
+    match api_keys::update(&id, name, enabled, allowed_providers, allowed_models, account_pool) {
         Ok(entry) => {
             logging::log(
                 "[Config]",

@@ -334,6 +334,9 @@ pub(super) struct RouteTarget {
     pub decision: Option<Value>,
     /// 本次尝试由调度器下发的首包救援截止时间（毫秒）；超时未出首字节则立即中断并切换健康账号。
     pub attempt_deadline_ms: Option<u64>,
+    /// 本次是否由高优子池（如 `premium`）溢出至标准池承接：为 `true` 时禁止写回粘性绑定，
+    /// 确保下一轮对话在主池有空槽时自动回归高优子池。
+    pub pool_overflow: bool,
 }
 
 impl RouteTarget {
@@ -1237,6 +1240,7 @@ pub(crate) struct TestRoutePick {
     pub provider: String,
     pub account_id: Option<String>,
     pub decision: Option<Value>,
+    pub pool_overflow: bool,
 }
 
 #[cfg(test)]
@@ -1246,6 +1250,7 @@ impl TestRoutePick {
             provider: t.provider,
             account_id: t.account_id,
             decision: t.decision,
+            pool_overflow: t.pool_overflow,
         }
     }
 
@@ -1261,6 +1266,10 @@ impl TestRoutePick {
 impl UpstreamService {
     pub(crate) fn store_for_test(&self) -> &AccountStore {
         &self.store
+    }
+
+    pub(crate) fn scheduler_for_test(&self) -> std::sync::Arc<scheduler_bridge::GatewayScheduler> {
+        self.scheduler.clone()
     }
 
     pub(crate) fn bind_sticky_for_test(
@@ -1316,6 +1325,29 @@ impl UpstreamService {
                 .is_open_or_half_open(provider, model, now),
             "channel {provider}:{model} circuit must open after 6 distinct outages"
         );
+    }
+
+    pub(crate) fn try_select_fast_with_lease_for_test(
+        &self,
+        providers: &[&str],
+        keys: &crate::server::core::routing::CooldownKeys<'_>,
+        tried_ids: &[String],
+        pinned: Option<&str>,
+        conv_key: &str,
+        request_routing: &route_context::RequestRouting,
+    ) -> Option<Result<(TestRoutePick, Option<llm_pool_scheduler::ConcurrencyLease>), GatewayError>> {
+        match scheduler_bridge::try_select_fast(
+            self,
+            providers,
+            keys,
+            tried_ids,
+            pinned,
+            conv_key,
+            request_routing,
+        )? {
+            Ok((target, lease)) => Some(Ok((TestRoutePick::from_target(target), lease))),
+            Err(err) => Some(Err(err)),
+        }
     }
 
     pub(crate) fn try_select_fast_for_test(

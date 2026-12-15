@@ -36,15 +36,17 @@ pub(super) async fn run_custom_attempt<'a>(
     match attempt_custom(service, ctx, target, slot, connections, state.degraded, &mut state.budget).await {
         Ok(outcome) => {
             if let Some(account_id) = custom_account_id.as_deref() {
-                service.route.sticky_bind(
-                    &state.conv_key,
-                    &state.model,
-                    attempt_key,
-                    state.sticky_source,
-                    logging::now_ms(),
-                    ctx.routing.settings.sticky.ttl_ms().unwrap_or(0),
-                    state.sticky_generation,
-                );
+                if !failed_target.pool_overflow {
+                    service.route.sticky_bind(
+                        &state.conv_key,
+                        &state.model,
+                        attempt_key,
+                        state.sticky_source,
+                        logging::now_ms(),
+                        ctx.routing.settings.sticky.ttl_ms().unwrap_or(0),
+                        state.sticky_generation,
+                    );
+                }
                 service.route.backoff_clear(account_id);
                 service.route.sink_clear(account_id);
             }

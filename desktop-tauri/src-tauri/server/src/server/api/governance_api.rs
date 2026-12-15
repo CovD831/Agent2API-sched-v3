@@ -5,6 +5,7 @@
 //! - `providerShareTarget` (legacy fallback: `officeaceShareTarget`)
 //! - `accountSleepShift`
 //! - `accountUsageRhythm`
+//! - `accountPoolTiers`
 //!
 //! Writes persist directly to SQLite `kv` and immediately invalidate the owning controller's
 //! 5s `KvHotConfig` cache so changes take effect on the very next scheduled request.
@@ -16,6 +17,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
 use crate::server::core::governance::daily_cap::{KEY_DAILY_CAP, LEGACY_KEY_DAILY_CAP};
+use crate::server::core::governance::pool_tiers::KEY_ACCOUNT_POOL_TIERS;
 use crate::server::core::governance::share_regulator::{KEY_SHARE_TARGET, LEGACY_KEY_SHARE_TARGET};
 use crate::server::core::governance::sleep_shift::KEY_ACCOUNT_SLEEP_SHIFT;
 use crate::server::core::governance::usage_rhythm::KEY_ACCOUNT_USAGE_RHYTHM;
@@ -49,6 +51,11 @@ const SPECS: &[GovernanceSpec] = &[
     },
     GovernanceSpec {
         primary: KEY_ACCOUNT_USAGE_RHYTHM,
+        legacy: &[],
+        allow_scalar: false,
+    },
+    GovernanceSpec {
+        primary: KEY_ACCOUNT_POOL_TIERS,
         legacy: &[],
         allow_scalar: false,
     },
@@ -128,6 +135,7 @@ fn invalidate_controller(state: &ServerState, primary_key: &str) {
         KEY_SHARE_TARGET => gov.share_regulator.invalidate(),
         KEY_ACCOUNT_SLEEP_SHIFT => gov.sleep_shift.invalidate(),
         KEY_ACCOUNT_USAGE_RHYTHM => gov.usage_rhythm.invalidate(),
+        KEY_ACCOUNT_POOL_TIERS => gov.pool_tiers.invalidate(),
         _ => {}
     }
 }
@@ -147,6 +155,7 @@ fn governance_payload(state: &ServerState) -> Value {
             KEY_SHARE_TARGET => gov.share_regulator.config_probe_json(now),
             KEY_ACCOUNT_SLEEP_SHIFT => gov.sleep_shift.config_probe_json(now),
             KEY_ACCOUNT_USAGE_RHYTHM => gov.usage_rhythm.config_probe_json(now),
+            KEY_ACCOUNT_POOL_TIERS => gov.pool_tiers.config_probe_json(now),
             _ => Value::Null,
         };
         let active = effective
@@ -191,7 +200,7 @@ pub async fn put_governance(
         return management_error(
             400,
             format!(
-                "不支持的治理配置键「{key}」（仅支持 accountDailyCap / providerShareTarget / accountSleepShift / accountUsageRhythm）"
+                "不支持的治理配置键「{key}」（仅支持 accountDailyCap / providerShareTarget / accountSleepShift / accountUsageRhythm / accountPoolTiers）"
             ),
         );
     };
@@ -251,6 +260,7 @@ mod tests {
         assert!(find_spec(KEY_SHARE_TARGET).is_some());
         assert!(find_spec(KEY_ACCOUNT_SLEEP_SHIFT).is_some());
         assert!(find_spec(KEY_ACCOUNT_USAGE_RHYTHM).is_some());
+        assert!(find_spec(KEY_ACCOUNT_POOL_TIERS).is_some());
         assert!(find_spec("apiKeys").is_none());
         assert!(find_spec("proxyPool").is_none());
         assert!(find_spec("").is_none());

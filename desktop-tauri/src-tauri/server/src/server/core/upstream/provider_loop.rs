@@ -600,18 +600,26 @@ async fn attempt_queue_inner<'a>(
         &cooldown_model,
         ctx.routing.channel_upstream_overrides(),
     );
-    let conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, ctx.body);
+    let raw_conv_key = super::route_state::RouteState::conversation_key(ctx.client_headers, ctx.body);
+    let conv_key = if raw_conv_key.is_empty() {
+        raw_conv_key
+    } else if let Some(pool) = ctx.routing.account_pool.as_deref() {
+        format!("pool:{pool}\0{raw_conv_key}")
+    } else {
+        raw_conv_key
+    };
     let sticky_generation = service.route.sticky_generation();
     let sticky_source = super::route_state::RouteState::conversation_source(ctx.client_headers, ctx.body);
     let sticky_ttl_ms = ctx.routing.settings.sticky.ttl_ms().unwrap_or(0);
-    ctx.telemetry
-        .set_scheduler_settle(std::sync::Arc::new(super::scheduler_bridge::SchedulerSettleContext {
-            scheduler: service.scheduler.clone(),
-            request_model: model.clone(),
-            sticky_key: conv_key.clone(),
-            sticky_ttl_ms,
-            request_body_bytes: ctx.routing.request_body_bytes,
-        }));
+    let settle_ctx = std::sync::Arc::new(super::scheduler_bridge::SchedulerSettleContext {
+        scheduler: service.scheduler.clone(),
+        request_model: model.clone(),
+        sticky_key: conv_key.clone(),
+        sticky_ttl_ms,
+        request_body_bytes: ctx.routing.request_body_bytes,
+        skip_sticky_bind: std::sync::atomic::AtomicBool::new(false),
+    });
+    ctx.telemetry.set_scheduler_settle(settle_ctx.clone());
     if !conv_key.is_empty() {
         let mut decision = json!({
             "sessionId": super::route_sticky::entry_id(&conv_key, &model),
@@ -691,6 +699,7 @@ async fn attempt_queue_inner<'a>(
                         sticky_key: String::new(),
                         sticky_ttl_ms: 0,
                         request_body_bytes: ctx.routing.request_body_bytes,
+                        skip_sticky_bind: std::sync::atomic::AtomicBool::new(true),
                     },
                 ));
                 ctx.telemetry.note_attempt_notice(&format!(
@@ -795,6 +804,15 @@ async fn attempt_queue_inner<'a>(
         last_provider = Some(target.provider.clone());
         if matches!(target.provider.as_str(), "officeace" | "codearts") {
             ctx.telemetry.mark_gate_huawei_attempt();
+        }
+        settle_ctx.skip_sticky_bind.store(
+            target.pool_overflow || state.content_fallback_used,
+            std::sync::atomic::Ordering::Release,
+        );
+        if target.pool_overflow {
+            ctx.telemetry.note_attempt_notice(
+                "高优子池暂满或无空闲账号，本次溢出至标准池承接（不写粘性绑定，下轮自动回归主池）",
+            );
         }
         ctx.telemetry.set_attempt_deadline_ms(target.attempt_deadline_ms);
         if let Some(override_proxy) = ctx.proxy_override {

@@ -2779,3 +2779,298 @@ fn restriction_guard_probe_recovery_clears_state_and_surfaces_in_probe_summary()
         },
     );
 }
+
+#[test]
+fn pool_tiers_isolates_premium_soft_drains_and_overflows_without_sticky_lock_in() {
+    crate::test_support::isolated(
+        concat!(
+            module_path!(),
+            "::pool_tiers_isolates_premium_soft_drains_and_overflows_without_sticky_lock_in"
+        ),
+        || {
+            use super::pool_tiers::{PoolTiersConfig, KEY_ACCOUNT_POOL_TIERS};
+            use crate::server::core::key_scope::KeyScope;
+            use crate::server::core::limiter;
+            use crate::server::core::upstream::scheduler_bridge::SchedulerSettleContext;
+            use std::sync::atomic::AtomicBool;
+
+            let _vis = TestVisibleProvidersGuard::allow(&["raccoon"]);
+            let model = "kimi-k3.1-pro";
+            let now = logging::now_ms();
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("pool-tiers-integ.db")).unwrap();
+            db.with(|conn| {
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES (?1, ?2)",
+                    rusqlite::params![
+                        KEY_ACCOUNT_POOL_TIERS,
+                        json!({
+                            "enabled": true,
+                            "providers": {
+                                "raccoon": {
+                                    "enabled": true,
+                                    "poolId": "premium",
+                                    "exitCredits": 2000,
+                                    "reentryCredits": 7500,
+                                    "drainGraceMinutes": 20,
+                                    "maxPremiumAccounts": 2,
+                                    "allowOverflow": true,
+                                    "overflowMinCredits": 500,
+                                    "standardStarvationFallback": false
+                                }
+                            }
+                        })
+                        .to_string()
+                    ],
+                )
+                .unwrap();
+            });
+            assert!(schema::is_reserved(KEY_ACCOUNT_POOL_TIERS));
+            assert!(schema::is_reserved(super::pool_tiers::KEY_ACCOUNT_POOL_TIERS_STATE));
+
+            let gov = Arc::new(GovernanceEngine::new_at(Some(db.clone()), now));
+            let (_dir2, service, ids) = setup_store_and_service(
+                Some(db),
+                gov.clone(),
+                &[
+                    ("rc-prem-1", "raccoon", 10, true),
+                    ("rc-prem-2", "raccoon", 20, true),
+                    ("rc-std-hi", "raccoon", 30, true),
+                    ("rc-std-lo", "raccoon", 40, true),
+                ],
+            );
+            // Set maxConcurrent=1 on each account to deterministically trigger AllBusy saturation.
+            for id in &ids {
+                service
+                    .store_for_test()
+                    .update_account(id, &json!({ "maxConcurrent": 1 }))
+                    .unwrap();
+            }
+            let prem_1 = ids[0].clone();
+            let prem_2 = ids[1].clone();
+            let std_hi = ids[2].clone();
+            let std_lo = ids[3].clone();
+
+            limiter::sources::note(&prem_1, &json!({ "totalLeft": 8800.0, "unit": "积分" }), "");
+            limiter::sources::note(&prem_2, &json!({ "totalLeft": 8500.0, "unit": "积分" }), "");
+            limiter::sources::note(&std_hi, &json!({ "totalLeft": 1500.0, "unit": "积分" }), "");
+            limiter::sources::note(&std_lo, &json!({ "totalLeft": 250.0, "unit": "积分" }), "");
+
+            let keys = routing::CooldownKeys::new(model);
+            let premium_scope = KeyScope::provider_only("raccoon").with_account_pool("premium");
+            let mut prem_routing = RequestRouting::capture_request(
+                model,
+                service.store_for_test(),
+                &json!({}),
+                Some(&premium_scope),
+                true,
+            )
+            .unwrap();
+            prem_routing.settings.sticky = crate::server::config::StickyMode::Session;
+            prem_routing.settings.strategy = crate::server::config::RouteStrategy::Order;
+
+            let std_scope = KeyScope::provider_only("raccoon");
+            let mut std_routing = RequestRouting::capture_request(
+                model,
+                service.store_for_test(),
+                &json!({}),
+                Some(&std_scope),
+                true,
+            )
+            .unwrap();
+            std_routing.settings.sticky = crate::server::config::StickyMode::Session;
+            std_routing.settings.strategy = crate::server::config::RouteStrategy::Order;
+
+            // 1. Standard key MUST NEVER pick prem_1 or prem_2 (neither on fast path nor legacy rotate).
+            for i in 0..8 {
+                let pick = service
+                    .try_select_fast_for_test(&["raccoon"], &keys, &[], None, &format!("std-s-{i}"), &std_routing)
+                    .unwrap()
+                    .unwrap();
+                let picked = pick.account_id.as_deref().unwrap();
+                assert!(
+                    picked == std_hi || picked == std_lo,
+                    "standard key must never touch premium pool, got {picked}"
+                );
+                assert!(!pick.pool_overflow);
+            }
+            let legacy_std = service
+                .select_target_account_sync_for_test(&["raccoon"], &keys, &[], None, "legacy-std", &std_routing)
+                .unwrap();
+            assert!(
+                legacy_std.account_id.as_deref() == Some(std_hi.as_str())
+                    || legacy_std.account_id.as_deref() == Some(std_lo.as_str()),
+                "legacy rotate must also enforce pool isolation"
+            );
+
+            // 2. Premium key picks prem_1/prem_2 and binds sticky on pool-namespaced key.
+            let prem_conv = "pool:premium\0session-alpha";
+            let (first_prem, lease_1) = service
+                .try_select_fast_with_lease_for_test(&["raccoon"], &keys, &[], None, prem_conv, &prem_routing)
+                .unwrap()
+                .unwrap();
+            let first_prem_id = first_prem.account_id.clone().unwrap();
+            assert!(first_prem_id == prem_1 || first_prem_id == prem_2);
+            assert!(!first_prem.pool_overflow);
+            service.bind_sticky_for_test(prem_conv, model, &first_prem_id, logging::now_ms(), 600_000);
+
+            // Saturate the second premium account too so ALL premium accounts are busy (maxConcurrent=1).
+            let (second_prem, lease_2) = service
+                .try_select_fast_with_lease_for_test(&["raccoon"], &keys, &[], None, "pool:premium\0session-beta", &prem_routing)
+                .unwrap()
+                .unwrap();
+            let second_prem_id = second_prem.account_id.clone().unwrap();
+            assert_ne!(second_prem_id, first_prem_id);
+            assert!(second_prem_id == prem_1 || second_prem_id == prem_2);
+
+            // 3. Premium pool is now 100% busy -> next premium turn MUST overflow to std_hi (>= overflowMinCredits 500)!
+            let (ov_pick, ov_lease) = service
+                .try_select_fast_with_lease_for_test(&["raccoon"], &keys, &[], None, prem_conv, &prem_routing)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                ov_pick.account_id.as_deref(),
+                Some(std_hi.as_str()),
+                "overflow must prefer standard account >= overflowMinCredits (500)"
+            );
+            assert!(ov_pick.pool_overflow, "overflow target must set pool_overflow=true");
+            assert_eq!(
+                ov_pick
+                    .decision
+                    .as_ref()
+                    .and_then(|d| d.pointer("/scheduler/poolOverflow"))
+                    .and_then(Value::as_bool),
+                Some(true)
+            );
+
+            // Settle overflow request with skip_sticky_bind=true (exactly as provider_loop does):
+            // original premium sticky binding on `first_prem_id` MUST remain intact!
+            let settle_ctx = SchedulerSettleContext {
+                scheduler: service.scheduler_for_test(),
+                request_model: model.to_string(),
+                sticky_key: prem_conv.to_string(),
+                sticky_ttl_ms: 600_000,
+                request_body_bytes: 4096,
+                skip_sticky_bind: AtomicBool::new(ov_pick.pool_overflow),
+            };
+            settle_ctx.settle(&std_hi, 200, Some(500), 1_000, 1000, 100, 0, None, None, logging::now_ms());
+            drop(ov_lease);
+            drop(lease_1);
+            drop(lease_2);
+
+            // Next turn of `prem_conv` after premium frees up MUST snap right back to `first_prem_id` (sticky hit)!
+            let returned = service
+                .try_select_fast_for_test(&["raccoon"], &keys, &[], None, prem_conv, &prem_routing)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                returned.account_id.as_deref(),
+                Some(first_prem_id.as_str()),
+                "post-overflow turn must return to original sticky premium account"
+            );
+            assert_eq!(returned.sticky_hit(), Some(true));
+            assert!(!returned.pool_overflow);
+
+            // 4. Soft-drain test: drop `first_prem_id` below exitCredits (1500 < 2000).
+            // Existing sticky `prem_conv` MUST keep hitting `first_prem_id` during drain grace,
+            // while brand new premium session MUST land on `second_prem_id` (not the draining account)!
+            limiter::sources::note(&first_prem_id, &json!({ "totalLeft": 1500.0, "unit": "积分" }), "");
+            let sticky_during_drain = service
+                .try_select_fast_for_test(&["raccoon"], &keys, &[], None, prem_conv, &prem_routing)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sticky_during_drain.account_id.as_deref(),
+                Some(first_prem_id.as_str()),
+                "existing sticky session must continue on draining account during grace"
+            );
+            for i in 0..5 {
+                let new_prem = service
+                    .try_select_fast_for_test(
+                        &["raccoon"],
+                        &keys,
+                        &[],
+                        None,
+                        &format!("pool:premium\0fresh-{i}"),
+                        &prem_routing,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    new_prem.account_id.as_deref(),
+                    Some(second_prem_id.as_str()),
+                    "new premium flow must not enter draining account"
+                );
+            }
+
+            // Probe summary exposes live poolTier breakdown & overflowCount >= 1.
+            let probe = service.scheduler_probe(logging::now_ms());
+            let pt = &probe["governance"]["providers"]["raccoon"]["poolTier"];
+            assert_eq!(pt["poolId"].as_str(), Some("premium"));
+            assert_eq!(pt["premiumActive"].as_u64(), Some(1));
+            assert_eq!(pt["premiumDraining"].as_u64(), Some(1));
+            assert_eq!(pt["standardEligible"].as_u64(), Some(2));
+            assert!(pt["overflowCount"].as_u64().unwrap_or(0) >= 1);
+
+            // 5. Disabling accountPoolTiers returns everything to unified no-op pool.
+            gov.pool_tiers.set_test_override(Some(PoolTiersConfig::default()));
+            let unified_probe = service.scheduler_probe(logging::now_ms());
+            assert!(unified_probe["governance"]["providers"]["raccoon"].get("poolTier").is_none());
+        },
+    );
+}
+
+#[test]
+fn api_keys_account_pool_backward_compat_and_tristate_update() {
+    crate::test_support::isolated(
+        concat!(module_path!(), "::api_keys_account_pool_backward_compat_and_tristate_update"),
+        || {
+            use crate::server::config;
+            use crate::server::core::api_keys;
+            use crate::server::core::key_scope::KeyScope;
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(&dir.path().join("api-keys-pool.db")).unwrap();
+            config::init(Some(db));
+
+            // Legacy entry without accountPool parses cleanly as ""
+            let mut raw = serde_json::Map::new();
+            raw.insert(
+                api_keys::KEY_API_KEYS.to_string(),
+                json!([{
+                    "id": "k-legacy",
+                    "name": "Legacy",
+                    "key": "sk-a2a-legacy123456",
+                    "enabled": true,
+                    "createdAt": 1000,
+                    "allowedProviders": ["raccoon"],
+                    "allowedModels": []
+                }]),
+            );
+            let entries = api_keys::entries_from(&raw);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].account_pool, "");
+            assert_eq!(KeyScope::from_entry(&entries[0]).account_pool(), None);
+
+            // Add with accountPool = "PREMIUM" -> normalized to "premium"
+            let created = api_keys::add(
+                "Kimi 0.1x",
+                Some("sk-a2a-kimi010premium"),
+                vec!["raccoon".into()],
+                vec!["kimi-k3.1-pro".into()],
+                Some("  PREMIUM "),
+            )
+            .unwrap();
+            assert_eq!(created.account_pool, "premium");
+            assert_eq!(created.public_json()["accountPool"].as_str(), Some("premium"));
+            assert_eq!(KeyScope::from_entry(&created).account_pool(), Some("premium"));
+
+            // Tri-state PATCH: update(None) preserves accountPool; update(Some("")) clears it
+            let renamed = api_keys::update(&created.id, Some("Kimi 0.1x VIP"), None, None, None, None).unwrap();
+            assert_eq!(renamed.account_pool, "premium", "omitted accountPool must not be wiped on rename");
+            let cleared = api_keys::update(&created.id, None, None, None, None, Some(String::new())).unwrap();
+            assert_eq!(cleared.account_pool, "");
+            assert_eq!(KeyScope::from_entry(&cleared).account_pool(), None);
+        },
+    );
+}

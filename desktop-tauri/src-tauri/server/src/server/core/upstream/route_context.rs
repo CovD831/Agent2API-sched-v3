@@ -43,6 +43,7 @@ pub(crate) struct RequestRouting {
     require_account: bool,
     pub strict_vision: bool,
     vision_model: Option<String>,
+    pub account_pool: Option<String>,
     pub request_body_bytes: usize,
     pub payload_size_fallback: bool,
 }
@@ -76,6 +77,7 @@ impl RequestRouting {
             require_account: false,
             strict_vision: false,
             vision_model: None,
+            account_pool: None,
             group_projection: Default::default(),
             channel_rule: None,
             positions: hit.positions.clone(),
@@ -218,6 +220,7 @@ impl RequestRouting {
             require_account: false,
             strict_vision: false,
             vision_model: None,
+            account_pool: None,
             group_projection: Default::default(),
             channel_rule: None,
             positions,
@@ -264,6 +267,9 @@ impl RequestRouting {
         let mut routing = Self::capture_with(model, store, &profiles, base, profiles_gen, sort_gen);
         routing.account_id = scope.and_then(|scope| scope.account_id()).map(str::to_string);
         routing.require_account = scope.is_some_and(|scope| scope.requires_account());
+        routing.account_pool = scope
+            .and_then(|scope| scope.account_pool())
+            .map(str::to_string);
         if let Some(id) = &routing.account_id {
             Arc::make_mut(&mut routing.positions).retain(|account, _| account == id);
         }
@@ -471,7 +477,7 @@ impl RequestRouting {
         accounts.sort_by_key(|(id, _)| *id);
         let candidates: Vec<_> = self.group_projection.accounts.iter().map(|account| routing_groups::attempt_key(account)).collect();
         json!({ "scope": self.scope, "accounts": accounts, "group": self.group, "channelRule": self.channel_rule.as_deref(), "candidates": candidates,
-            "account": self.account_id, "requireAccount": self.require_account }).to_string()
+            "account": self.account_id, "requireAccount": self.require_account, "accountPool": self.account_pool }).to_string()
     }
 
     pub fn json(&self) -> Value {
@@ -481,6 +487,7 @@ impl RequestRouting {
             "providerCount": self.profile.as_ref().map(|profile| profile.providers.len()),
             "accountCount": if self.group.is_some() { self.group_projection.accounts.len() } else { self.positions.len() },
             "groupId": self.group.as_ref().map(|group| &group.id), "groupName": self.group.as_ref().map(|group| &group.name),
+            "accountPool": self.account_pool,
             "channelRule": self.channel_rule.as_deref(),
             "members": self.group.as_ref().map(|group| group.members.iter().map(|member| json!({
                 "id": member.id, "provider": member.provider, "model": member.model, "included": member.included,

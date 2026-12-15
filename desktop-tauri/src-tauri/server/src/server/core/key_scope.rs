@@ -45,6 +45,8 @@ pub struct KeyScope {
     allowed_providers: HashSet<String>,
     /// 允许的对外模型名（小写），空集合 = 不限制
     allowed_models: HashSet<String>,
+    /// 账号子池标识（小写；空串 = 默认 standard 池）
+    account_pool: String,
     account_id: Option<String>,
     require_account: bool,
 }
@@ -55,6 +57,7 @@ impl KeyScope {
         Self {
             allowed_providers: normalize(&entry.allowed_providers),
             allowed_models: normalize(&entry.allowed_models),
+            account_pool: normalize_one(&entry.account_pool),
             account_id: None,
             require_account: false,
         }
@@ -75,6 +78,7 @@ impl KeyScope {
         Self {
             allowed_providers,
             allowed_models: HashSet::new(),
+            account_pool: String::new(),
             account_id: None,
             require_account: false,
         }
@@ -85,9 +89,19 @@ impl KeyScope {
         Self {
             allowed_providers: normalize(providers),
             allowed_models: HashSet::new(),
+            account_pool: String::new(),
             account_id: None,
             require_account: false,
         }
+    }
+
+    pub fn with_account_pool(mut self, pool: &str) -> Self {
+        self.account_pool = normalize_one(pool);
+        self
+    }
+
+    pub fn account_pool(&self) -> Option<&str> {
+        (!self.account_pool.is_empty()).then_some(self.account_pool.as_str())
     }
 
     pub fn for_test_provider(&self, provider: &str) -> Option<Self> {
@@ -158,7 +172,7 @@ impl KeyScope {
 
     pub(crate) fn cache_identity(&self) -> String {
         serde_json::json!({ "providers": sorted(&self.allowed_providers), "models": sorted(&self.allowed_models),
-            "account": self.account_id, "requireAccount": self.require_account }).to_string()
+            "accountPool": self.account_pool, "account": self.account_id, "requireAccount": self.require_account }).to_string()
     }
 
     /// 白名单的可读摘要（日志与错误文案用；空 = `不限制`）
@@ -173,7 +187,11 @@ impl KeyScope {
         } else {
             "不限制".to_string()
         };
-        format!("提供商 {providers}；模型 {models}")
+        if self.account_pool.is_empty() {
+            format!("提供商 {providers}；模型 {models}")
+        } else {
+            format!("提供商 {providers}；模型 {models}；子池 {}", self.account_pool)
+        }
     }
 }
 

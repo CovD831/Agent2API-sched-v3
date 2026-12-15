@@ -153,5 +153,5 @@ pub(super) fn from_snapshot(ctx: &ProviderContext<'_>) -> Option<RouteTarget> {
     }
     Some(RouteTarget { provider, account_id: (!snapshot.account_id.is_empty()).then_some(snapshot.account_id),
         account: Some(account), proxy: None, priority: None, proxy_notice: None, decision: snapshot.route,
-        attempt_deadline_ms: None })
+        attempt_deadline_ms: None, pool_overflow: false })
 }

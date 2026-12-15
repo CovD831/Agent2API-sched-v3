@@ -227,6 +227,12 @@ pub const RESERVED_KV_KEYS: &[&str] = &[
     // 使用节律控制器运行态快照（core::governance::usage_rhythm）：重启恢复疲劳/休息窗状态，
     // 属于内部运行态，配置全量写回不得清掉。
     "accountUsageRhythmState",
+    // 同渠道子池隔离与高积分梯队门控（core::governance::pool_tiers）：按短 TTL 热读取，
+    // 配置全量写回不得清掉。
+    "accountPoolTiers",
+    // 子池隔离控制器运行态快照（core::governance::pool_tiers）：重启恢复活跃/软退池成员，
+    // 属于内部运行态，配置全量写回不得清掉。
+    "accountPoolTiersState",
     // Agent2API → New API 对外发布与分层同步配置（core::new_api_sync）：
     // 含远端管理令牌密文信封与绑定渠道状态，不得随普通配置保存被清空，也不得上传云同步。
     "newApiSync",

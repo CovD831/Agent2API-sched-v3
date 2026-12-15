@@ -11,6 +11,7 @@
 | `share_regulator.rs` | `ShareRegulatorController` | 限制目标提供商在滚动时间窗内的全局转发占比（支持多提供商并行窗口与 Sticky 粘性保留） | KV 热配置 + 调度派发窗口计数 |
 | `sleep_shift.rs` | `SleepShiftController` | 按 UTC+8 自然日为账号分配确定性夜间/跨时段轮休及日内周期休眠窗口（保证最少在线保留数） | KV 热配置 + 确定性 `fnv1a_64` 哈希排班 |
 | `usage_rhythm.rs` | `UsageRhythmController` | 控制全渠道账号级小时软/硬上限、突发-休息周期与最小请求间隔/确定性抖动 | KV 热配置 + 实时派发样本 |
+| `pool_tiers.rs` | `AccountPoolTiersController` | 同渠道高积分/优质出口子池隔离（`PremiumActive` → `PremiumDraining` 软退池 → `Standard` 三态迟滞）、Key 级 `accountPool` 路由与同渠道不粘连溢出 | KV 热配置 (`accountPoolTiers`) + 运行态快照 (`accountPoolTiersState`) + 余额/代理快照 |
 | `account_health.rs` | `AccountHealthController` | 追踪首响时长（p95 FRT）与无首响比例，支持指数升级冷却、分钟级速率封顶（若 `accountUsageRhythm` 已配置该提供商则自动让权避免双重限速）与账号到期紧迫度排序 | `RequestTelemetry` 样本 + `UsageRecord` |
 | `model_gate.rs` | `ModelGateController` | 比对上游实际返回 `model` 与请求 `wire_model`，拦截模型偷换并按滚动窗口自动停用隔离 | `RequestTelemetry::check_response_model` |
 | `restriction_guard.rs` | `RestrictionGuardController` | 针对受限签名的多维保护（受限错误休息、探针、余额新鲜度与多模型广度）；当 `accountUsageRhythm` / `providerShareTarget` 已覆盖目标提供商时自动让权常规节律与常态份额门控，仅保留受限隔离与异常缩窄保护 | `RequestTelemetry` + 调度准入检查 |
@@ -35,6 +36,7 @@
 | 滚动窗口份额调控 | `providerShareTarget` | `officeaceShareTarget` | `503` / `"officeace"` 返回 `officeace_share_capped`；其他提供商返回 `provider_share_capped` |
 | 账号队列作息轮班 | `accountSleepShift` | 无 | `503` / `sleep_shift_active` |
 | 账号使用节律调控 | `accountUsageRhythm` | 无 | `503` / `account_rhythm_paced` |
+| 同渠道账号子池分层 | `accountPoolTiers` | 无 | `503` / `account_pool_empty`（或溢出开启且标准池也满时 `account_busy`） |
 
 > 说明：针对 `"officeace"` 提供商的份额拦截仍保持历史错误码 `"officeace_share_capped"`，以兼容既有的前端与监控告警规则；新增其他提供商时则统一返回 `"provider_share_capped"`。
 
@@ -201,6 +203,34 @@
 - **内置运维界面与管理 API**：
   - 侧边栏统一入口「转发链路 → 路由」（原生模块 `desktop-tauri/ui/channel-routing.js` + `css/page-channel-routing.css`，零修改压缩包 `islands/ui.js`）按「配什么 → 靠谁扛 → 出了什么事」整合为三个互不重叠的视图：**路由编排**（一键按模型自动建规、主力/备用/兜底档位胶囊与权重滑块、每条承接渠道就地内嵌实时账号/IP/熔断态并可直达该供应商治理、以及「全局策略与默认兜底」直连 `GET/PUT /api/routing`，低频的错误处理/视觉/标题/压缩/虚拟组收敛在左下角按需链接）、**供给与 IP 池**（共享出口代理池批量粘贴导入/测速/Clash 同步与全局分摊 `POST /api/proxies/pool/distribute`，以及按供应商聚合的单页治理视图：该渠道 `providers[].proxy_groups` 出口分布 + 锁定该渠道的一键分摊 + 折叠四件套防封治理 `GET /api/governance` / `PUT /api/governance/{key}` 0ms 热生效）、**排障 & 回放**（实时 Dry-Run 试算、`Provider × Model` 熔断与缓存遥测探针、以及无缝内嵌的历史请求回放）。
 - **未命中规则时的回退**：自动按模型独立配置 `routingProfiles.models[model].providers` 的顺序在调度器内赋值 `priority_tier`（不再退回账号表全局优先级）；仅继承全局路由时沿用账号表全局顺序。
+
+### 3.6 同渠道账号子池分层：`accountPoolTiers`
+
+用于将单个提供商（例如 `raccoon`）拆分为高积分/高缓存专属子池（如 `premium` 承接高价位分组）与标准池（既有 Key 缺省走 `standard`，零存量迁移成本）：
+
+```json
+{
+  "enabled": true,
+  "providers": {
+    "raccoon": {
+      "enabled": true,
+      "poolId": "premium",
+      "exitCredits": 2000,
+      "reentryCredits": 7500,
+      "drainGraceMinutes": 20,
+      "maxPremiumAccounts": 40,
+      "allowOverflow": true,
+      "overflowMinCredits": 500,
+      "standardStarvationFallback": false,
+      "excludeProxyGroups": ["linode-singapore", "linode-tokyo"]
+    }
+  }
+}
+```
+
+- **三态平滑退池**：余额 `>= reentryCredits` 且不在 `excludeProxyGroups` 的健康号晋升为 `PremiumActive`（受 `maxPremiumAccounts` 上限约束，按余量降序补位）；余额跌破 `exitCredits` 时进入 `PremiumDraining`（对 `premium` Key 进入 `soft_drain_ids`“止新不断老”，既有粘性会话继续命中缓存最长 `drainGraceMinutes` 分钟；对 `standard` Key 仍硬隔离）；宽限期满或余量归零后释放回 `Standard`，须重新达到 `reentryCredits` 才可再次晋升（防边界抖动）。
+- **Key 绑定与溢出防粘连**：网关 Key 通过 `accountPool: "premium"` 绑定子池（`""` / `"standard"` 默认标准池，`"all"` 旁路分池）；粘性键按 `pool:{pool}\0{conv_key}` 命名空间隔离；当 `premium` 主池饱和或暂空且 `allowOverflow: true` 时，自动溢出到标准池（优先余量 `>= overflowMinCredits`）并强制抑制粘性写回，下一轮主池有空槽时自动回归高优子池。
+- **热生效与状态持久化**：支持 `GET /api/governance`、`PUT /api/governance/accountPoolTiers` 0ms 热生效；成员与退池时间戳每 60 秒节流持久化至 `kv.accountPoolTiersState`，并在 `GET /api/routing/scheduler` 的 `governance.providers.<provider>.poolTier` 透出实时计数与溢出次数。
 
 ## 4. 生产库零停机迁移步骤
 

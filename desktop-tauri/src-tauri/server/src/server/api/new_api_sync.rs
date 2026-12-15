@@ -84,6 +84,7 @@ fn build_provider_choices(state: &ServerState) -> Vec<Value> {
                 new_api_channel_id: None,
                 gateway_key_id: None,
                 providers: vec![id.clone()],
+                account_pool: String::new(),
                 model_includes: Vec::new(),
                 model_excludes: Vec::new(),
                 pinned_models: Vec::new(),
@@ -421,7 +422,7 @@ pub async fn apply_sync(State(state): State<ServerState>, body: Bytes) -> Respon
     // 仅限单供应商的 `[NewAPI]` 受限 Key 后把本机免鉴权 WebUI 锁在管理接口门外。
     let bootstrap_web_key = if was_zero_keys {
         let master = api_keys::generate();
-        match api_keys::add("管理主 Key（自动初始化）", Some(master.as_str()), Vec::new(), Vec::new()) {
+        match api_keys::add("管理主 Key（自动初始化）", Some(master.as_str()), Vec::new(), Vec::new(), None) {
             Ok(entry) => Some(entry.key),
             Err(err) => {
                 return errors::management_error(500, format!("初始化管理主 Key 失败: {err}"));

@@ -483,7 +483,7 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                 }
                 if let (Some(_ttl), true, Some(_)) = (
                     route_settings.sticky.ttl_ms(),
-                    !state.conv_key.is_empty(),
+                    !state.conv_key.is_empty() && !target.pool_overflow,
                     target.account_id.as_deref(),
                 ) {
                     service.route.sticky_bind(
@@ -546,14 +546,24 @@ pub(super) async fn run_stateless_attempt<'c, 'a>(
                         }
                     }
                 }
+                let failure_conv_key = if target.pool_overflow {
+                    ""
+                } else {
+                    &state.conv_key
+                };
+                let failure_sticky_ttl_ms = if target.pool_overflow {
+                    0
+                } else {
+                    state.sticky_ttl_ms
+                };
                 let report_failure_and_relogin = |err: &GatewayError, class: &UpstreamErrorClass| {
                     let sched_action = super::super::scheduler_bridge::report_attempt_failure(
                         service,
                         target.account_id.as_deref(),
                         &state.model,
                         &wire_model,
-                        &state.conv_key,
-                        state.sticky_ttl_ms,
+                        failure_conv_key,
+                        failure_sticky_ttl_ms,
                         target.attempt_deadline_ms,
                         err,
                     );

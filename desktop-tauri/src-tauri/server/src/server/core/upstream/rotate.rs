@@ -306,6 +306,7 @@ pub(super) fn select_target_account_sync(
             proxy_notice: None,
             decision: None,
             attempt_deadline_ms: None,
+            pool_overflow: false,
         });
     }
 
@@ -317,12 +318,24 @@ pub(super) fn select_target_account_sync(
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
     let now = now_u2;
+    let pool_plan = if pinned.is_none() && service.governance.is_pool_tiers_active(now) {
+        let routing_snap = service.store.routing_snapshot();
+        Some(service.governance.resolve_pool_plan(
+            &routing_snap,
+            providers,
+            request_routing.account_pool.as_deref(),
+            now,
+        ))
+    } else {
+        None
+    };
     let (candidates, gov) = apply_governance_filters(
         service,
         &accounts,
         candidates,
         sticky_hit_key,
         &share_sticky_only_providers,
+        pool_plan.as_ref(),
         pinned,
         now,
     );
@@ -559,6 +572,7 @@ pub(super) fn select_target_account_sync(
         proxy_notice: None,
         decision: Some(decision),
         attempt_deadline_ms: None,
+        pool_overflow: false,
     })
 }
 
@@ -569,6 +583,9 @@ struct GovernanceFilterState {
     sleep_soft_ids: std::collections::HashSet<String>,
     rhythm_hard_ids: std::collections::HashSet<String>,
     rhythm_soft_ids: std::collections::HashSet<String>,
+    pool_hard_ids: std::collections::HashSet<String>,
+    pool_soft_ids: std::collections::HashSet<String>,
+    pool_name: String,
 }
 
 impl GovernanceFilterState {
@@ -582,6 +599,8 @@ impl GovernanceFilterState {
             && self.sleep_soft_ids.is_empty()
             && self.rhythm_hard_ids.is_empty()
             && self.rhythm_soft_ids.is_empty()
+            && self.pool_hard_ids.is_empty()
+            && self.pool_soft_ids.is_empty()
             && share_sticky_only_providers.is_empty()
         {
             return std::borrow::Cow::Borrowed(accounts);
@@ -591,7 +610,10 @@ impl GovernanceFilterState {
                 .iter()
                 .filter(|account| {
                     let key = crate::server::core::routing_groups::attempt_key(account);
-                    !self.sleep_hard_ids.contains(&key)
+                    let raw_id = routing::account_id(account).unwrap_or("");
+                    !self.pool_hard_ids.contains(raw_id)
+                        && !(sticky_hit_key != Some(key.as_str()) && self.pool_soft_ids.contains(raw_id))
+                        && !self.sleep_hard_ids.contains(&key)
                         && !self.rhythm_hard_ids.contains(&key)
                         && !is_soft_drain_blocked(&key, sticky_hit_key, &self.sleep_soft_ids)
                         && !is_soft_drain_blocked(&key, sticky_hit_key, &self.rhythm_soft_ids)
@@ -631,15 +653,43 @@ fn is_share_soft_blocked(
         .any(|p| p.eq_ignore_ascii_case(prov))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_governance_filters(
     service: &UpstreamService,
     accounts: &[Value],
     candidates: Vec<Value>,
     sticky_hit_key: Option<&str>,
     share_sticky_only_providers: &[String],
+    pool_plan: Option<&crate::server::core::governance::pool_tiers::PoolFilterPlan>,
     pinned: Option<&str>,
     now: i64,
 ) -> (Vec<Value>, GovernanceFilterState) {
+    let (pool_hard_ids, pool_soft_ids, pool_name) = match pool_plan.filter(|p| p.active) {
+        Some(plan) => (
+            plan.primary_excluded.clone(),
+            plan.primary_soft_drain.clone(),
+            plan.requested_pool.clone(),
+        ),
+        None => (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+            String::new(),
+        ),
+    };
+    let candidates: Vec<Value> = if pool_hard_ids.is_empty() && pool_soft_ids.is_empty() {
+        candidates
+    } else {
+        candidates
+            .into_iter()
+            .filter(|account| {
+                let raw_id = routing::account_id(account).unwrap_or("");
+                let key = crate::server::core::routing_groups::attempt_key(account);
+                !pool_hard_ids.contains(raw_id)
+                    && !(sticky_hit_key != Some(key.as_str()) && pool_soft_ids.contains(raw_id))
+            })
+            .collect()
+    };
+
     let (daily_hard_ids, daily_soft_ids) = if pinned.is_none() {
         service.governance.partition_daily_cap_attempt_keys(accounts, now)
     } else {
@@ -737,6 +787,9 @@ fn apply_governance_filters(
         sleep_soft_ids,
         rhythm_hard_ids,
         rhythm_soft_ids,
+        pool_hard_ids,
+        pool_soft_ids,
+        pool_name,
     };
     (candidates, state)
 }
@@ -763,9 +816,29 @@ fn governance_blocked_error(
             crate::server::core::governance::usage_rhythm::rhythm_paced_error(rhythm_blocked_len),
         );
     }
-    share_blocked_provider.map(|blocked| {
-        crate::server::core::governance::share_regulator::share_capped_error(request_model, blocked)
-    })
+    if let Some(blocked) = share_blocked_provider {
+        return Some(
+            crate::server::core::governance::share_regulator::share_capped_error(
+                request_model,
+                blocked,
+            ),
+        );
+    }
+    if !gov.pool_hard_ids.is_empty() || !gov.pool_soft_ids.is_empty() {
+        return Some(
+            GatewayError::with_status(
+                503,
+                format!(
+                    "当前账号子池「{}」暂无可用账号（子池隔离过滤 {} 个、退池软排空 {} 个）",
+                    gov.pool_name,
+                    gov.pool_hard_ids.len(),
+                    gov.pool_soft_ids.len()
+                ),
+            )
+            .with_code("account_pool_empty"),
+        );
+    }
+    None
 }
 
 fn pick_earliest_cooling_account(
@@ -935,6 +1008,7 @@ pub(super) fn with_proxy_notice(
         proxy_notice: notice,
         decision,
         attempt_deadline_ms: None,
+        pool_overflow: false,
     }
 }
 

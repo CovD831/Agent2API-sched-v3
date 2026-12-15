@@ -225,6 +225,9 @@ pub struct PublishTier {
     pub gateway_key_id: Option<String>,
     #[serde(default)]
     pub providers: Vec<String>,
+    /// 可选账号子池标识（如 `"premium"` / `"standard"` / `"all"`；空 = 默认标准池）。
+    #[serde(default)]
+    pub account_pool: String,
     #[serde(default)]
     pub model_includes: Vec<String>,
     #[serde(default)]
@@ -720,6 +723,7 @@ pub fn validate_and_merge_config(
         tier.description = tier.description.trim().to_string();
 
         tier.providers = dedupe_strings(std::mem::take(&mut tier.providers));
+        tier.account_pool = tier.account_pool.trim().to_ascii_lowercase();
         tier.model_includes = dedupe_strings(std::mem::take(&mut tier.model_includes));
         tier.model_excludes = dedupe_strings(std::mem::take(&mut tier.model_excludes));
         tier.pinned_models = dedupe_strings(std::mem::take(&mut tier.pinned_models));
@@ -2192,10 +2196,12 @@ pub fn build_diff_report(
 /// 为某个档位确保专属隔离网关 Key 存在且 `allowed_providers` 与档位对齐。
 fn ensure_tier_gateway_key(tier: &mut PublishTier) -> Result<(ApiKeyEntry, bool), String> {
     let existing_keys = api_keys::list();
+    let tier_pool = tier.account_pool.trim().to_ascii_lowercase();
     if let Some(id) = tier.gateway_key_id.as_deref() {
         if let Some(entry) = existing_keys.into_iter().find(|k| k.id == id && k.is_usable()) {
             let needs_update = !entry.enabled
-                || !same_provider_set(&entry.allowed_providers, &tier.providers);
+                || !same_provider_set(&entry.allowed_providers, &tier.providers)
+                || entry.account_pool != tier_pool;
             if needs_update {
                 let updated = api_keys::update(
                     &entry.id,
@@ -2203,6 +2209,7 @@ fn ensure_tier_gateway_key(tier: &mut PublishTier) -> Result<(ApiKeyEntry, bool)
                     Some(true),
                     Some(tier.providers.clone()),
                     None,
+                    Some(tier_pool),
                 )?;
                 return Ok((updated, false));
             }
@@ -2216,6 +2223,7 @@ fn ensure_tier_gateway_key(tier: &mut PublishTier) -> Result<(ApiKeyEntry, bool)
         Some(generated.as_str()),
         tier.providers.clone(),
         Vec::new(),
+        Some(tier_pool.as_str()),
     )?;
     tier.gateway_key_id = Some(created.id.clone());
     Ok((created, true))
@@ -3213,6 +3221,7 @@ mod tests {
             new_api_channel_id: None,
             gateway_key_id: None,
             providers: vec!["custom-a".into()],
+            account_pool: String::new(),
             model_includes: vec![],
             model_excludes: vec![],
             pinned_models: vec![],

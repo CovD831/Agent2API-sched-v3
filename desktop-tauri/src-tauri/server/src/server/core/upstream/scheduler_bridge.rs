@@ -1,8 +1,8 @@
 //! Bridge connecting `agent2api-server` (`UpstreamService` / `AccountStore` / `RequestTelemetry`)
 //! to the standalone `llm-pool-scheduler` crate, plus single-flight per-account token refresh locks.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -393,48 +393,7 @@ fn json_reset_at_ms(value: &Value) -> Option<i64> {
 }
 
 fn extract_proxy_group(acc: &Value) -> String {
-    let source = acc
-        .pointer("/proxy/source")
-        .or_else(|| acc.pointer("/proxy/config/source"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if source == "direct" {
-        return "direct".to_string();
-    }
-    let has_error = acc
-        .pointer("/proxy/error")
-        .and_then(Value::as_str)
-        .is_some_and(|e| !e.trim().is_empty());
-    if !has_error {
-        if let Some(label) = acc
-            .pointer("/proxy/label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "直连" && *s != "解析失败")
-        {
-            return label.to_string();
-        }
-    }
-    if let Some(proxy_id) = acc
-        .pointer("/proxy/config/proxyId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return proxy_id.to_string();
-    }
-    if !has_error {
-        if let Some(host) = acc
-            .pointer("/proxy/host")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return host.to_string();
-        }
-    }
-    "direct".to_string()
+    crate::server::core::governance::pool_tiers::extract_proxy_group(acc)
 }
 
 fn extract_quota_params(
@@ -735,8 +694,6 @@ fn try_select_fast_from_scoped(
     share_blocked_provider: Option<&str>,
     share_sticky_only_providers: Vec<String>,
 ) -> Option<Result<(RouteTarget, Option<ConcurrencyLease>), GatewayError>> {
-    let settings = request_routing.settings;
-
     let ungated: Vec<&str> = scoped_providers
         .iter()
         .copied()
@@ -806,28 +763,34 @@ fn try_select_fast_from_scoped(
     let rate_capped = service
         .governance
         .rate_capped_account_ids_for_providers(snapshot, &active_providers, now);
-    let merged_route_excluded: Option<std::collections::HashSet<String>> =
-        if daily_hard.is_empty()
-            && sleep_hard.is_empty()
-            && rhythm_hard.is_empty()
-            && raccoon_hard.is_empty()
-            && rate_capped.is_empty()
-        {
-            None
-        } else {
-            let mut merged = request_routing
-                .excluded_set
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            merged.extend(daily_hard.iter().cloned());
-            merged.extend(sleep_hard.iter().cloned());
-            merged.extend(rhythm_hard.iter().cloned());
-            merged.extend(raccoon_hard.iter().cloned());
-            merged.extend(rate_capped.iter().cloned());
-            Some(merged)
-        };
-    let route_excluded = merged_route_excluded
+    let pool_plan = service.governance.resolve_pool_plan(
+        snapshot,
+        &active_providers,
+        request_routing.account_pool.as_deref(),
+        now,
+    );
+
+    let merged_base_excluded: Option<HashSet<String>> = if daily_hard.is_empty()
+        && sleep_hard.is_empty()
+        && rhythm_hard.is_empty()
+        && raccoon_hard.is_empty()
+        && rate_capped.is_empty()
+    {
+        None
+    } else {
+        let mut merged = request_routing
+            .excluded_set
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        merged.extend(daily_hard.iter().cloned());
+        merged.extend(sleep_hard.iter().cloned());
+        merged.extend(rhythm_hard.iter().cloned());
+        merged.extend(raccoon_hard.iter().cloned());
+        merged.extend(rate_capped.iter().cloned());
+        Some(merged)
+    };
+    let base_route_excluded = merged_base_excluded
         .as_ref()
         .or(request_routing.excluded_set.as_deref());
 
@@ -835,7 +798,7 @@ fn try_select_fast_from_scoped(
     if let Some(prov) = restriction_sticky_only {
         sticky_only_providers.push(prov);
     }
-    let soft_drain_set: Option<std::collections::HashSet<String>> = if daily_soft.is_empty()
+    let base_soft_drain: Option<HashSet<String>> = if daily_soft.is_empty()
         && sleep_soft.is_empty()
         && rhythm_soft.is_empty()
         && raccoon_soft.is_empty()
@@ -843,7 +806,7 @@ fn try_select_fast_from_scoped(
     {
         None
     } else {
-        let mut soft = std::collections::HashSet::new();
+        let mut soft = HashSet::new();
         soft.extend(daily_soft.iter().cloned());
         soft.extend(sleep_soft.iter().cloned());
         soft.extend(rhythm_soft.iter().cloned());
@@ -859,6 +822,18 @@ fn try_select_fast_from_scoped(
         }
         Some(soft)
     };
+
+    let primary_excluded_owned = union_optional_sets(
+        base_route_excluded,
+        (!pool_plan.primary_excluded.is_empty()).then_some(&pool_plan.primary_excluded),
+    );
+    let primary_route_excluded = primary_excluded_owned.as_ref().or(base_route_excluded);
+
+    let primary_soft_owned = union_optional_sets(
+        base_soft_drain.as_ref(),
+        (!pool_plan.primary_soft_drain.is_empty()).then_some(&pool_plan.primary_soft_drain),
+    );
+    let primary_soft_drain = primary_soft_owned.as_ref().or(base_soft_drain.as_ref());
 
     // Build per-request `(provider, priority_tier, weight)` directives so `llm-pool-scheduler`
     // honors either:
@@ -899,19 +874,350 @@ fn try_select_fast_from_scoped(
             None
         };
 
+    let primary_outcome = run_schedule_pass(
+        service,
+        snapshot,
+        &active_providers,
+        keys,
+        tried_ids,
+        conv_key,
+        sticky_ttl_ms,
+        request_routing,
+        route_specs.as_deref(),
+        primary_route_excluded,
+        primary_soft_drain,
+        commit_probe,
+        now,
+        pool_plan.active.then_some(pool_plan.requested_pool.as_str()),
+        false,
+        None,
+    );
+
+    if let SchedulePassOutcome::Selected(target, lease) = primary_outcome {
+        return Some(Ok((target, lease)));
+    }
+
+    // Primary pass failed: if sub-pool overflow is permitted (e.g. `premium` saturated/empty -> `standard`),
+    // run overflow pass with sticky lookup/binding disabled so the next turn returns to the primary pool.
+    let mut final_outcome = primary_outcome;
+    if pool_plan.active && pool_plan.overflow_enabled {
+        let trigger = match &final_outcome {
+            SchedulePassOutcome::Rejected(RejectReason::AllBusy, _) => Some("all_busy"),
+            SchedulePassOutcome::Rejected(RejectReason::AllSoftDrained, _) => {
+                Some("all_soft_drained")
+            }
+            SchedulePassOutcome::Rejected(RejectReason::AllCoolingDown { .. }, _) => {
+                Some("all_cooling_down")
+            }
+            SchedulePassOutcome::Rejected(RejectReason::AllQuotaExhausted, _) => {
+                Some("quota_exhausted")
+            }
+            SchedulePassOutcome::Rejected(
+                RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined,
+                _,
+            ) => Some("empty_scope"),
+            SchedulePassOutcome::ExhaustedLoop => Some("candidates_exhausted"),
+            SchedulePassOutcome::Rejected(RejectReason::PinnedMismatch, _)
+            | SchedulePassOutcome::Selected(_, _) => None,
+        };
+        if let Some(overflow_reason) = trigger {
+            let overflow_passes = [
+                pool_plan.overflow_preferred_excluded.as_ref(),
+                pool_plan.overflow_fallback_excluded.as_ref(),
+            ];
+            let mut overflow_busy: Option<SchedulePassOutcome> = None;
+            for extra_excl in overflow_passes.into_iter().flatten() {
+                let ov_excl_owned = union_optional_sets(base_route_excluded, Some(extra_excl));
+                let ov_excl = ov_excl_owned.as_ref().or(base_route_excluded);
+                let ov_outcome = run_schedule_pass(
+                    service,
+                    snapshot,
+                    &active_providers,
+                    keys,
+                    tried_ids,
+                    "",
+                    0,
+                    request_routing,
+                    route_specs.as_deref(),
+                    ov_excl,
+                    base_soft_drain.as_ref(),
+                    commit_probe,
+                    now,
+                    Some(pool_plan.requested_pool.as_str()),
+                    true,
+                    Some(overflow_reason),
+                );
+                match ov_outcome {
+                    SchedulePassOutcome::Selected(mut target, lease) => {
+                        target.pool_overflow = true;
+                        if commit_probe {
+                            service.governance.note_pool_overflow(
+                                &target.provider,
+                                &pool_plan.requested_pool,
+                                overflow_reason,
+                                now,
+                            );
+                        }
+                        return Some(Ok((target, lease)));
+                    }
+                    SchedulePassOutcome::Rejected(RejectReason::AllBusy, n) => {
+                        overflow_busy = Some(SchedulePassOutcome::Rejected(RejectReason::AllBusy, n));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(busy) = overflow_busy {
+                final_outcome = busy;
+            }
+        }
+    }
+
+    match final_outcome {
+        SchedulePassOutcome::Selected(target, lease) => Some(Ok((target, lease))),
+        SchedulePassOutcome::ExhaustedLoop => None,
+        SchedulePassOutcome::Rejected(RejectReason::AllBusy, _) => {
+            let (avail_slots, _) = service.scheduler.inner.active_capacity_summary(
+                &active_providers,
+                keys.request_model(),
+                primary_route_excluded,
+                primary_soft_drain,
+                now,
+            );
+            service
+                .admission
+                .note_busy_capacity(keys.request_model(), avail_slots, now);
+            let mut gov_parts: Vec<String> = Vec::new();
+            if pool_plan.active {
+                gov_parts.push(format!("子池={}", pool_plan.requested_pool));
+            }
+            if let Some(blocked) = share_blocked_provider {
+                gov_parts.push(format!("份额阻断={blocked}"));
+            }
+            if !sticky_only_providers.is_empty() {
+                gov_parts.push(format!("份额仅保粘性={}", sticky_only_providers.join("/")));
+            }
+            if !daily_all.is_empty() {
+                gov_parts.push(format!("日上限={}", daily_all.len()));
+            }
+            let sleep_cnt = sleep_hard.len().saturating_add(sleep_soft.len());
+            if sleep_cnt > 0 {
+                gov_parts.push(format!("睡眠={sleep_cnt}"));
+            }
+            let rhythm_cnt = rhythm_hard.len().saturating_add(rhythm_soft.len());
+            if rhythm_cnt > 0 {
+                gov_parts.push(format!("节律={rhythm_cnt}"));
+            }
+            if !rate_capped.is_empty() {
+                gov_parts.push(format!("速率上限={}", rate_capped.len()));
+            }
+            let raccoon_cnt = raccoon_hard.len().saturating_add(raccoon_soft.len());
+            if raccoon_cnt > 0 {
+                gov_parts.push(format!("防封={raccoon_cnt}"));
+            }
+            let msg = if gov_parts.is_empty() {
+                format!(
+                    "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}）",
+                    active_providers.join(",")
+                )
+            } else {
+                format!(
+                    "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}；治理过滤：{}）",
+                    active_providers.join(","),
+                    gov_parts.join("、")
+                )
+            };
+            Some(Err(
+                GatewayError::with_status(503, msg).with_code("account_busy"),
+            ))
+        }
+        SchedulePassOutcome::Rejected(RejectReason::AllCoolingDown { earliest_reset_ms }, local_excluded_len) => {
+            if local_excluded_len > tried_ids.len() {
+                return None;
+            }
+            let secs = earliest_reset_ms.saturating_sub(now).max(0) as u64 / 1000 + 1;
+            Some(Err(GatewayError::with_status(
+                429,
+                format!(
+                    "当前路由对象处于冷却期，最早 {} 恢复；未提前重发",
+                    errors::format_reset_at_text(earliest_reset_ms)
+                ),
+            )
+            .with_code("routing_cooldown")
+            .with_retry_after_seconds(secs)))
+        }
+        SchedulePassOutcome::Rejected(RejectReason::AllQuotaExhausted, _) => Some(Err(
+            GatewayError::with_status(
+                503,
+                "所有启用中的账号均处于低额度保护波段（DrainOnly/Exhausted），暂无可承接新会话的账号",
+            )
+            .with_code("quota_band_exhausted"),
+        )),
+        SchedulePassOutcome::Rejected(RejectReason::AllSoftDrained, _) => {
+            if !commit_probe {
+                return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
+            }
+            if let Some(blocked) = share_blocked_provider {
+                if active_providers
+                    .iter()
+                    .all(|p| p.eq_ignore_ascii_case(blocked))
+                {
+                    return Some(Err(
+                        crate::server::core::governance::share_regulator::share_capped_error(
+                            keys.request_model(),
+                            blocked,
+                        ),
+                    ));
+                }
+            }
+            if all_enabled_accounts_daily_capped(
+                snapshot,
+                &active_providers,
+                &daily_all,
+                request_routing.excluded_set.as_deref(),
+            ) {
+                return Some(Err(
+                    crate::server::core::governance::daily_cap::daily_cap_error(
+                        daily_all.len(),
+                    ),
+                ));
+            }
+            let mut reasons: Vec<String> = Vec::new();
+            if !pool_plan.primary_soft_drain.is_empty() {
+                reasons.push(format!(
+                    "子池退池软排空 {}",
+                    pool_plan.primary_soft_drain.len()
+                ));
+            }
+            if !rhythm_soft.is_empty() {
+                reasons.push(format!("使用节律软排空 {}", rhythm_soft.len()));
+            }
+            if !daily_soft.is_empty() {
+                reasons.push(format!("每日上限软排空 {}", daily_soft.len()));
+            }
+            if !sleep_soft.is_empty() {
+                reasons.push(format!("作息睡眠软排空 {}", sleep_soft.len()));
+            }
+            if !raccoon_soft.is_empty() {
+                reasons.push(format!("防封限流软排空 {}", raccoon_soft.len()));
+            }
+            if !sticky_only_providers.is_empty() {
+                reasons.push(format!("份额管制仅保粘性 {}", sticky_only_providers.join("/")));
+            }
+            let detail = if reasons.is_empty() {
+                "治理软排空".to_string()
+            } else {
+                reasons.join("、")
+            };
+            Some(Err(GatewayError::with_status(
+                503,
+                format!("当前路由可用账号均处于治理软排空（{detail}），仅承接已有粘性会话，暂无可承接新会话的账号"),
+            )
+            .with_code("governance_soft_drained")))
+        }
+        SchedulePassOutcome::Rejected(
+            RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined | RejectReason::PinnedMismatch,
+            _,
+        ) => {
+            if !commit_probe {
+                return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
+            }
+            if let Some(blocked) = share_blocked_provider {
+                if active_providers
+                    .iter()
+                    .all(|p| p.eq_ignore_ascii_case(blocked))
+                {
+                    return Some(Err(
+                        crate::server::core::governance::share_regulator::share_capped_error(
+                            keys.request_model(),
+                            blocked,
+                        ),
+                    ));
+                }
+            }
+            if all_enabled_accounts_daily_capped(
+                snapshot,
+                &active_providers,
+                &daily_all,
+                request_routing.excluded_set.as_deref(),
+            ) {
+                return Some(Err(
+                    crate::server::core::governance::daily_cap::daily_cap_error(
+                        daily_all.len(),
+                    ),
+                ));
+            }
+            if pool_plan.active && !pool_plan.primary_excluded.is_empty() {
+                return Some(Err(GatewayError::with_status(
+                    503,
+                    format!(
+                        "当前账号子池「{}」暂无可用账号（子池隔离已过滤 {} 个非本池账号）",
+                        pool_plan.requested_pool,
+                        pool_plan.primary_excluded.len()
+                    ),
+                )
+                .with_code("account_pool_empty")));
+            }
+            // Fall back to legacy diagnostic formatter so exact 503 reason text (disabled vs limiter vs empty) is preserved
+            None
+        }
+    }
+}
+
+enum SchedulePassOutcome {
+    Selected(RouteTarget, Option<ConcurrencyLease>),
+    Rejected(RejectReason, usize),
+    ExhaustedLoop,
+}
+
+fn union_optional_sets(
+    base: Option<&HashSet<String>>,
+    extra: Option<&HashSet<String>>,
+) -> Option<HashSet<String>> {
+    match (base, extra) {
+        (_, None) => None,
+        (None, Some(ex)) => Some(ex.clone()),
+        (Some(b), Some(ex)) => {
+            let mut merged = HashSet::with_capacity(b.len() + ex.len());
+            merged.extend(b.iter().cloned());
+            merged.extend(ex.iter().cloned());
+            Some(merged)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schedule_pass(
+    service: &UpstreamService,
+    snapshot: &crate::server::core::account_store::RoutingSnapshot,
+    active_providers: &[&str],
+    keys: &routing::CooldownKeys<'_>,
+    tried_ids: &[String],
+    conv_key: &str,
+    sticky_ttl_ms: i64,
+    request_routing: &RequestRouting,
+    route_specs: Option<&[ProviderRouteSpec<'_>]>,
+    route_excluded: Option<&HashSet<String>>,
+    soft_drain_set: Option<&HashSet<String>>,
+    commit_probe: bool,
+    now: i64,
+    account_pool: Option<&str>,
+    pool_overflow: bool,
+    pool_overflow_reason: Option<&str>,
+) -> SchedulePassOutcome {
+    let settings = request_routing.settings;
     let mut local_excluded: Vec<String> = tried_ids.to_vec();
 
     // Up to 32 microsecond re-picks if a sampled candidate hits a custom user limiter rule or persistent rateLimits JSON
     for _ in 0..32 {
         let req = ScheduleRequest {
             model: keys.request_model(),
-            allowed_providers: &active_providers,
+            allowed_providers: active_providers,
             sticky_key: conv_key,
             sticky_ttl_ms,
             excluded_node_ids: &local_excluded,
             route_excluded_ids: route_excluded,
             route_allowed_ids: None,
-            soft_drain_ids: soft_drain_set.as_ref(),
+            soft_drain_ids: soft_drain_set,
             pinned_node_id: None,
             attempt_index: (tried_ids.len().min(u8::MAX as usize)) as u8,
             request_body_bytes: request_routing.request_body_bytes,
@@ -923,7 +1229,7 @@ fn try_select_fast_from_scoped(
         match service
             .scheduler
             .inner
-            .schedule_with_routes(&req, route_specs.as_deref(), false)
+            .schedule_with_routes(&req, route_specs, false)
         {
             Ok((decision, mut lease)) => {
                 let Some(pub_acc) = snapshot.by_id.get(&decision.node_id) else {
@@ -964,7 +1270,9 @@ fn try_select_fast_from_scoped(
                     local_excluded.push(decision.node_id);
                     continue;
                 }
-                if let Some(reset_at_ms) = single_account_limiter_cooldown_until(pub_acc, &wire_model, now) {
+                if let Some(reset_at_ms) =
+                    single_account_limiter_cooldown_until(pub_acc, &wire_model, now)
+                {
                     lease.release();
                     service.scheduler.inner.mark_model_skip_until(
                         &decision.node_id,
@@ -975,12 +1283,7 @@ fn try_select_fast_from_scoped(
                     local_excluded.push(decision.node_id);
                     continue;
                 }
-                // 速率天花板（调度加固模块 3）：这一分钟敲得太密的号
-                // 本轮跳过。与上面几项不同，**不给调度器回写
-                // feedback**——天花板是我方的节律整形、不是上游
-                // 状态，伪造一条 RateLimited 会把号在调度器里也
-                // 冷却掉，等于双重处罚；这里只做本地排除重选，
-                // 窗口滑过自动回来。
+                // 速率天花板（调度加固模块 3）：这一分钟敲得太密的号本轮跳过，仅本地排除重选。
                 if service.governance.is_rate_capped(pub_acc, now) {
                     lease.release();
                     local_excluded.push(decision.node_id);
@@ -1015,8 +1318,9 @@ fn try_select_fast_from_scoped(
                         proxy_notice: None,
                         decision: None,
                         attempt_deadline_ms: Some(decision.attempt_ttft_deadline_ms),
+                        pool_overflow,
                     };
-                    return Some(Ok((target, Some(lease))));
+                    return SchedulePassOutcome::Selected(target, Some(lease));
                 }
 
                 let Some(picked_session) = service.store.get_session_by_id(&decision.node_id) else {
@@ -1033,7 +1337,6 @@ fn try_select_fast_from_scoped(
                     .governance
                     .note_dispatch(&decision.provider, &decision.node_id, now);
 
-                // Keep legacy StickySessions UI panel mirrored on hit/bind without O(M) scan overhead
                 let mut dec_json = json!({
                     "strategy": settings.strategy.as_str(),
                     "sticky": settings.sticky.as_str(),
@@ -1069,6 +1372,14 @@ fn try_select_fast_from_scoped(
                         "dualShadowPrice": decision.telemetry.dual_shadow_price,
                     }
                 });
+                if let Some(pool_name) = account_pool {
+                    dec_json["scheduler"]["accountPool"] = Value::String(pool_name.to_string());
+                    dec_json["scheduler"]["poolOverflow"] = Value::Bool(pool_overflow);
+                    if let Some(reason) = pool_overflow_reason {
+                        dec_json["scheduler"]["poolOverflowReason"] =
+                            Value::String(reason.to_string());
+                    }
+                }
                 if !conv_key.is_empty() {
                     let sid = super::route_sticky::entry_id(conv_key, keys.request_model());
                     dec_json["sessionId"] = Value::String(sid.clone());
@@ -1085,173 +1396,13 @@ fn try_select_fast_from_scoped(
                     Some(dec_json),
                 );
                 target.attempt_deadline_ms = Some(decision.attempt_ttft_deadline_ms);
-                return Some(Ok((target, Some(lease))));
+                target.pool_overflow = pool_overflow;
+                return SchedulePassOutcome::Selected(target, Some(lease));
             }
-            Err(RejectReason::AllBusy) => {
-                let (avail_slots, _) = service.scheduler.inner.active_capacity_summary(
-                    &active_providers,
-                    keys.request_model(),
-                    route_excluded,
-                    soft_drain_set.as_ref(),
-                    now,
-                );
-                service
-                    .admission
-                    .note_busy_capacity(keys.request_model(), avail_slots, now);
-                let mut gov_parts: Vec<String> = Vec::new();
-                if let Some(blocked) = share_blocked_provider {
-                    gov_parts.push(format!("份额阻断={blocked}"));
-                }
-                if !sticky_only_providers.is_empty() {
-                    gov_parts.push(format!("份额仅保粘性={}", sticky_only_providers.join("/")));
-                }
-                if !daily_all.is_empty() {
-                    gov_parts.push(format!("日上限={}", daily_all.len()));
-                }
-                let sleep_cnt = sleep_hard.len().saturating_add(sleep_soft.len());
-                if sleep_cnt > 0 {
-                    gov_parts.push(format!("睡眠={sleep_cnt}"));
-                }
-                let rhythm_cnt = rhythm_hard.len().saturating_add(rhythm_soft.len());
-                if rhythm_cnt > 0 {
-                    gov_parts.push(format!("节律={rhythm_cnt}"));
-                }
-                if !rate_capped.is_empty() {
-                    gov_parts.push(format!("速率上限={}", rate_capped.len()));
-                }
-                let raccoon_cnt = raccoon_hard.len().saturating_add(raccoon_soft.len());
-                if raccoon_cnt > 0 {
-                    gov_parts.push(format!("防封={raccoon_cnt}"));
-                }
-                let msg = if gov_parts.is_empty() {
-                    format!(
-                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}）",
-                        active_providers.join(",")
-                    )
-                } else {
-                    format!(
-                        "当前路由内的账号均已达到并发上限（活性渠道=[{}]；可用槽位={avail_slots}；治理过滤：{}）",
-                        active_providers.join(","),
-                        gov_parts.join("、")
-                    )
-                };
-                return Some(Err(
-                    GatewayError::with_status(503, msg).with_code("account_busy"),
-                ));
-            }
-            Err(RejectReason::AllCoolingDown { earliest_reset_ms }) => {
-                if local_excluded.len() > tried_ids.len() {
-                    return None;
-                }
-                let secs = earliest_reset_ms.saturating_sub(now).max(0) as u64 / 1000 + 1;
-                return Some(Err(GatewayError::with_status(
-                    429,
-                    format!(
-                        "当前路由对象处于冷却期，最早 {} 恢复；未提前重发",
-                        errors::format_reset_at_text(earliest_reset_ms)
-                    ),
-                )
-                .with_code("routing_cooldown")
-                .with_retry_after_seconds(secs)));
-            }
-            Err(RejectReason::AllQuotaExhausted) => {
-                return Some(Err(GatewayError::with_status(
-                    503,
-                    "所有启用中的账号均处于低额度保护波段（DrainOnly/Exhausted），暂无可承接新会话的账号",
-                )
-                .with_code("quota_band_exhausted")));
-            }
-            Err(RejectReason::AllSoftDrained) => {
-                if !commit_probe {
-                    return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
-                }
-                if let Some(blocked) = share_blocked_provider {
-                    if active_providers
-                        .iter()
-                        .all(|p| p.eq_ignore_ascii_case(blocked))
-                    {
-                        return Some(Err(
-                            crate::server::core::governance::share_regulator::share_capped_error(
-                                keys.request_model(),
-                                blocked,
-                            ),
-                        ));
-                    }
-                }
-                if all_enabled_accounts_daily_capped(
-                    snapshot,
-                    &active_providers,
-                    &daily_all,
-                    request_routing.excluded_set.as_deref(),
-                ) {
-                    return Some(Err(
-                        crate::server::core::governance::daily_cap::daily_cap_error(
-                            daily_all.len(),
-                        ),
-                    ));
-                }
-                let mut reasons: Vec<String> = Vec::new();
-                if !rhythm_soft.is_empty() {
-                    reasons.push(format!("使用节律软排空 {}", rhythm_soft.len()));
-                }
-                if !daily_soft.is_empty() {
-                    reasons.push(format!("每日上限软排空 {}", daily_soft.len()));
-                }
-                if !sleep_soft.is_empty() {
-                    reasons.push(format!("作息睡眠软排空 {}", sleep_soft.len()));
-                }
-                if !raccoon_soft.is_empty() {
-                    reasons.push(format!("防封限流软排空 {}", raccoon_soft.len()));
-                }
-                if !sticky_only_providers.is_empty() {
-                    reasons.push(format!("份额管制仅保粘性 {}", sticky_only_providers.join("/")));
-                }
-                let detail = if reasons.is_empty() {
-                    "治理软排空".to_string()
-                } else {
-                    reasons.join("、")
-                };
-                return Some(Err(GatewayError::with_status(
-                    503,
-                    format!("当前路由可用账号均处于治理软排空（{detail}），仅承接已有粘性会话，暂无可承接新会话的账号"),
-                )
-                .with_code("governance_soft_drained")));
-            }
-            Err(RejectReason::EmptyScope | RejectReason::AllDisabledOrQuarantined | RejectReason::PinnedMismatch) => {
-                if !commit_probe {
-                    return Some(Err(GatewayError::with_status(503, "当前路由没有其他可用对象")));
-                }
-                if let Some(blocked) = share_blocked_provider {
-                    if active_providers
-                        .iter()
-                        .all(|p| p.eq_ignore_ascii_case(blocked))
-                    {
-                        return Some(Err(
-                            crate::server::core::governance::share_regulator::share_capped_error(
-                                keys.request_model(),
-                                blocked,
-                            ),
-                        ));
-                    }
-                }
-                if all_enabled_accounts_daily_capped(
-                    snapshot,
-                    &active_providers,
-                    &daily_all,
-                    request_routing.excluded_set.as_deref(),
-                ) {
-                    return Some(Err(
-                        crate::server::core::governance::daily_cap::daily_cap_error(
-                            daily_all.len(),
-                        ),
-                    ));
-                }
-                // Fall back to legacy diagnostic formatter so exact 503 reason text (disabled vs limiter vs empty) is preserved
-                return None;
-            }
+            Err(reason) => return SchedulePassOutcome::Rejected(reason, local_excluded.len()),
         }
     }
-    None
+    SchedulePassOutcome::ExhaustedLoop
 }
 
 fn all_enabled_accounts_daily_capped(
@@ -1683,6 +1834,7 @@ pub struct SchedulerSettleContext {
     pub sticky_key: String,
     pub sticky_ttl_ms: i64,
     pub request_body_bytes: usize,
+    pub skip_sticky_bind: AtomicBool,
 }
 
 impl SchedulerSettleContext {
@@ -1716,6 +1868,14 @@ impl SchedulerSettleContext {
         // 但 ttft_ms 远小于 25s，绝不可误判为 StreamStallAbort 毒化 EWMA 或误破粘性。
         let no_fast_ttft = ttft_ms.map_or(true, |ms| ms >= STREAM_STALL_ABORT_MIN_MS);
 
+        let skip_sticky = self.skip_sticky_bind.load(Ordering::Acquire);
+        let effective_sticky_key = if skip_sticky {
+            String::new()
+        } else {
+            self.sticky_key.clone()
+        };
+        let effective_sticky_ttl_ms = if skip_sticky { 0 } else { self.sticky_ttl_ms };
+
         // NOTE: a bare 402 must NOT zero the account quota in this settle callback.
         // 每次失败 attempt 都已先经 `report_attempt_failure`（带完整上游文案）分级，settle 只是
         // 整请求收尾回调；账号耗尽的判定以那里的文案分级为准（账号级才清零，模型级只记模型退避）。
@@ -1728,8 +1888,8 @@ impl SchedulerSettleContext {
             let action = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
-                sticky_key: self.sticky_key.clone(),
-                sticky_ttl_ms: self.sticky_ttl_ms,
+                sticky_key: effective_sticky_key,
+                sticky_ttl_ms: effective_sticky_ttl_ms,
                 kind: AttemptFeedbackKind::Success {
                     ttft_ms: effective_ttft,
                     total_ms: duration_ms.max(0) as u64,
@@ -1760,7 +1920,7 @@ impl SchedulerSettleContext {
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
-                sticky_key: self.sticky_key.clone(),
+                sticky_key: effective_sticky_key,
                 sticky_ttl_ms: 0,
                 kind,
                 now_ms,
@@ -1771,7 +1931,7 @@ impl SchedulerSettleContext {
             let _ = self.scheduler.inner.record_feedback(AttemptFeedback {
                 node_id: account_id.to_string(),
                 model: self.request_model.clone(),
-                sticky_key: self.sticky_key.clone(),
+                sticky_key: effective_sticky_key,
                 sticky_ttl_ms: 0,
                 kind: AttemptFeedbackKind::StreamStallAbort {
                     elapsed_ms: if no_fast_ttft { duration_ms.max(0) as u64 } else { 0 },
@@ -2652,6 +2812,7 @@ mod tests {
             sticky_key: "sess-1688".into(),
             sticky_ttl_ms: 60_000,
             request_body_bytes: 2_048,
+            skip_sticky_bind: std::sync::atomic::AtomicBool::new(false),
         };
         // Seed sticky + clean fast baseline
         small_ctx.settle("mm-0", 200, Some(2_000), 3_000, 206, 14, 0, None, None, 10_000);
@@ -2692,6 +2853,7 @@ mod tests {
             sticky_key: "sess-huge".into(),
             sticky_ttl_ms: 60_000,
             request_body_bytes: 1_500_000,
+            skip_sticky_bind: std::sync::atomic::AtomicBool::new(false),
         };
         for i in 0..3 {
             large_ctx.settle(
@@ -2807,6 +2969,7 @@ mod tests {
             sticky_key: "sess-autoclaw".into(),
             sticky_ttl_ms: 120_000,
             request_body_bytes: 8_192,
+            skip_sticky_bind: std::sync::atomic::AtomicBool::new(false),
         };
         // Seed fast baseline (~900ms TTFT) + sticky session
         ctx.settle("ac-0", 200, Some(900), 4_000, 1_000, 200, 800, None, None, 10_000);

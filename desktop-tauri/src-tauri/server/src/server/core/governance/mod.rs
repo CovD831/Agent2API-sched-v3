@@ -9,6 +9,7 @@ pub mod channel_routing;
 pub mod daily_cap;
 pub mod kv_cache;
 pub mod model_gate;
+pub mod pool_tiers;
 pub mod restriction_guard;
 pub mod share_regulator;
 pub mod sleep_shift;
@@ -33,6 +34,7 @@ use account_health::{AccountHealthController, CooldownDecision};
 use channel_routing::{ChannelRoutingConfig, ChannelRoutingController, MatchedChannelRule};
 use daily_cap::DailyCapController;
 use model_gate::{ModelGateController, QuarantineDecision};
+use pool_tiers::{AccountPoolTiersController, PoolFilterPlan};
 use restriction_guard::{Cohort, RestrictionEvent, RestrictionGuardController};
 use share_regulator::{LogMode, ShareRegulatorController};
 use sleep_shift::SleepShiftController;
@@ -57,6 +59,7 @@ pub struct GovernanceEngine {
     pub share_regulator: ShareRegulatorController,
     pub sleep_shift: SleepShiftController,
     pub usage_rhythm: UsageRhythmController,
+    pub pool_tiers: AccountPoolTiersController,
     pub account_health: AccountHealthController,
     pub model_gate: ModelGateController,
     pub restriction_guard: RestrictionGuardController,
@@ -74,7 +77,8 @@ impl GovernanceEngine {
             daily_cap: DailyCapController::new(db.clone(), now_ms),
             share_regulator: ShareRegulatorController::new(db.clone()),
             sleep_shift: SleepShiftController::new(db.clone()),
-            usage_rhythm: UsageRhythmController::new_at(db, now_ms),
+            usage_rhythm: UsageRhythmController::new_at(db.clone(), now_ms),
+            pool_tiers: AccountPoolTiersController::new_at(db, now_ms),
             account_health: AccountHealthController::new(),
             model_gate: ModelGateController::new(),
             restriction_guard: RestrictionGuardController::new(),
@@ -484,39 +488,53 @@ impl GovernanceEngine {
                 .filter(|id| !all_paused.contains(**id))
                 .count();
 
-            providers_out.insert(
-                provider.to_string(),
-                serde_json::json!({
-                    "eligible": eligible_total,
-                    "ineligibleExcluded": ineligible_excluded,
-                    "awakeActive": awake_active,
-                    "dailyCapHard": daily_hard.len(),
-                    "dailyCapSoft": daily_soft.len(),
-                    "restrictionHard": restriction_hard.len(),
-                    "restrictionSoft": restriction_soft.len(),
-                    "restrictionBreakdown": {
-                        "blocked": restriction_sum.blocked,
-                        "probing": restriction_sum.probing,
-                        "probeExhausted": restriction_sum.probe_exhausted,
-                    },
-                    "sleepHard": sleep_hard.len(),
-                    "sleepSoft": sleep_soft.len(),
-                    "sleepBreakdown": {
-                        "offDay": sleep_sum.off_day,
-                        "nightSleep": sleep_sum.night_sleep,
-                        "intradayBreak": sleep_sum.intraday_break,
-                    },
-                    "rhythmHard": rhythm_hard.len(),
-                    "rhythmSoft": rhythm_soft.len(),
-                    "rhythmBreakdown": {
-                        "hardCeiling": rhythm_sum.hard_ceiling,
-                        "fatigueResting": rhythm_sum.fatigue_resting,
-                        "ceiling": rhythm_sum.ceiling,
-                        "resting": rhythm_sum.resting,
-                        "tooSoon": rhythm_sum.too_soon,
-                    },
-                }),
-            );
+            let pool_tier_probe = self.pool_tiers.probe_provider(snapshot, provider, now_ms);
+
+            let mut entry_json = serde_json::json!({
+                "eligible": eligible_total,
+                "ineligibleExcluded": ineligible_excluded,
+                "awakeActive": awake_active,
+                "dailyCapHard": daily_hard.len(),
+                "dailyCapSoft": daily_soft.len(),
+                "restrictionHard": restriction_hard.len(),
+                "restrictionSoft": restriction_soft.len(),
+                "restrictionBreakdown": {
+                    "blocked": restriction_sum.blocked,
+                    "probing": restriction_sum.probing,
+                    "probeExhausted": restriction_sum.probe_exhausted,
+                },
+                "sleepHard": sleep_hard.len(),
+                "sleepSoft": sleep_soft.len(),
+                "sleepBreakdown": {
+                    "offDay": sleep_sum.off_day,
+                    "nightSleep": sleep_sum.night_sleep,
+                    "intradayBreak": sleep_sum.intraday_break,
+                },
+                "rhythmHard": rhythm_hard.len(),
+                "rhythmSoft": rhythm_soft.len(),
+                "rhythmBreakdown": {
+                    "hardCeiling": rhythm_sum.hard_ceiling,
+                    "fatigueResting": rhythm_sum.fatigue_resting,
+                    "ceiling": rhythm_sum.ceiling,
+                    "resting": rhythm_sum.resting,
+                    "tooSoon": rhythm_sum.too_soon,
+                },
+            });
+            if let (Some(pt), Some(obj)) = (pool_tier_probe, entry_json.as_object_mut()) {
+                obj.insert(
+                    "poolTier".to_string(),
+                    serde_json::json!({
+                        "poolId": pt.pool_id,
+                        "premiumActive": pt.premium_active,
+                        "premiumDraining": pt.premium_draining,
+                        "standardEligible": pt.standard_eligible,
+                        "standardOverflowPreferred": pt.standard_overflow_preferred,
+                        "excludedProxy": pt.excluded_proxy,
+                        "overflowCount": pt.overflow_count,
+                    }),
+                );
+            }
+            providers_out.insert(provider.to_string(), entry_json);
         }
 
         serde_json::json!({
@@ -525,8 +543,37 @@ impl GovernanceEngine {
             "shareTarget": self.share_regulator.config_probe_json(now_ms),
             "sleepShift": self.sleep_shift.config_probe_json(now_ms),
             "usageRhythm": self.usage_rhythm.config_probe_json(now_ms),
+            "poolTiers": self.pool_tiers.config_probe_json(now_ms),
             "providers": providers_out,
         })
+    }
+
+    // ── Account pool tiers ──────────────────────────────────────────────────────────────────
+
+    pub fn is_pool_tiers_active(&self, now_ms: i64) -> bool {
+        self.pool_tiers.is_active(now_ms)
+    }
+
+    pub(crate) fn resolve_pool_plan(
+        &self,
+        snapshot: &RoutingSnapshot,
+        providers: &[&str],
+        requested_pool: Option<&str>,
+        now_ms: i64,
+    ) -> PoolFilterPlan {
+        self.pool_tiers
+            .resolve_plan(snapshot, providers, requested_pool, now_ms)
+    }
+
+    pub fn note_pool_overflow(
+        &self,
+        provider: &str,
+        requested_pool: &str,
+        reason: &str,
+        now_ms: i64,
+    ) {
+        self.pool_tiers
+            .note_overflow(provider, requested_pool, reason, now_ms);
     }
 
     // ── Usage rhythm ─────────────────────────────────────────────────────────────────────────

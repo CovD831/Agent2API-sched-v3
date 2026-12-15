@@ -202,12 +202,14 @@ pub(super) async fn run_stateful_attempt<'a>(
     .await
     {
         Ok(outcome) => {
-            if state.content_fallback_used {
-                // 跨源内容审核兜底成功：绝不写粘性绑定，避免后续正常对话轮次长期锁死在兜底池把低成本池打爆。
-                if ctx.telemetry.gate_preroute() {
-                    super::super::content_block_cache::record_preroute_succeeded();
-                } else {
-                    super::super::content_block_cache::record_fallback_succeeded();
+            if state.content_fallback_used || failed_target.pool_overflow {
+                // 跨源内容审核兜底或同渠道子池溢出成功：绝不写粘性绑定，避免后续正常对话轮次长期锁死在兜底/标准池。
+                if state.content_fallback_used {
+                    if ctx.telemetry.gate_preroute() {
+                        super::super::content_block_cache::record_preroute_succeeded();
+                    } else {
+                        super::super::content_block_cache::record_fallback_succeeded();
+                    }
                 }
                 if let Some(account_id) = stateful_account_id.as_deref() {
                     service.route.backoff_clear(account_id);
@@ -254,13 +256,23 @@ pub(super) async fn run_stateful_attempt<'a>(
                 .as_ref()
                 .map(|a| cooldown_keys.for_account(a))
                 .unwrap_or_else(|| cooldown_keys.for_provider(&failed_target.provider));
+            let failure_conv_key = if failed_target.pool_overflow {
+                ""
+            } else {
+                &state.conv_key
+            };
+            let failure_sticky_ttl_ms = if failed_target.pool_overflow {
+                0
+            } else {
+                state.sticky_ttl_ms
+            };
             let _ = super::super::scheduler_bridge::report_attempt_failure(
                 service,
                 stateful_account_id.as_deref(),
                 &state.model,
                 &failed_wire_model,
-                &state.conv_key,
-                state.sticky_ttl_ms,
+                failure_conv_key,
+                failure_sticky_ttl_ms,
                 failed_target.attempt_deadline_ms,
                 &error,
             );
@@ -309,6 +321,7 @@ pub(super) async fn run_stateful_attempt<'a>(
                             sticky_key: String::new(),
                             sticky_ttl_ms: 0,
                             request_body_bytes: ctx.routing.request_body_bytes,
+                            skip_sticky_bind: std::sync::atomic::AtomicBool::new(true),
                         },
                     ));
                     ctx.telemetry.note_attempt_notice(&format!(

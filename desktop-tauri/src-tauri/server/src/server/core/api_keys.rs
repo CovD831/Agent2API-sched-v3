@@ -99,6 +99,9 @@ pub struct ApiKeyEntry {
     pub allowed_providers: Vec<String>,
     /// 可用模型白名单（**对外模型名**，含映射 alias）；**空 = 不限制**
     pub allowed_models: Vec<String>,
+    /// 账号子池标识（如 `"premium"` / `"standard"` / `"all"`；**空 = 默认 standard**）。
+    /// 仅在 `kv.accountPoolTiers` 启用时生效；升级后旧 Key 缺失该字段自动视为 `""`。
+    pub account_pool: String,
     /// 这条记录的 `key` **解不开**（密钥文件被删/被换），处于降级态。
     ///
     /// 为 true 时 `key` 里放的是**原样的密文信封**（不是明文）：
@@ -247,6 +250,11 @@ impl ApiKeyEntry {
             created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
             allowed_providers: string_list(value.get("allowedProviders")),
             allowed_models: string_list(value.get("allowedModels")),
+            account_pool: value
+                .get("accountPool")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default(),
             key_unreadable,
         })
     }
@@ -279,6 +287,7 @@ impl ApiKeyEntry {
             "createdAt": self.created_at,
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
+            "accountPool": self.account_pool,
         }))
     }
 
@@ -297,6 +306,7 @@ impl ApiKeyEntry {
             "createdAt": self.created_at,
             "allowedProviders": list_value(&self.allowed_providers),
             "allowedModels": list_value(&self.allowed_models),
+            "accountPool": self.account_pool,
         })
     }
 }
@@ -357,6 +367,7 @@ fn legacy_entry(raw: &Map<String, Value>) -> Option<ApiKeyEntry> {
         // 与它升级前的行为（放行一切）逐字一致
         allowed_providers: Vec::new(),
         allowed_models: Vec::new(),
+        account_pool: String::new(),
         key_unreadable,
     })
 }
@@ -557,6 +568,7 @@ pub fn add(
     key: Option<&str>,
     allowed_providers: Vec<String>,
     allowed_models: Vec<String>,
+    account_pool: Option<&str>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let key = match key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -580,6 +592,9 @@ pub fn add(
         created_at,
         allowed_providers,
         allowed_models,
+        account_pool: account_pool
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
         // 刚生成的 Key 当然是明文可读的，与降级态无关
         key_unreadable: false,
     };
@@ -603,6 +618,7 @@ pub fn update(
     enabled: Option<bool>,
     allowed_providers: Option<Vec<String>>,
     allowed_models: Option<Vec<String>>,
+    account_pool: Option<String>,
 ) -> Result<ApiKeyEntry, String> {
     let mut entries = list();
     let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
@@ -619,6 +635,9 @@ pub fn update(
     }
     if let Some(list) = allowed_models {
         entry.allowed_models = list;
+    }
+    if let Some(pool) = account_pool {
+        entry.account_pool = pool.trim().to_ascii_lowercase();
     }
     let updated = entry.clone();
     save(&entries)?;
