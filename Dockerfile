@@ -129,8 +129,10 @@ COPY licenses/ /bundle/licenses/
 # bookworm-slim + ca-certificates（出站 HTTPS）+ curl（HEALTHCHECK）。
 # 网关链的是 rustls（纯 Rust），运行时没有任何额外的共享库要求。
 FROM debian:bookworm-slim
+# tzdata：基础镜像当前自带，这里显式声明是防御 —— chrono 解析不到 TZ 时会静默回落 UTC，
+# 没有日志也没有报错，很难发现。
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/agent2api-server /usr/local/bin/agent2api-server
@@ -151,11 +153,14 @@ COPY licenses/ /app/licenses/
 # 限制 glibc malloc arena 数并缩短回收阈值：Rust 侧由前缀版 jemalloc 接管，
 # 但内置 SQLite（C 库）在数十个 tokio/blocking 线程上仍走 glibc malloc；默认 8*CPU
 # 个 64 MiB arena 会持续膨胀到 1–2 GiB 且长期不归还宿主机。
+# TZ 是进程级时区（chrono::Local）：报表 / 请求日志按天切分、账号预热、积分日报、
+# Key 用量与限速窗口、日志保留按天裁剪都跟随它。默认北京时间，非中国区部署可显式 -e TZ=UTC 覆盖。
 ENV AGENT2API_HOST=0.0.0.0 \
     AGENT2API_PROXY_HOME=/data \
     AGENT2API_UI_DIR=/app/ui \
     AGENT2API_CAPTCHA_ENABLED=1 \
     AGENT2API_SELF_UPDATE=1 \
+    TZ=Asia/Shanghai \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=131072
 VOLUME ["/data"]

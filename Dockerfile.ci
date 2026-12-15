@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl tzdata \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=oven/bun:1.4.0 /usr/local/bin/bun /usr/local/bin/bun
 COPY agent2api-server /usr/local/bin/agent2api-server
@@ -12,6 +12,7 @@ ENV AGENT2API_HOST=0.0.0.0 \
     AGENT2API_UI_DIR=/app/ui \
     AGENT2API_CAPTCHA_ENABLED=1 \
     AGENT2API_SELF_UPDATE=1 \
+    TZ=Asia/Shanghai \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=131072
 VOLUME ["/data"]
