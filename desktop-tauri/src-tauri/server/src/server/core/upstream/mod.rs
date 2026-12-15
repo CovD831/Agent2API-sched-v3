@@ -112,7 +112,7 @@ use crate::server::errors::GatewayError;
 use crate::server::logging;
 
 use self::connections::{ConnectionGuard, Connections};
-use self::sse::{FramePolicy, ReasoningCoalescer};
+use self::sse::{FramePolicy, ReasoningCoalescer, REASONING_COALESCE_MAX_WAIT};
 
 #[cfg(test)]
 mod capture_tests;
@@ -830,8 +830,6 @@ fn lock_table<'a>(
 /// Node 版此时补写一帧 `data: {"error": {...}}` + `data: [DONE]`（见
 /// server.mjs 551-554）。这里做同一件事：把两帧塞进流再正常结束 ——
 /// 对 OpenAI SDK 来说，这比「连接被截断」更容易识别成一次失败的补全。
-const REASONING_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
-
 pub struct ForwardStream {
     /// 上游字节流（已 consume 掉 Response，流自身是 'static）。
     ///
@@ -842,7 +840,9 @@ pub struct ForwardStream {
     /// 收尾，描述口径也一致。
     inner: Option<futures::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     coalescer: ReasoningCoalescer,
-    reasoning_flush: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// 思考帧定时冲刷器：绑定到 `ReasoningCoalescer::pending_reasoning_batch()` 批次号，
+    /// 仅在新一批思考进入空缓冲时武装，避免不足字符阈值时长时间停顿，也不让新批次继承旧批次将到期的倒计时。
+    reasoning_flush_timer: Option<(u64, std::pin::Pin<Box<tokio::time::Sleep>>)>,
     /// 上游已结束（不再 poll 上游，只把 pending 吐完）
     upstream_done: bool,
     /// 缓存的待下发帧（一个上游 chunk 可能产出多帧）
@@ -931,7 +931,7 @@ impl ForwardStream {
             inner: Some(inner),
             coalescer: ReasoningCoalescer::with_telemetry(telemetry.clone())
                 .with_policy(policy),
-            reasoning_flush: None,
+            reasoning_flush_timer: None,
             upstream_done: false,
             pending: std::collections::VecDeque::new(),
             _slot: slot,
@@ -939,6 +939,28 @@ impl ForwardStream {
             telemetry,
             // 原始字节已由翻译流采集，不能把生成的 chat 帧再次混入报文。
             capture: None,
+        }
+    }
+
+    /// 同步思考帧定时冲刷器：缓冲清空时撤销；进入新批次时按最大等待时长武装；
+    /// 同一批次继续追加字符时不重置，保证最迟经过 `REASONING_COALESCE_MAX_WAIT` 必下发。
+    fn sync_reasoning_timer(&mut self) {
+        match self.coalescer.pending_reasoning_batch() {
+            None => {
+                self.reasoning_flush_timer = None;
+            }
+            Some(batch_id) => {
+                let already_armed = matches!(
+                    self.reasoning_flush_timer,
+                    Some((armed_id, _)) if armed_id == batch_id
+                );
+                if !already_armed {
+                    self.reasoning_flush_timer = Some((
+                        batch_id,
+                        Box::pin(tokio::time::sleep(REASONING_COALESCE_MAX_WAIT)),
+                    ));
+                }
+            }
         }
     }
 }
@@ -964,12 +986,11 @@ impl Stream for ForwardStream {
             };
             match next {
                 std::task::Poll::Pending => {
-                    if let Some(timer) = self.reasoning_flush.as_mut() {
+                    if let Some((_, timer)) = self.reasoning_flush_timer.as_mut() {
                         if std::future::Future::poll(timer.as_mut(), context).is_ready() {
-                            self.reasoning_flush = None;
+                            self.reasoning_flush_timer = None;
                             if let Some(frame) = self.coalescer.flush_pending() {
-                                self.pending.push_back(frame);
-                                continue;
+                                return std::task::Poll::Ready(Some(Ok(frame)));
                             }
                         }
                     }
@@ -978,7 +999,7 @@ impl Stream for ForwardStream {
                 std::task::Poll::Ready(None) => {
                     // 先释放真实来源，再排收尾帧；外层记账槽仍保留到响应流结束。
                     drop(self.inner.take());
-                    self.reasoning_flush = None;
+                    self.reasoning_flush_timer = None;
                     self.upstream_done = true;
                     for frame in self.coalescer.finish() {
                         self.pending.push_back(frame);
@@ -994,8 +1015,10 @@ impl Stream for ForwardStream {
                     for frame in self.coalescer.push(&bytes[..]) {
                         self.pending.push_back(frame);
                     }
+                    self.sync_reasoning_timer();
                     if self.coalescer.overflowed() {
                         drop(self.inner.take());
+                        self.reasoning_flush_timer = None;
                         let failure: futures::stream::BoxStream<
                             'static,
                             Result<Bytes, std::io::Error>,
@@ -1004,21 +1027,13 @@ impl Stream for ForwardStream {
                         ))]));
                         self.inner = Some(failure);
                     }
-                    if self.coalescer.has_buffered_reasoning() {
-                        if self.reasoning_flush.is_none() {
-                            self.reasoning_flush =
-                                Some(Box::pin(tokio::time::sleep(REASONING_FLUSH_INTERVAL)));
-                        }
-                    } else {
-                        self.reasoning_flush = None;
-                    }
                 }
                 std::task::Poll::Ready(Some(Err(error))) => {
                     // 上游流式传输中断：那是**正常路径**（客户端断开、上游主动结束），
                     // 不 panic。先把已累积的 reasoning 冲刷出去，再补上
                     // 「错误帧 + [DONE]」收尾（与 Node 一致）。
                     drop(self.inner.take());
-                    self.reasoning_flush = None;
+                    self.reasoning_flush_timer = None;
                     self.upstream_done = true;
                     for frame in self.coalescer.finish() {
                         self.pending.push_back(frame);
@@ -1514,5 +1529,43 @@ mod credential_convergence_tests {
         // 无凭据标记的 401（如适配器未分类的泛化文案）保持原样，不猜
         let plain = err(401, "unauthorized");
         assert_eq!(converge_upstream_credential_error(plain).status_code, 401);
+    }
+
+    #[tokio::test]
+    async fn forward_stream_flushes_buffered_reasoning_after_max_wait() {
+        use futures::StreamExt;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        // 首帧思考按本仓低延迟策略立即直通；第二帧不足 16 字符进入缓冲，需靠批次定时器到期冲刷
+        let _ = tx.send(Ok(Bytes::from_static(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"首思\"}}]}\n\n".as_bytes(),
+        )));
+        let _ = tx.send(Ok(Bytes::from_static(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"短思考\"}}]}\n\n".as_bytes(),
+        )));
+        let upstream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut stream = ForwardStream::from_translated(
+            Box::pin(upstream),
+            None,
+            ConnectionGuard::new(Connections::new()),
+            Arc::new(usage::RequestTelemetry::new()),
+            FramePolicy::default(),
+        );
+        let first = tokio::time::timeout(std::time::Duration::from_millis(200), stream.next())
+            .await
+            .expect("首帧思考应立即下发")
+            .expect("流不应提前结束")
+            .expect("不应产生错误");
+        assert!(String::from_utf8_lossy(&first).contains("首思"));
+
+        let second = tokio::time::timeout(std::time::Duration::from_millis(400), stream.next())
+            .await
+            .expect("定时冲刷应在等待窗口内触发")
+            .expect("流不应提前结束")
+            .expect("不应产生错误");
+        let text = String::from_utf8_lossy(&second);
+        assert!(text.contains("短思考"), "定时冲刷应下发已攒的思考文本: {text}");
+        drop(tx);
     }
 }

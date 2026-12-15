@@ -74,6 +74,9 @@ use super::usage::RequestTelemetry;
 /// 思考（reasoning_content）帧合并阈值（首帧直通，后续按短窗口/小字符阈值合并以兼顾首字与流畅度）
 pub const REASONING_COALESCE_CHARS: usize = 16;
 
+/// 思考（reasoning_content）帧合并的最大等待时间：未攒满字符阈值时到期即冲刷，避免顿挫
+pub const REASONING_COALESCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// 一帧的输出：`Bytes` 已经是完整的 `data: ...\n\n` 字节串
 pub type Frame = Bytes;
 
@@ -216,6 +219,8 @@ struct FrameMeta {
 /// reasoning 合并状态机
 pub struct ReasoningCoalescer {
     acc: String,
+    /// 每次 `acc` 从空变为非空时递增，供外层转发流识别「是否是同一批待冲刷的思考」
+    reasoning_batch_id: u64,
     meta: FrameMeta,
     emitted_first_reasoning: bool,
     /// 跨 chunk 的半行缓冲（网络分片不会按行对齐）
@@ -258,6 +263,7 @@ impl ReasoningCoalescer {
     pub fn new() -> Self {
         Self {
             acc: String::new(),
+            reasoning_batch_id: 0,
             meta: FrameMeta::default(),
             emitted_first_reasoning: false,
             tail: Vec::new(),
@@ -274,6 +280,12 @@ impl ReasoningCoalescer {
 
     pub fn has_buffered_reasoning(&self) -> bool {
         !self.acc.is_empty()
+    }
+
+    /// 当前是否有滞留的思考文本待下发；若有，返回该批次号。
+    /// 外层流式转发器据此武装/撤销定时冲刷，且同一批次追加字符时不重置倒计时。
+    pub fn pending_reasoning_batch(&self) -> Option<u64> {
+        (!self.acc.is_empty()).then_some(self.reasoning_batch_id)
     }
 
     pub fn flush_pending(&mut self) -> Option<Frame> {
@@ -491,7 +503,12 @@ impl ReasoningCoalescer {
         // 且因「已吐过 tool_call 参数」拒绝重试）：见 `carries_terminal_signal`。
         if reasoning.is_some() && !other_delta && !carries_terminal_signal(&chunk) {
             if let Some(text) = reasoning {
-                self.acc.push_str(&text);
+                if !text.is_empty() {
+                    if self.acc.is_empty() {
+                        self.reasoning_batch_id = self.reasoning_batch_id.wrapping_add(1);
+                    }
+                    self.acc.push_str(&text);
+                }
             }
             if !self.emitted_first_reasoning && !self.acc.is_empty() {
                 self.emitted_first_reasoning = true;
