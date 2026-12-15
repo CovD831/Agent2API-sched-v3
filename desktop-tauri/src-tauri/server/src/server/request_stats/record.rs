@@ -688,6 +688,7 @@ fn stored_route(route: Value, keep_full: bool) -> Value {
         for key in [
             "groupId", "groupName", "capturedAt", "scope", "strategy", "sticky",
             "priority", "providerScope", "accountCount", "providerCount", "channelRule",
+            "accountPool",
         ] {
             if let Some(value) = snapshot.get(key) {
                 compact_snapshot.insert(key.to_string(), value.clone());
@@ -1109,6 +1110,7 @@ mod route_summary_tests {
                 "groupId": "grp-1",
                 "groupName": "Pro",
                 "channelRule": {"ruleId": "r1", "ruleName": "default"},
+                "accountPool": "premium",
                 "members": [{"id": "m1"}, {"id": "m2"}]
             }
         });
@@ -1123,6 +1125,7 @@ mod route_summary_tests {
         assert_eq!(compact["scheduler"]["engine"], "llm-pool-scheduler");
         assert_eq!(compact["configSnapshot"]["groupId"], "grp-1");
         assert_eq!(compact["configSnapshot"]["channelRule"]["ruleId"], "r1");
+        assert_eq!(compact["configSnapshot"]["accountPool"], "premium");
         assert!(compact["configSnapshot"].get("members").is_none());
         let ordered = compact["ordered"].as_array().expect("ordered array");
         assert_eq!(ordered.len(), 3);
