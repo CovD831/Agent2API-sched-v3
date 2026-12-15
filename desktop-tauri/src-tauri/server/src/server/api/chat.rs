@@ -155,6 +155,14 @@ pub async fn chat_completions(
             return error.payload_response();
         }
     };
+    // Kimi 稳定组会话保活登记（kv 默认关；无组头/组未启用时零行为零拷贝，
+    // 见 core::kimi_keepalive 模块头）。登记只存内存，不影响本次转发。
+    crate::server::core::kimi_keepalive::observe(
+        &headers,
+        &payload,
+        &requested_model,
+        scope.as_ref(),
+    );
     logging::verbose(
         "[Model]",
         &format!(

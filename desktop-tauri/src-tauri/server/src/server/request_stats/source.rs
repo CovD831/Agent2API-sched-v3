@@ -48,7 +48,7 @@ pub struct RequestSource {
 
 impl RequestSource {
     pub fn is_internal(&self) -> bool {
-        self.evidence.is_none() && matches!(self.client.as_str(), "model_test" | "assistant" | "assistant_images" | "assistant_title" | "checkin_keepalive")
+        self.evidence.is_none() && matches!(self.client.as_str(), "model_test" | "assistant" | "assistant_images" | "assistant_title" | "checkin_keepalive" | "kimi_keepalive")
     }
 
     pub fn evidence_json(&self) -> String {

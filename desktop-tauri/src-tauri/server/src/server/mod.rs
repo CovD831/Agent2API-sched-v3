@@ -847,6 +847,8 @@ impl ServerState {
                 core::upstream_versions::spawn();
                 core::growth_scheduler::spawn(deferred_state.store.clone());
                 core::usage_query::spawn_sweeper(deferred_state.store.clone());
+                // Kimi 保活调度与后台写者同门控：重叠期旧实例独家保活
+                core::kimi_keepalive::spawn_scheduler(deferred_state.clone());
             });
         } else {
             let checkin_state = state.auto_checkin.state();
@@ -866,6 +868,7 @@ impl ServerState {
             core::upstream_versions::spawn();
             core::growth_scheduler::spawn(state.store.clone());
             core::usage_query::spawn_sweeper(state.store.clone());
+            core::kimi_keepalive::spawn_scheduler(state.clone());
         }
 
         // ── 提供商插件（用户安装的包）─────────────────────────────

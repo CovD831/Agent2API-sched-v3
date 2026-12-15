@@ -69,6 +69,14 @@ pub(crate) mod replay_guard;
 pub(crate) mod retry_after;
 mod rotate;
 mod route_state;
+
+/// 显式会话标识提取（kimi_keepalive 登记键与选路粘性同源，避免两份判据漂移）。
+pub(crate) fn explicit_conversation_id(
+    headers: &HeaderMap,
+    body: &serde_json::Value,
+) -> Option<String> {
+    route_state::RouteState::explicit_conversation_id(headers, body)
+}
 pub(crate) mod route_context;
 mod conversation_ids;
 mod route_sticky;

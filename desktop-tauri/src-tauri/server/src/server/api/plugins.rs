@@ -38,6 +38,7 @@ pub async fn list(
     result["capacity"] = crate::server::core::runtime_capacity::snapshot();
     result["contentBlockCache"] = crate::server::core::upstream::content_block_cache::snapshot();
     result["contentGate"] = crate::server::core::content_gate::snapshot();
+    result["kimiKeepalive"] = crate::server::core::kimi_keepalive::snapshot();
     let accounts = crate::server::core::blocking::in_place(|| state.store().plugin_account_summary());
     result["accountCounts"] = accounts["counts"].clone();
     result["hiddenAccounts"] = accounts["hidden"].clone();
