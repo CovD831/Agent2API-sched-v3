@@ -4672,7 +4672,8 @@ mod tests {
         assert_eq!(concurrent2.provider, "officeace");
         drop((lease_p1, lease_c2));
 
-        // If HalfOpen probe fails -> exponential backoff doubles to 120s!
+        // Rescue leg (loomy/deepseek-v4.1-flash): probe failure backoff caps
+        // at 90s instead of doubling to 120s/600s (relaxed probe config).
         let reopen = scheduler.record_feedback(AttemptFeedback {
             node_id: probe1.node_id.clone(),
             model: "deepseek-v4.1-flash".into(),
@@ -4689,21 +4690,22 @@ mod tests {
                 ref to_state,
                 ref reason,
                 ..
-            } if to_state == "open" && reason.contains("120s")
+            } if to_state == "open" && reason.contains("90s")
         ));
 
-        // Still Open at +90s (72_000 + 90_000 = 162_000 < 192_000) -> spills cleanly
+        // Still Open at +80s (72_000 + 80_000 = 152_000 < 162_000) -> spills cleanly
         let req_still_open = ScheduleRequest {
-            now_ms: 162_000,
+            now_ms: 152_000,
             ..req_half_open
         };
         let (dec_open2, l_open2) = scheduler.schedule(&req_still_open).unwrap();
         assert_eq!(dec_open2.provider, "officeace");
         drop(l_open2);
 
-        // After 120s (at 192_500), probe #1 and #2 succeed fast -> closes circuit breaker
+        // After 90s cap (at 162_500), a single probe success closes the
+        // rescue-leg breaker (relaxed: 1 success, TTFT gate waived).
         let req_rec = ScheduleRequest {
-            now_ms: 192_500,
+            now_ms: 162_500,
             ..req_half_open
         };
         let (p_ok1, l_ok1) = scheduler.schedule(&req_rec).unwrap();
@@ -4722,12 +4724,19 @@ mod tests {
                 cached_tokens: 0,
                 credit_used: None,
             },
-            now_ms: 193_000,
+            now_ms: 163_000,
         });
-        assert_eq!(a_p1, HostAction::None);
+        assert!(matches!(
+            a_p1,
+            HostAction::ChannelStateChanged {
+                ref to_state,
+                ..
+            } if to_state == "closed"
+        ));
 
+        // Breaker closed: normal traffic returns to loomy tier 0.
         let req_rec2 = ScheduleRequest {
-            now_ms: 193_100,
+            now_ms: 163_100,
             ..req_half_open
         };
         let (p_ok2, l_ok2) = scheduler.schedule(&req_rec2).unwrap();
@@ -4746,15 +4755,9 @@ mod tests {
                 cached_tokens: 0,
                 credit_used: None,
             },
-            now_ms: 194_000,
+            now_ms: 164_000,
         });
-        assert!(matches!(
-            a_close,
-            HostAction::ChannelStateChanged {
-                ref to_state,
-                ..
-            } if to_state == "closed"
-        ));
+        assert_eq!(a_close, HostAction::None);
     }
 
     #[test]

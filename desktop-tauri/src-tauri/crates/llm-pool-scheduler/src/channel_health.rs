@@ -44,6 +44,23 @@ pub struct ChannelHealthConfig {
     pub half_open_close_successes: u32,
     pub half_open_fast_ttft_ms: u64,
 
+    // ---- Relaxed probe for the bounded content-block rescue leg ----
+    // Scoped to exactly one `(provider, model)` channel (default loomy /
+    // deepseek-v4.1-flash, the 81011 rescue leg). That upstream degrades by
+    // latency (TTFT ~60s) rather than hard failure, so the generic
+    // "2 fast (<25s TTFT) successes" half-open gate can never close and the
+    // rescue leg stays open in 600s backoff rounds while probes succeed.
+    // For this channel only: any probe success closes the breaker and the
+    // open backoff is capped far lower. Every other channel keeps the
+    // generic semantics above. Empty provider/model disables the relaxation.
+    // Host overrides via AGENT2API_CHANNEL_PROBE_RELAXED_* env (see
+    // scheduler_bridge), so retuning needs no code change.
+    pub relaxed_probe_provider: String,
+    pub relaxed_probe_model: String,
+    pub relaxed_probe_open_max_ms: i64,
+    pub relaxed_probe_close_successes: u32,
+    pub relaxed_probe_fast_ttft_ms: u64,
+
     // ---- Tail-latency soft-demote ----
     pub ttft_window_ms: i64,
     pub ttft_min_samples: usize,
@@ -84,6 +101,17 @@ impl Default for ChannelHealthConfig {
             half_open_probe_lease_ms: 45_000,
             half_open_close_successes: 2,
             half_open_fast_ttft_ms: 25_000,
+
+            relaxed_probe_provider: "loomy".to_string(),
+            relaxed_probe_model: "deepseek-v4.1-flash".to_string(),
+            // 90s: base backoff stays 60s, then caps at 90s instead of
+            // doubling to 600s. Single-flight probing means at most one
+            // probe per ~90s against a degraded upstream (no hammering),
+            // while recovery is detected within ~2-3 minutes.
+            relaxed_probe_open_max_ms: 90_000,
+            relaxed_probe_close_successes: 1,
+            // u64::MAX = probe success closes regardless of TTFT.
+            relaxed_probe_fast_ttft_ms: u64::MAX,
 
             ttft_window_ms: 180_000,
             ttft_min_samples: 8,
@@ -431,10 +459,15 @@ impl ChannelEntry {
         }
     }
 
-    fn open_backoff_ms(&self, streak: u32, cfg: &ChannelHealthConfig) -> i64 {
+    fn open_backoff_ms(&self, streak: u32, cfg: &ChannelHealthConfig, relaxed: bool) -> i64 {
         let shift = streak.saturating_sub(1).min(10);
         let base = cfg.open_base_ms.max(1_000);
-        let max_ms = cfg.open_max_ms.max(base);
+        let cap = if relaxed {
+            cfg.relaxed_probe_open_max_ms
+        } else {
+            cfg.open_max_ms
+        };
+        let max_ms = cap.max(base);
         base.saturating_mul(1_i64 << shift).min(max_ms)
     }
 }
@@ -446,6 +479,17 @@ where
     while deque.front().is_some_and(&mut is_expired) {
         deque.pop_front();
     }
+}
+
+/// True only for the single configured rescue-leg channel. `provider`/`model`
+/// here are the normalized map key (model already lowercased).
+fn is_relaxed_probe_channel(cfg: &ChannelHealthConfig, provider: &str, model: &str) -> bool {
+    let p = cfg.relaxed_probe_provider.trim();
+    let m = cfg.relaxed_probe_model.trim();
+    !p.is_empty()
+        && !m.is_empty()
+        && provider.eq_ignore_ascii_case(p)
+        && model.eq_ignore_ascii_case(m)
 }
 
 fn normalize_key(provider: &str, model: &str) -> Option<(String, String)> {
@@ -786,11 +830,12 @@ impl ChannelHealthController {
         }
         let entry = state.channels.entry(key.clone()).or_default();
         entry.push_outcome(now_ms, false, node_id, &cfg);
+        let relaxed = is_relaxed_probe_channel(&cfg, &key.0, &key.1);
 
         match entry.circuit {
             CircuitState::HalfOpen { .. } => {
                 entry.trip_streak = entry.trip_streak.saturating_add(1).min(10);
-                let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg);
+                let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg, relaxed);
                 entry.circuit = CircuitState::Open {
                     until_ms: now_ms.saturating_add(backoff),
                 };
@@ -805,7 +850,7 @@ impl ChannelHealthController {
             }
             CircuitState::Open { until_ms } if now_ms >= until_ms => {
                 entry.trip_streak = entry.trip_streak.saturating_add(1).min(10);
-                let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg);
+                let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg, relaxed);
                 entry.circuit = CircuitState::Open {
                     until_ms: now_ms.saturating_add(backoff),
                 };
@@ -829,7 +874,7 @@ impl ChannelHealthController {
                     && fail_pct_30s >= 50.0;
                 if hit_pct || hit_rapid {
                     entry.trip_streak = entry.trip_streak.saturating_add(1).min(10);
-                    let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg);
+                    let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg, relaxed);
                     entry.circuit = CircuitState::Open {
                         until_ms: now_ms.saturating_add(backoff),
                     };
@@ -905,6 +950,7 @@ impl ChannelHealthController {
                 };
             }
         }
+        let relaxed = is_relaxed_probe_channel(&cfg, &key.0, &key.1);
         let mut breaker_transition: Option<ChannelTransition> = None;
         match entry.circuit {
             CircuitState::HalfOpen {
@@ -912,10 +958,20 @@ impl ChannelHealthController {
                 ref mut consecutive_fast_successes,
             } => {
                 *probe_inflight_until_ms = 0;
-                let is_fast = ttft_ms.is_none_or(|ms| ms < cfg.half_open_fast_ttft_ms);
+                let fast_ttft_ms = if relaxed {
+                    cfg.relaxed_probe_fast_ttft_ms
+                } else {
+                    cfg.half_open_fast_ttft_ms
+                };
+                let close_successes = if relaxed {
+                    cfg.relaxed_probe_close_successes
+                } else {
+                    cfg.half_open_close_successes
+                };
+                let is_fast = ttft_ms.is_none_or(|ms| ms < fast_ttft_ms);
                 if is_fast {
                     *consecutive_fast_successes = consecutive_fast_successes.saturating_add(1);
-                    if *consecutive_fast_successes >= cfg.half_open_close_successes.max(1) {
+                    if *consecutive_fast_successes >= close_successes.max(1) {
                         entry.circuit = CircuitState::Closed;
                         entry.trip_streak = 0;
                         entry.outcomes.clear();
@@ -930,7 +986,7 @@ impl ChannelHealthController {
                     }
                 } else {
                     entry.trip_streak = entry.trip_streak.saturating_add(1).min(10);
-                    let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg);
+                    let backoff = entry.open_backoff_ms(entry.trip_streak, &cfg, relaxed);
                     let slow_ms = ttft_ms.unwrap_or(0);
                     entry.circuit = CircuitState::Open {
                         until_ms: now_ms.saturating_add(backoff),
@@ -1121,5 +1177,80 @@ impl ChannelHealthController {
         }
         out.sort_by(|a, b| a.model.cmp(&b.model).then_with(|| a.provider.cmp(&b.provider)));
         out
+    }
+}
+
+#[cfg(test)]
+mod relaxed_probe_tests {
+    use super::*;
+
+    fn trip(c: &ChannelHealthController, provider: &str, model: &str, now_ms: i64) {
+        let mut transition = None;
+        for i in 0..6 {
+            if transition.is_none() {
+                transition = c.record_outage_failure(provider, model, &format!("node-{i}"), now_ms);
+            } else {
+                let _ = c.record_outage_failure(provider, model, &format!("node-{i}"), now_ms);
+            }
+        }
+        let t = transition.expect("breaker must trip after 6 distinct outages");
+        assert_eq!(t.to_state, "open");
+        assert!(c.is_open_or_half_open(provider, model, now_ms));
+    }
+
+    #[test]
+    fn rescue_leg_slow_probe_success_closes_in_one() {
+        let c = ChannelHealthController::default();
+        trip(&c, "loomy", "deepseek-v4.1-flash", 0);
+        // Past the 60s base backoff; probe succeeds but with 60s TTFT
+        // (the live degradation shape). Generic gate would re-open.
+        let t = c
+            .record_success(
+                "loomy",
+                "deepseek-v4.1-flash",
+                "node-0",
+                Some(60_049),
+                1_000,
+                0,
+                false,
+                61_000,
+            )
+            .expect("slow rescue probe success must close the breaker");
+        assert_eq!(t.from_state, "half_open");
+        assert_eq!(t.to_state, "closed");
+        assert!(!c.is_open_or_half_open("loomy", "deepseek-v4.1-flash", 61_000));
+    }
+
+    #[test]
+    fn non_rescue_channel_slow_probe_success_still_reopens() {
+        let c = ChannelHealthController::default();
+        trip(&c, "trae", "qwen3.8-flash", 0);
+        let t = c
+            .record_success("trae", "qwen3.8-flash", "node-0", Some(60_049), 1_000, 0, false, 61_000)
+            .expect("slow non-rescue probe must re-open");
+        assert_eq!(t.to_state, "open");
+        assert!(t.reason.contains("backoff_120s"), "reason={}", t.reason);
+        // Same provider, different model is also not relaxed.
+        trip(&c, "loomy", "qwen3.8-flash", 0);
+        let t = c
+            .record_success("loomy", "qwen3.8-flash", "node-0", Some(60_049), 1_000, 0, false, 61_000)
+            .expect("loomy non-DS slow probe must re-open");
+        assert_eq!(t.to_state, "open");
+    }
+
+    #[test]
+    fn rescue_leg_backoff_caps_at_90s() {
+        let c = ChannelHealthController::default();
+        trip(&c, "loomy", "deepseek-v4.1-flash", 0);
+        // Probe failures keep doubling the streak; backoff must cap at 90s,
+        // never reach the generic 240s/480s/600s rounds.
+        let mut now = 61_000;
+        for _ in 0..4 {
+            let t = c
+                .record_outage_failure("loomy", "deepseek-v4.1-flash", "node-x", now)
+                .expect("half-open probe failure must re-open");
+            assert!(t.reason.contains("backoff_90s"), "reason={}", t.reason);
+            now += 91_000;
+        }
     }
 }

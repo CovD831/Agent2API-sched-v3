@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use llm_pool_scheduler::{
-    AttemptFeedback, AttemptFeedbackKind, ConcurrencyLease, HostAction,
+    AttemptFeedback, AttemptFeedbackKind, ChannelHealthConfig, ConcurrencyLease, HostAction,
     HysteresisLoadBalancePolicy, NodeDescriptor, ProviderRouteSpec, QuotaBand,
     QuotaHysteresisConfig, RejectReason, ScheduleRequest, Scheduler, SchedulerConfig,
 };
@@ -139,12 +139,45 @@ pub(crate) struct GatewayScheduler {
     latest_snapshot: Mutex<Option<Arc<crate::server::core::account_store::RoutingSnapshot>>>,
 }
 
+/// Channel-health config with env overrides for the relaxed rescue-leg
+/// half-open probe (defaults: loomy/deepseek-v4.1-flash, 90s backoff cap,
+/// 1 success closes regardless of TTFT). Setting
+/// AGENT2API_CHANNEL_PROBE_RELAXED_PROVIDER="" disables the relaxation.
+fn channel_health_config_from_env() -> ChannelHealthConfig {
+    let mut cfg = ChannelHealthConfig::default();
+    if let Ok(v) = std::env::var("AGENT2API_CHANNEL_PROBE_RELAXED_PROVIDER") {
+        cfg.relaxed_probe_provider = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("AGENT2API_CHANNEL_PROBE_RELAXED_MODEL") {
+        cfg.relaxed_probe_model = v.trim().to_string();
+    }
+    if let Ok(v) = std::env::var("AGENT2API_CHANNEL_PROBE_RELAXED_OPEN_MAX_MS") {
+        if let Ok(n) = v.trim().parse::<i64>() {
+            cfg.relaxed_probe_open_max_ms = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AGENT2API_CHANNEL_PROBE_RELAXED_CLOSE_SUCCESSES") {
+        if let Ok(n) = v.trim().parse::<u32>() {
+            cfg.relaxed_probe_close_successes = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AGENT2API_CHANNEL_PROBE_RELAXED_FAST_TTFT_MS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            cfg.relaxed_probe_fast_ttft_ms = n;
+        }
+    }
+    cfg
+}
+
 impl GatewayScheduler {
     pub(crate) fn new_registered() -> Arc<Self> {
         let inst = Arc::new(Self {
             inner: Scheduler::new(
                 HysteresisLoadBalancePolicy::default(),
-                SchedulerConfig::default(),
+                SchedulerConfig {
+                    channel_health: channel_health_config_from_env(),
+                    ..SchedulerConfig::default()
+                },
             ),
             synced_account_rev: AtomicU64::new(u64::MAX),
             synced_catalog_gen: AtomicU64::new(u64::MAX),
