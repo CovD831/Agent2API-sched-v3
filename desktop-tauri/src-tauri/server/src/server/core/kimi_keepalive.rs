@@ -482,7 +482,10 @@ async fn fire(state: ServerState, cfg: KeepaliveConfig, job: FireJob) {
     headers.remove(axum::http::header::AUTHORIZATION);
     headers.remove("x-api-key");
     headers.remove(axum::http::header::COOKIE);
-    headers.insert("x-a2a-keepalive", "1".parse().unwrap());
+    headers.insert(
+        "x-a2a-keepalive",
+        axum::http::HeaderValue::from_static("1"),
+    );
     let telemetry = std::sync::Arc::new(RequestTelemetry::new());
     let started_at = logging::now_ms();
     let outcome = tokio::time::timeout(
