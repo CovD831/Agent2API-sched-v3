@@ -805,52 +805,33 @@ pub fn json_response(body: Value) -> Response {
 }
 
 /// 流式响应：`Content-Type: text/event-stream; charset=utf-8` +
-/// `Cache-Control: no-cache` + `Connection: keep-alive`，状态码透传。
+/// `Cache-Control: no-cache` + `Connection: keep-alive` + `X-Accel-Buffering: no`，状态码透传。
 ///
 /// 收 `StatusCode` 而不是 `u16`：调用点要先做一次「非法码落 200」的归一
 /// （记账要用同一个值），归一放在调用点、这里只负责下发。
-/// 0025-sse-heartbeat：下游 SSE 保活注释帧（标准 SSE 注释行，不污染正文与记账），防止中间代理/LB 在长思考间隙静默掐断连接。
-const SSE_HEARTBEAT_FRAME: &[u8] = b": keep-alive\n\n";
-const SSE_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
-
-fn sse_heartbeat_wrap_with_interval(
-    source: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
-    interval: std::time::Duration,
-) -> Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin> {
-    use futures::StreamExt;
-    let stream = futures::stream::unfold(
-        (source, false, interval),
-        |(mut source, finished, interval)| async move {
-            if finished {
-                return None;
-            }
-            match tokio::time::timeout(interval, source.next()).await {
-                Ok(Some(item)) => {
-                    let last = item.is_err();
-                    Some((item, (source, last, interval)))
-                }
-                Ok(None) => None,
-                Err(_) => Some((
-                    Ok(Bytes::from_static(SSE_HEARTBEAT_FRAME)),
-                    (source, false, interval),
-                )),
-            }
-        },
-    );
-    let pinned: std::pin::Pin<
-        Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
-    > = Box::pin(stream);
-    Box::new(pinned)
-}
-
 pub fn sse_response(
     status: StatusCode,
     stream: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
 ) -> Response {
-    let mut response = Response::new(Body::from_stream(sse_heartbeat_wrap_with_interval(
-        stream,
-        SSE_HEARTBEAT_INTERVAL,
-    )));
+    sse_response_with_keepalive(status, stream, true)
+}
+
+/// 流式响应：`Content-Type: text/event-stream; charset=utf-8` +
+/// `Cache-Control: no-cache` + `Connection: keep-alive` + `X-Accel-Buffering: no`，状态码透传。
+///
+/// 约束：`keepalive = true` 时，内层 `stream` 每次产出必须是完整 SSE 帧（行/事件边界对齐），
+/// 否则静默补发的 `: keepalive\n\n` 会插入半行中间破坏下游解析。
+pub fn sse_response_with_keepalive(
+    status: StatusCode,
+    stream: Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin>,
+    keepalive: bool,
+) -> Response {
+    let body = if keepalive {
+        Body::from_stream(crate::server::core::stream_keepalive::KeepaliveStream::new(stream))
+    } else {
+        Body::from_stream(stream)
+    };
+    let mut response = Response::new(body);
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(

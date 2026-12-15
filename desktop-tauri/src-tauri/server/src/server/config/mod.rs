@@ -1965,6 +1965,55 @@ pub fn set_timeouts(patch: TimeoutPatch) -> bool {
     })
 }
 
+/// 下游流式连接是否启用心跳保活（默认开）。
+pub fn stream_keepalive_enabled() -> bool {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_ENABLED)
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    })
+    .unwrap_or(true)
+}
+
+/// 心跳间隔（秒，夹在合法范围内）。
+pub fn stream_keepalive_seconds() -> i64 {
+    with_raw(|raw| {
+        raw.get(KEY_STREAM_KEEPALIVE_SECONDS)
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+            .clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS)
+    })
+    .unwrap_or(DEFAULT_STREAM_KEEPALIVE_SECONDS)
+}
+
+/// 启用时返回心跳间隔，未启用返回 None。
+pub fn stream_keepalive_interval() -> Option<std::time::Duration> {
+    stream_keepalive_enabled()
+        .then(|| std::time::Duration::from_secs(stream_keepalive_seconds() as u64))
+}
+
+/// 一次原子写入心跳保活的开关与/或间隔；`None` 表示该项不动。返回是否写盘成功。
+pub fn set_stream_keepalive(enabled: Option<bool>, seconds: Option<i64>) -> bool {
+    let clamped =
+        seconds.map(|value| value.clamp(MIN_STREAM_KEEPALIVE_SECONDS, MAX_STREAM_KEEPALIVE_SECONDS));
+    update_raw_fields(move |raw| {
+        if let Some(enabled) = enabled {
+            raw.insert(KEY_STREAM_KEEPALIVE_ENABLED.to_string(), Value::Bool(enabled));
+        }
+        if let Some(seconds) = clamped {
+            raw.insert(KEY_STREAM_KEEPALIVE_SECONDS.to_string(), Value::from(seconds));
+        }
+    })
+}
+
+pub fn set_stream_keepalive_enabled(enabled: bool) -> bool {
+    set_stream_keepalive(Some(enabled), None)
+}
+
+pub fn set_stream_keepalive_seconds(seconds: i64) -> bool {
+    set_stream_keepalive(None, Some(seconds))
+}
+
 // ─── 排队等待（queueMaxWaits / queueWaitSeconds）──────────────
 
 /// 只取排队等待的两项（**不克隆整份 raw**）。
