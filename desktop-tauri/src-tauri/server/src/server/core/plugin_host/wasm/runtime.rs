@@ -109,9 +109,25 @@ impl Runtime {
         linker.func_wrap_async("agent2api", "call", |mut caller: Caller<'_, State>, (ptr, len): (i32, i32)| {
             let received = tokio::time::Instant::now();
             Box::new(async move {
-                let allocation = crate::server::core::runtime_capacity::Allocation::new(
-                    (len.max(0) as usize).saturating_mul(4))
-                    .map_err(|error| wasmtime::Error::msg(error.message))?;
+                // 先校验消息尺寸上限，避免超大载荷先撞共享内存预算而丢失明确的 413 尺寸提示。
+                let limit = caller.data().context.message_limit();
+                if ptr < 0 || len < 0 {
+                    return Err(wasmtime::Error::msg("Wasm 消息长度无效"));
+                }
+                if len as usize > limit {
+                    caller.data_mut().input_oversize = Some((len as usize, limit));
+                    return Err(wasmtime::Error::msg("Wasm 主程序调用消息超过单次调用上限"));
+                }
+                let allocation = match crate::server::core::runtime_capacity::Allocation::new(
+                    (len as usize).saturating_mul(4),
+                ) {
+                    Ok(alloc) => alloc,
+                    Err(error) => {
+                        caller.data_mut().limits.exhausted = true;
+                        caller.data_mut().limits.reason = Some("host_memory");
+                        return Err(wasmtime::Error::msg(error.message));
+                    }
+                };
                 let mut input = parse_call_input(&mut caller, ptr, len)?;
                 let method = input.get("method").and_then(Value::as_str)
                     .ok_or_else(|| wasmtime::Error::msg("Wasm 调用缺少方法"))?.to_string();
@@ -133,9 +149,16 @@ impl Runtime {
                             Ok(result) => json!({ "result": result }),
                             Err(error) => json!({ "error": error }),
                         };
-                        let reply_alloc = crate::server::core::runtime_capacity::Allocation::new(
-                            crate::server::core::runtime_capacity::value_bytes(&wrapped))
-                            .map_err(|error| wasmtime::Error::msg(error.message))?;
+                        let reply_alloc = match crate::server::core::runtime_capacity::Allocation::new(
+                            crate::server::core::runtime_capacity::value_bytes(&wrapped),
+                        ) {
+                            Ok(alloc) => alloc,
+                            Err(error) => {
+                                caller.data_mut().limits.exhausted = true;
+                                caller.data_mut().limits.reason = Some("host_memory");
+                                return Err(wasmtime::Error::msg(error.message));
+                            }
+                        };
                         let serialized = serde_json::to_vec(&wrapped)
                             .map_err(|_| wasmtime::Error::msg("Wasm 回应序列化失败"))?;
                         drop(wrapped);
@@ -148,7 +171,11 @@ impl Runtime {
                     caller.data_mut().input_oversize = Some((reply.len(), reply_limit));
                     return Err(wasmtime::Error::msg("Wasm 主程序回应过大"));
                 }
-                caller.data().reply_memory.resize(reply.len()).map_err(|error| wasmtime::Error::msg(error.message))?;
+                if let Err(error) = caller.data().reply_memory.resize(reply.len()) {
+                    caller.data_mut().limits.exhausted = true;
+                    caller.data_mut().limits.reason = Some("host_memory");
+                    return Err(wasmtime::Error::msg(error.message));
+                }
                 let length = reply.len() as i32;
                 caller.data_mut().reply = reply;
                 Ok(length)
@@ -526,6 +553,9 @@ impl Runtime {
             store.limiter(|state| &mut state.limits);
             store.fuel_async_yield_interval(Some(super::fuel::YIELD_INTERVAL)).map_err(|_| super::error("Wasm 调度配置失败"))?;
             let result = self.execute(&mut store, method, params).await;
+            if let Err(ref error) = result {
+                store.data().diagnostics.capture_error(error);
+            }
             if let Some((size, limit)) = store.data().input_oversize {
                 // 消息在实例化前就放不下：明确告诉调用方尺寸，而不是折成笼统的资源错误。
                 let hint = if method == proto::methods::gateway::CONVERSATION {
@@ -629,7 +659,11 @@ impl Runtime {
         let pointer = (packed & 0xffff_ffff) as usize;
         let length = (packed >> 32) as usize;
         if store.data().context.sink.is_none() { store.data_mut().context.progress.output(length); }
-        if length > store.data().context.message_limit() { return Err(wasmtime::Error::msg("Wasm 输出消息过大")); }
+        let output_limit = store.data().context.message_limit();
+        if length > output_limit {
+            store.data_mut().input_oversize = Some((length, output_limit));
+            return Err(wasmtime::Error::msg("Wasm 输出消息过大"));
+        }
         let data = memory.data(&*store).get(pointer..pointer.checked_add(length).ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?)
             .ok_or_else(|| wasmtime::Error::msg("Wasm 输出越界"))?;
         serde_json::from_slice(data).map_err(Into::into)

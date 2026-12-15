@@ -19,13 +19,24 @@ struct State {
     request: Option<String>,
     snapshot: Value,
     reason: Option<&'static str>,
+    error_detail: Option<String>,
 }
 
 impl Invocation {
     pub(super) fn new(provider: &str, method: &str, module: &str) -> Arc<Self> {
         Arc::new(Self { provider: provider.to_string(), method: method.to_string(), module: module.to_string(),
             started: std::time::Instant::now(), state: Mutex::new(State { phase: "queued", account: String::new(),
-                request: None, snapshot: Value::Null, reason: None }) })
+                request: None, snapshot: Value::Null, reason: None, error_detail: None }) })
+    }
+
+    pub(super) fn capture_error(&self, error: &wasmtime::Error) {
+        let detail = sanitize_error_detail(&format!("{error:#}"));
+        if !detail.is_empty() {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .error_detail = Some(detail);
+        }
     }
 
     pub(super) fn phase(&self, phase: &'static str) {
@@ -80,6 +91,8 @@ impl Invocation {
             Some("timeout") => "Wasm 插件调用超时",
             Some("cancelled") => "Wasm 插件调用已取消",
             Some("unavailable") => "Wasm 插件调用已关闭",
+            Some("protocol") => "Wasm 插件协议或宿主调用异常",
+            Some("trap") => "Wasm 插件执行异常中断",
             Some(_) => "Wasm 插件执行未完成",
             None => "Wasm 插件计算用量",
         };
@@ -87,11 +100,53 @@ impl Invocation {
             else if error.is_some() { "warn" }
             else if self.method == proto::methods::gateway::CONVERSATION { "debug" }
             else { "debug" };
-        let data = json!({ "provider": self.provider, "action": self.method, "moduleDigest": self.module,
-            "account": state.account, "requestId": state.request, "phase": state.phase,
+        let detail = state.error_detail.clone();
+        let phase = state.phase;
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let mut data = json!({ "provider": self.provider, "action": self.method, "moduleDigest": self.module,
+            "account": state.account, "requestId": state.request, "phase": phase,
             "outcome": outcome, "reason": reason, "code": error.and_then(|error| error.code.as_deref()),
-            "durationMs": self.started.elapsed().as_millis() as u64, "compute": state.snapshot });
+            "durationMs": duration_ms, "compute": state.snapshot });
+        if let (Some(ref text), Some(obj)) = (&detail, data.as_object_mut()) {
+            obj.insert("detail".to_string(), Value::String(text.clone()));
+        }
         drop(state);
+        if error.is_some() && matches!(reason, Some("protocol" | "trap" | "host_memory")) {
+            let reason_label = reason.unwrap_or("unknown");
+            let detail_suffix = detail
+                .as_deref()
+                .map(|d| format!(" | detail={d}"))
+                .unwrap_or_default();
+            crate::server::logging::console_line(
+                "[Plugin]",
+                &format!(
+                    "⚠️ {}/{} 在 {} 阶段中断（reason={reason_label}, {}ms）{detail_suffix}",
+                    self.provider, self.method, phase, duration_ms
+                ),
+            );
+        }
         crate::server::logging::log_event(level, "plugin", message, Some(data));
+    }
+}
+
+pub(super) fn sanitize_error_detail(raw: &str) -> String {
+    let single_line: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    single_line.chars().take(240).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_error_detail;
+
+    #[test]
+    fn sanitize_error_detail_collapses_whitespace_and_truncates_utf8_safely() {
+        let raw = "line1\n  line2\t".to_string() + &"中".repeat(300);
+        let out = sanitize_error_detail(&raw);
+        assert!(out.starts_with("line1 line2 中"));
+        assert_eq!(out.chars().count(), 240);
+        assert!(!out.contains('\n'));
     }
 }
