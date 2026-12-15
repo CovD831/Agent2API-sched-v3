@@ -196,10 +196,11 @@ pub(super) fn kind(provider: &str, class: &UpstreamErrorClass, status: u16, code
     ErrorKind::Unknown
 }
 
+/// 上游正文声称的作用域。`provider` 也只按账号级采纳：一次上游错误不该让同家全部账号下线，
+/// 提供商级冷却只来自管理员规则或插件声明的分类。
 pub(super) fn scope(body: &Value) -> CooldownScope {
     match body.get("credentialScope").or_else(|| body.get("credential_scope")).or_else(|| body.get("scope")).and_then(Value::as_str) {
-        Some("provider") => CooldownScope::Provider,
-        Some("account" | "credential" | "subscription" | "oauth" | "token") => CooldownScope::Account,
+        Some("provider" | "account" | "credential" | "subscription" | "oauth" | "token") => CooldownScope::Account,
         _ => CooldownScope::Model,
     }
 }

@@ -59,7 +59,7 @@ pub(crate) fn decide_with(snapshot: &config::ErrorPolicySnapshot, provider: &str
     let mut rule = settings.resolve(kind, status, &code, provider, model).clone();
     let upstream_scope = evidence::scope(body);
     let mut scope = match (rule.scope, upstream_scope) {
-        (_, CooldownScope::Provider) => CooldownScope::Provider,
+        // 上游正文最多把影响扩大到账号（见 evidence::scope）；提供商级只由规则自己指定
         (CooldownScope::Auto | CooldownScope::Model, CooldownScope::Account) => CooldownScope::Account,
         (CooldownScope::Auto, _) => upstream_scope,
         (scope, _) => scope,
@@ -830,5 +830,61 @@ mod tests {
             ..Default::default()
         };
         assert!(!plugin_stops("loomy", &policy, &class, 406, &body));
+    }
+
+    fn rate_limited() -> UpstreamErrorClass {
+        UpstreamErrorClass::QuotaLimited {
+            status: 429,
+            message: "上游返回 429: too many requests".into(),
+            upstream_code: None,
+            reset_at: None,
+        }
+    }
+
+    #[test]
+    fn cooldown_cap_upstream_scope_provider_stays_within_account() {
+        // 内置家的上游正文裸 scope: provider；默认「请求限流」规则的作用域是 Auto
+        let snapshot = ErrorPolicySnapshot::default();
+        let body = json!({ "code": "rate_limit", "scope": "provider" });
+        let decision = decide_with(&snapshot, "loomy", "gpt-5", &rate_limited(), 429, &body, false, false);
+        assert_eq!(decision.scope, CooldownScope::Account);
+    }
+
+    #[test]
+    fn cooldown_cap_custom_credential_scope_provider_stays_within_account() {
+        // 自定义端点把上游正文的 credential_scope 放进插件元数据，经 for_error_with 进入同一条判定
+        let snapshot = ErrorPolicySnapshot::default();
+        let mut error = crate::server::errors::GatewayError::with_status(429, "上游返回 429: too many requests");
+        error.conversation_class = Some(rate_limited());
+        error.plugin_metadata = Some(crate::server::errors::PluginErrorMetadata {
+            reset_at: None,
+            credential_scope: Some("provider".into()),
+            provider_code: None,
+        });
+        let decision = super::for_error_with(&snapshot, "custom-demo", "gpt-4o", &error, false);
+        assert_eq!(decision.scope, CooldownScope::Account);
+    }
+
+    #[test]
+    fn cooldown_cap_upstream_scope_account_is_still_honored() {
+        let snapshot = ErrorPolicySnapshot::default();
+        let body = json!({ "code": "rate_limit", "scope": "account" });
+        let decision = decide_with(&snapshot, "loomy", "gpt-5", &rate_limited(), 429, &body, false, false);
+        assert_eq!(decision.scope, CooldownScope::Account);
+    }
+
+    #[test]
+    fn cooldown_cap_rule_provider_scope_is_still_honored() {
+        let mut snapshot = ErrorPolicySnapshot::default();
+        snapshot
+            .settings
+            .rules
+            .iter_mut()
+            .find(|rule| rule.kind == ErrorKind::RateLimit)
+            .expect("默认规则含请求限流")
+            .scope = CooldownScope::Provider;
+        let body = json!({ "code": "rate_limit" });
+        let decision = decide_with(&snapshot, "loomy", "gpt-5", &rate_limited(), 429, &body, false, false);
+        assert_eq!(decision.scope, CooldownScope::Provider);
     }
 }
