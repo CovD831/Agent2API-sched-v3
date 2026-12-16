@@ -703,13 +703,13 @@ async fn attempt_stateful(
             Ok(attach_slot(outcome, slot, connections))
         }
         Err(error) => {
-            if cache_eligible
-                && !ctx.telemetry.response_started()
+            if !ctx.telemetry.response_started()
                 && super::super::content_block_cache::is_cacheable_input_moderation(
                     error.status_code,
                     &error.message,
                 )
             {
+                ctx.telemetry.mark_gate_any_moderation();
                 if matches!(provider_id, "officeace" | "codearts")
                     && super::super::content_block_cache::is_modelarts_input_moderation(
                         error.status_code,
@@ -717,18 +717,22 @@ async fn attempt_stateful(
                     )
                 {
                     ctx.telemetry.mark_gate_real_81011();
+                } else if provider_id.eq_ignore_ascii_case("loomy") {
+                    ctx.telemetry.mark_gate_loomy_81011();
                 }
-                if let Some(key) = content_block_key.or_else(|| {
-                    super::super::content_block_cache::compute_key(provider_id, wire_model, body)
-                }) {
-                    super::super::content_block_cache::insert(
-                        provider_id,
-                        key,
-                        error.status_code,
-                        &error.message,
-                        error.upstream_code.or(Some(81011)),
-                        logging::now_ms(),
-                    );
+                if cache_eligible {
+                    if let Some(key) = content_block_key.or_else(|| {
+                        super::super::content_block_cache::compute_key(provider_id, wire_model, body)
+                    }) {
+                        super::super::content_block_cache::insert(
+                            provider_id,
+                            key,
+                            error.status_code,
+                            &error.message,
+                            error.upstream_code.or(Some(81011)),
+                            logging::now_ms(),
+                        );
+                    }
                 }
             }
             logging::console_line("[Upstream]", &format!("❌ {}", error.message));

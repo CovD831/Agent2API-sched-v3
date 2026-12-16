@@ -548,28 +548,43 @@ fn try_skip_unavailable_provider(
     true
 }
 
-/// 内容门三档终局回写（2026-12-15）：只认真实上游结果——任一华为腿
-/// attempt 真 81011=拒绝；终局成功且真打过华为腿且无负缓存合成
-/// =通过。灰区预路由（直送救援）与硬拦不回写，防本地判定污染
-/// 指纹拒绝率。无 gate_ctx（非标签流量）零动作。
-fn gate_settle(ctx: &ProviderContext<'_>, success: bool) {
+/// 内容门终局统一收口（2026-12-17）：
+/// - 账本回写只认真实华为腿判定（灰区预路由/负缓存合成不回写，防自证污染）；
+/// - 全站终局分层带标采样（Tier-1）与零原文结构化遥测（Tier-2）复用仍在作用域内的
+///   `ctx.body`，97%+ 普通正常请求零额外内存驻留与零文本扫描开销。
+fn gate_settle(ctx: &ProviderContext<'_>, result: &Result<ForwardOutcome, GatewayError>) {
     let Some(gate_ctx) = ctx.telemetry.gate_ctx() else {
         return;
     };
-    if ctx.telemetry.gate_preroute() {
-        return;
-    }
-    if ctx.telemetry.gate_real_81011() {
-        crate::server::core::content_gate::record_outcome(&gate_ctx, true);
-    } else if success
-        && ctx.telemetry.gate_huawei_attempt()
-        && !ctx.telemetry.gate_negcache_hit()
-    {
-        crate::server::core::content_gate::record_outcome(&gate_ctx, false);
-    }
+    let final_provider = ctx.telemetry.provider();
+    let (final_ok, final_status, final_error_code, final_upstream_code) = match result {
+        Ok(_) => (true, 200, None, None),
+        Err(err) => (
+            false,
+            err.status_code,
+            err.code.as_deref(),
+            err.upstream_code,
+        ),
+    };
+    let outcome = crate::server::core::content_gate::GateSettleOutcome {
+        payload: ctx.body,
+        final_ok,
+        final_status,
+        final_provider: final_provider.as_deref(),
+        final_error_code,
+        final_upstream_code,
+        huawei_attempt: ctx.telemetry.gate_huawei_attempt(),
+        oa_real_81011: ctx.telemetry.gate_real_81011(),
+        loomy_attempt: ctx.telemetry.gate_loomy_attempt(),
+        loomy_real_81011: ctx.telemetry.gate_loomy_81011(),
+        any_real_moderation: ctx.telemetry.gate_any_moderation(),
+        negcache_hit: ctx.telemetry.gate_negcache_hit(),
+        preroute: ctx.telemetry.gate_preroute(),
+    };
+    crate::server::core::content_gate::settle(&gate_ctx, &outcome);
 }
 
-/// 账号队列循环入口：终局统一做三档账本回写后透传结果。
+/// 账号队列循环入口：终局统一做三档账本回写与分层采样收口后透传结果。
 async fn attempt_queue<'a>(
     service: &UpstreamService,
     ctx: &ProviderContext<'a>,
@@ -578,7 +593,7 @@ async fn attempt_queue<'a>(
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
     let result = attempt_queue_inner(service, ctx, provider_ids, slot, connections).await;
-    gate_settle(ctx, result.is_ok());
+    gate_settle(ctx, &result);
     result
 }
 
@@ -805,6 +820,8 @@ async fn attempt_queue_inner<'a>(
         last_provider = Some(target.provider.clone());
         if matches!(target.provider.as_str(), "officeace" | "codearts") {
             ctx.telemetry.mark_gate_huawei_attempt();
+        } else if target.provider.eq_ignore_ascii_case("loomy") {
+            ctx.telemetry.mark_gate_loomy_attempt();
         }
         settle_ctx.skip_sticky_bind.store(
             target.pool_overflow || state.content_fallback_used,

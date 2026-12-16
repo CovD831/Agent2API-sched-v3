@@ -54,7 +54,8 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -67,11 +68,24 @@ use crate::server::logging;
 pub const TAG_HEADER: &str = "x-a2a-client-tag";
 const MAX_SCAN_BYTES: usize = 128 * 1024;
 const SHADOW_FILE_MAX_BYTES: u64 = 64 * 1024 * 1024;
-const DEFAULT_SAMPLE_FILE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const DEFAULT_SAMPLE_FILE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_SAMPLE_FILE_MAX_BYTES: u64 = 1024 * 1024;
-const MAX_SAMPLE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SAMPLE_FILE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_TELEMETRY_FILE_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_SAMPLE_RETENTION_DAYS: u32 = 7;
+const MIN_SAMPLE_RETENTION_DAYS: u32 = 1;
+const MAX_SAMPLE_RETENTION_DAYS: u32 = 30;
+const DEFAULT_TELEMETRY_RETENTION_DAYS: u32 = 90;
+const MIN_TELEMETRY_RETENTION_DAYS: u32 = 1;
+const MAX_TELEMETRY_RETENTION_DAYS: u32 = 365;
+const DEFAULT_SAMPLE_PASS_RATE: f64 = 0.01;
+const DEFAULT_TELEMETRY_PASS_RATE: f64 = 0.10;
+const DEFAULT_HARD_CANARY_PCT: f64 = 0.02;
+const MAX_HARD_CANARY_PCT: f64 = 0.50;
+const PURGE_INTERVAL_MS: i64 = 600_000; // 10 分钟节流一次过期文件清理
+const DEFAULT_SAMPLE_MOUNT_DIR: &str = "/data-samples";
+const DEFAULT_TELEMETRY_MOUNT_DIR: &str = "/data-telemetry";
 const MAX_HARD_PHRASES: usize = 2000;
-const SAMPLE_RETENTION_SECS: i64 = 48 * 3600;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -321,7 +335,16 @@ struct GateConfig {
     mode: Mode,
     hard_tag: String,
     sample_enabled: bool,
+    sample_dir: PathBuf,
     sample_max_bytes: u64,
+    sample_retention_days: u32,
+    sample_pass_rate: f64,
+    sample_tag_only: bool,
+    telemetry_enabled: bool,
+    telemetry_dir: PathBuf,
+    telemetry_max_bytes: u64,
+    telemetry_retention_days: u32,
+    telemetry_pass_rate: f64,
     nsfw_single_block: bool,
     hard_phrases: Arc<HardPhrases>,
     legacy_orphan_present: bool,
@@ -331,6 +354,28 @@ struct GateConfig {
 
 fn clamp_sample_max_bytes(value: u64) -> u64 {
     value.clamp(MIN_SAMPLE_FILE_MAX_BYTES, MAX_SAMPLE_FILE_MAX_BYTES)
+}
+
+fn clamp_sample_retention_days(value: u32) -> u32 {
+    value.clamp(MIN_SAMPLE_RETENTION_DAYS, MAX_SAMPLE_RETENTION_DAYS)
+}
+
+fn clamp_telemetry_retention_days(value: u32) -> u32 {
+    value.clamp(MIN_TELEMETRY_RETENTION_DAYS, MAX_TELEMETRY_RETENTION_DAYS)
+}
+
+fn resolve_isolated_dir(override_path: Option<String>, mount_dir: &str, fallback_subdir: &str) -> PathBuf {
+    if let Some(raw) = override_path {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let mount = Path::new(mount_dir);
+    if mount.is_dir() {
+        return mount.to_path_buf();
+    }
+    crate::paths::config_dir().join(fallback_subdir)
 }
 
 /// 运行时覆盖文件：`<config_dir>/content-gate-runtime.json`，按
@@ -499,8 +544,13 @@ fn parse_gate3_config(runtime: Option<&Value>, kv: Option<&Value>) -> Gate3Confi
                 cfg.hard_rate = v;
             }
         }
+        if let Some(v) = obj.get("hardCanaryPct").and_then(Value::as_f64) {
+            if (0.0..=MAX_HARD_CANARY_PCT).contains(&v) {
+                cfg.hard_canary_pct = v;
+            }
+        }
         if let Some(weights) = obj.get("weights").and_then(Value::as_object) {
-            let mut pick = |key: &str, slot: &mut f64| {
+            let pick = |key: &str, slot: &mut f64| {
                 if let Some(v) = weights.get(key).and_then(Value::as_f64) {
                     if (0.0..=2.0).contains(&v) {
                         *slot = v;
@@ -523,25 +573,79 @@ fn gate_config() -> GateConfig {
     let rt = runtime.as_ref().as_ref();
     let env_mode = std::env::var("AGENT2API_CONTENT_GATE_MODE").ok();
     let env_tag = std::env::var("AGENT2API_CONTENT_GATE_HARD_TAG").ok();
+    let env_sample_dir = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_DIR").ok();
     let env_sample_max = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_MAX_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let (kv_mode, kv_tag, kv_sample, kv_sample_max, kv_phrases, kv_nsfw_single, orphan, kv_gate3) =
-        config::with_raw(|raw| {
-            (
-                raw.get("contentGateMode").and_then(Value::as_str).map(str::to_string),
-                raw.get("contentGateHardTag").and_then(Value::as_str).map(str::to_string),
-                raw.get("contentGateSample").and_then(Value::as_bool).unwrap_or(false),
-                raw.get("contentGateSampleMaxBytes").and_then(Value::as_u64),
-                raw.get("contentGateHardPhrases").cloned(),
-                raw.get("contentGateNsfwSingleBlock")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                raw.get("contentRulesEnabled").and_then(Value::as_bool).unwrap_or(false),
-                raw.get("contentGate3").cloned(),
-            )
-        })
-        .unwrap_or((None, None, false, None, None, false, false, None));
+    let env_sample_retention = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let env_sample_pass_rate = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_PASS_RATE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    let env_telemetry_enabled = std::env::var("AGENT2API_CONTENT_GATE_TELEMETRY")
+        .ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        });
+    let env_telemetry_dir = std::env::var("AGENT2API_CONTENT_GATE_TELEMETRY_DIR").ok();
+    let env_telemetry_retention = std::env::var("AGENT2API_CONTENT_GATE_TELEMETRY_RETENTION_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let env_telemetry_pass_rate = std::env::var("AGENT2API_CONTENT_GATE_TELEMETRY_PASS_RATE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+
+    let (
+        kv_mode,
+        kv_tag,
+        kv_sample,
+        kv_sample_dir,
+        kv_sample_max,
+        kv_sample_retention,
+        kv_sample_pass_rate,
+        kv_sample_tag_only,
+        kv_telemetry,
+        kv_telemetry_dir,
+        kv_telemetry_retention,
+        kv_telemetry_pass_rate,
+        kv_phrases,
+        kv_nsfw_single,
+        orphan,
+        kv_gate3,
+    ) = config::with_raw(|raw| {
+        (
+            raw.get("contentGateMode").and_then(Value::as_str).map(str::to_string),
+            raw.get("contentGateHardTag").and_then(Value::as_str).map(str::to_string),
+            raw.get("contentGateSample").and_then(Value::as_bool).unwrap_or(false),
+            raw.get("contentGateSampleDir").and_then(Value::as_str).map(str::to_string),
+            raw.get("contentGateSampleMaxBytes").and_then(Value::as_u64),
+            raw.get("contentGateSampleRetentionDays")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(u64::from(u32::MAX)) as u32),
+            raw.get("contentGateSamplePassRate").and_then(Value::as_f64),
+            raw.get("contentGateSampleTagOnly").and_then(Value::as_bool),
+            raw.get("contentGateTelemetry").and_then(Value::as_bool),
+            raw.get("contentGateTelemetryDir").and_then(Value::as_str).map(str::to_string),
+            raw.get("contentGateTelemetryRetentionDays")
+                .and_then(Value::as_u64)
+                .map(|v| v.min(u64::from(u32::MAX)) as u32),
+            raw.get("contentGateTelemetryPassRate").and_then(Value::as_f64),
+            raw.get("contentGateHardPhrases").cloned(),
+            raw.get("contentGateNsfwSingleBlock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            raw.get("contentRulesEnabled").and_then(Value::as_bool).unwrap_or(false),
+            raw.get("contentGate3").cloned(),
+        )
+    })
+    .unwrap_or((
+        None, None, false, None, None, None, None, None, None, None, None, None, None, false,
+        false, None,
+    ));
+
     // 优先级：运行时文件 > env > kv > 默认。
     let mode_str = rt
         .and_then(|r| r.get("mode"))
@@ -554,6 +658,15 @@ fn gate_config() -> GateConfig {
         Some("hard") => Mode::Hard,
         _ => Mode::Shadow,
     };
+    let sample_dir = resolve_isolated_dir(
+        rt.and_then(|r| r.get("sampleDir"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(env_sample_dir)
+            .or(kv_sample_dir),
+        DEFAULT_SAMPLE_MOUNT_DIR,
+        "samples-private",
+    );
     let sample_max_bytes = clamp_sample_max_bytes(
         rt.and_then(|r| r.get("sampleMaxBytes"))
             .and_then(Value::as_u64)
@@ -561,6 +674,63 @@ fn gate_config() -> GateConfig {
             .or(kv_sample_max)
             .unwrap_or(DEFAULT_SAMPLE_FILE_MAX_BYTES),
     );
+    let sample_retention_days = clamp_sample_retention_days(
+        rt.and_then(|r| r.get("sampleRetentionDays"))
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u64::from(u32::MAX)) as u32)
+            .or(env_sample_retention)
+            .or(kv_sample_retention)
+            .unwrap_or(DEFAULT_SAMPLE_RETENTION_DAYS),
+    );
+    let sample_pass_rate = rt
+        .and_then(|r| r.get("samplePassRate"))
+        .and_then(Value::as_f64)
+        .or(env_sample_pass_rate)
+        .or(kv_sample_pass_rate)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(DEFAULT_SAMPLE_PASS_RATE);
+    let sample_tag_only = rt
+        .and_then(|r| r.get("sampleTagOnly"))
+        .and_then(Value::as_bool)
+        .or(kv_sample_tag_only)
+        .unwrap_or(false);
+
+    let telemetry_enabled = rt
+        .and_then(|r| r.get("telemetry"))
+        .and_then(Value::as_bool)
+        .or(env_telemetry_enabled)
+        .or(kv_telemetry)
+        .unwrap_or(mode != Mode::Off);
+    let telemetry_dir = resolve_isolated_dir(
+        rt.and_then(|r| r.get("telemetryDir"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(env_telemetry_dir)
+            .or(kv_telemetry_dir),
+        DEFAULT_TELEMETRY_MOUNT_DIR,
+        "telemetry-private",
+    );
+    let telemetry_max_bytes = clamp_sample_max_bytes(
+        rt.and_then(|r| r.get("telemetryMaxBytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_TELEMETRY_FILE_MAX_BYTES),
+    );
+    let telemetry_retention_days = clamp_telemetry_retention_days(
+        rt.and_then(|r| r.get("telemetryRetentionDays"))
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u64::from(u32::MAX)) as u32)
+            .or(env_telemetry_retention)
+            .or(kv_telemetry_retention)
+            .unwrap_or(DEFAULT_TELEMETRY_RETENTION_DAYS),
+    );
+    let telemetry_pass_rate = rt
+        .and_then(|r| r.get("telemetryPassRate"))
+        .and_then(Value::as_f64)
+        .or(env_telemetry_pass_rate)
+        .or(kv_telemetry_pass_rate)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(DEFAULT_TELEMETRY_PASS_RATE);
+
     let hard_phrases = match rt.and_then(|r| r.get("hardPhrases")) {
         Some(value) => hard_phrases_cached(Some(value)),
         None => hard_phrases_cached(kv_phrases.as_ref()),
@@ -587,7 +757,16 @@ fn gate_config() -> GateConfig {
                     || std::env::var("AGENT2API_CONTENT_GATE_SAMPLE")
                         .is_ok_and(|v| v == "1")
             }),
+        sample_dir,
         sample_max_bytes,
+        sample_retention_days,
+        sample_pass_rate,
+        sample_tag_only,
+        telemetry_enabled,
+        telemetry_dir,
+        telemetry_max_bytes,
+        telemetry_retention_days,
+        telemetry_pass_rate,
         nsfw_single_block: rt
             .and_then(|r| r.get("nsfwSingleBlock"))
             .and_then(Value::as_bool)
@@ -969,16 +1148,23 @@ struct Counters {
     hard_blocked: AtomicU64,
     sampled: AtomicU64,
     sampled_dropped_cap: AtomicU64,
+    sampled_moderation: AtomicU64,
+    sampled_hard_canary: AtomicU64,
+    sampled_pass_uniform: AtomicU64,
+    telemetry_written: AtomicU64,
+    telemetry_dropped_cap: AtomicU64,
     io_errors: AtomicU64,
-    // 三档（2026-12-15）：记分量/would 档量/实际硬拦/分档真实结果对账。
+    // 三档（2026-12-15）：记分量/would 档量/实际硬拦/金丝雀放行/分档真实结果对账。
     gate3_scored: AtomicU64,
     gate3_would_hard: AtomicU64,
     gate3_would_grey: AtomicU64,
     gate3_hard_blocked: AtomicU64,
+    gate3_hard_canary: AtomicU64,
     gate3_score_hist: [AtomicU64; 20],
     tier_outcome: [[AtomicU64; 2]; 3],
     ledger_writebacks: AtomicU64,
     ledger_saves: AtomicU64,
+    ledger_evictions: AtomicU64,
     ledger_io_errors: AtomicU64,
 }
 
@@ -987,14 +1173,42 @@ fn counters() -> &'static Counters {
     COUNTERS.get_or_init(Counters::default)
 }
 
-fn append_line(path: &std::path::Path, line: &str, max_bytes: u64, private: bool) -> bool {
-    // 轮转/上限检查与写入串行化，避免蓝绿双实例同文件交错半行。
-    static WRITE_LOCK: Mutex<()> = Mutex::new(());
-    let Ok(_guard) = WRITE_LOCK.lock() else { return false };
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AppendOutcome {
+    Written,
+    Capped,
+    IoError,
+}
+
+fn ensure_dir_mode(dir: &Path, dir_mode: u32) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode));
+    }
+    #[cfg(not(unix))]
+    let _ = dir_mode;
+    true
+}
+
+fn append_line_with_lock(
+    lock: &Mutex<()>,
+    path: &Path,
+    line: &str,
+    max_bytes: u64,
+    file_mode: Option<u32>,
+    cap_stop: bool,
+) -> AppendOutcome {
+    let Ok(_guard) = lock.lock() else {
+        return AppendOutcome::IoError;
+    };
     if let Ok(meta) = std::fs::metadata(path) {
-        if meta.len() > max_bytes {
-            if private {
-                return false; // 采样池满即停采，不轮转丢证据
+        if meta.len() >= max_bytes {
+            if cap_stop {
+                return AppendOutcome::Capped; // 采样/遥测满额即停写，不轮转丢证据
             }
             let rotated = path.with_extension("jsonl.1");
             let _ = std::fs::rename(path, rotated);
@@ -1003,21 +1217,40 @@ fn append_line(path: &std::path::Path, line: &str, max_bytes: u64, private: bool
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
-    if private {
+    if let Some(mode) = file_mode {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
     match options.open(path) {
         Ok(mut file) => {
             #[cfg(unix)]
-            if private {
+            if let Some(mode) = file_mode {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
             }
-            file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok()
+            if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
+                AppendOutcome::Written
+            } else {
+                AppendOutcome::IoError
+            }
         }
-        Err(_) => false,
+        Err(_) => AppendOutcome::IoError,
     }
+}
+
+fn append_shadow_line(path: &Path, line: &str, max_bytes: u64) -> AppendOutcome {
+    static SHADOW_LOCK: Mutex<()> = Mutex::new(());
+    append_line_with_lock(&SHADOW_LOCK, path, line, max_bytes, None, false)
+}
+
+fn append_sample_line(path: &Path, line: &str, max_bytes: u64) -> AppendOutcome {
+    static SAMPLE_LOCK: Mutex<()> = Mutex::new(());
+    append_line_with_lock(&SAMPLE_LOCK, path, line, max_bytes, Some(0o600), true)
+}
+
+fn append_telemetry_line(path: &Path, line: &str, max_bytes: u64) -> AppendOutcome {
+    static TELEMETRY_LOCK: Mutex<()> = Mutex::new(());
+    append_line_with_lock(&TELEMETRY_LOCK, path, line, max_bytes, Some(0o640), true)
 }
 
 fn text_hash(text: &str) -> String {
@@ -1025,24 +1258,218 @@ fn text_hash(text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn purge_old_samples(dir: &std::path::Path, now_secs: i64) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+/// 无锁确定性均匀采样哈希（FNV-1a + SplitMix64 终混），映射到 [0.0, 1.0)。
+fn uniform_unit_f64(salt: &str, key: &str) -> f64 {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in salt.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    if key.is_empty() {
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        h ^= seq;
+    } else {
+        for &b in key.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d049bb133111eb);
+    h ^= h >> 31;
+    ((h >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+/// 清理超过保留期的按日文件（同时覆盖 .jsonl / .jsonl.gz / .jsonl.zst）。
+fn purge_old_files(dir: &Path, prefix: &str, retention_secs: i64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("content-gate-samples-") {
+        if !name.starts_with(prefix) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {
+            if !meta.is_file() {
+                continue;
+            }
             if let Ok(modified) = meta.modified() {
                 if let Ok(elapsed) = modified.elapsed() {
-                    if elapsed.as_secs() as i64 > SAMPLE_RETENTION_SECS {
-                        let _ = std::fs::remove_file(entry.path());
+                    if elapsed.as_secs() as i64 > retention_secs {
+                        if std::fs::remove_file(entry.path()).is_ok() {
+                            removed += 1;
+                        }
                     }
                 }
             }
         }
     }
-    let _ = now_secs;
+    removed
+}
+
+fn maybe_purge_old_files(
+    dir: &Path,
+    prefix: &str,
+    retention_secs: i64,
+    last_purge_ms: &AtomicI64,
+    now_ms: i64,
+) {
+    let prev = last_purge_ms.load(Ordering::Relaxed);
+    if now_ms - prev < PURGE_INTERVAL_MS {
+        return;
+    }
+    if last_purge_ms
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = purge_old_files(dir, prefix, retention_secs);
+    }
+}
+
+/// 极轻量会话哈希（仅扫首个 system 头 1000 字 + 首条非 system 头 256 字），
+/// 供 Tier-2 正常 200 OK 按会话一致性抽样，避免全消息扫描开销。
+fn quick_session_hash(payload: &Value) -> String {
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut sys_head = String::new();
+    let mut sys_chars = 0usize;
+    let mut first_non_sys = String::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "system" || role == "developer" {
+            if sys_chars < 1000 {
+                let txt = message_text(msg);
+                if !sys_head.is_empty() && !txt.is_empty() {
+                    sys_head.push('\n');
+                    sys_chars += 1;
+                }
+                for ch in txt.chars() {
+                    if sys_chars >= 1000 {
+                        break;
+                    }
+                    sys_head.push(ch);
+                    sys_chars += 1;
+                }
+            }
+        } else if first_non_sys.is_empty() {
+            let txt = message_text(msg);
+            first_non_sys = txt.chars().take(256).collect();
+        }
+        if sys_chars >= 1000 && !first_non_sys.is_empty() {
+            break;
+        }
+    }
+    let sys_head_h = short_hash(&sys_head);
+    short_hash(&format!("{sys_head_h}\0{first_non_sys}"))
+}
+
+/// Tier-2 无原文结构化摘要：只保留哈希与长度，严禁出现任何原始文本。
+struct TelemetryStructSummary {
+    msg_count: usize,
+    sys_msg_count: usize,
+    total_chars: usize,
+    sys_chars: usize,
+    hist_chars: usize,
+    incr_chars: usize,
+    sys_head_hash: String,
+    sys_last_hash: String,
+    session_hash: String,
+    prefix_hash: String,
+}
+
+fn telemetry_struct_summary(payload: &Value, incremental: &str) -> TelemetryStructSummary {
+    let empty: Vec<Value> = Vec::new();
+    let messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let mut roles: Vec<&str> = Vec::with_capacity(messages.len());
+    let mut texts: Vec<String> = Vec::with_capacity(messages.len());
+    for message in messages {
+        roles.push(message.get("role").and_then(Value::as_str).unwrap_or(""));
+        texts.push(message_text(message));
+    }
+    let is_system = |role: &str| role == "system" || role == "developer";
+    let incr_start = match roles.iter().rposition(|r| *r == "assistant") {
+        Some(idx) => idx + 1,
+        None => roles
+            .iter()
+            .rposition(|r| *r == "user")
+            .unwrap_or(messages.len()),
+    };
+    let sys_indices: Vec<usize> = (0..messages.len())
+        .filter(|&i| is_system(roles[i]))
+        .collect();
+    let mut sys_head_1000 = String::new();
+    let mut sys_head_chars = 0usize;
+    let mut sys_chars = 0usize;
+    for &i in &sys_indices {
+        let len = texts[i].chars().count();
+        sys_chars += len;
+        if sys_head_chars < 1000 {
+            if !sys_head_1000.is_empty() && len > 0 {
+                sys_head_1000.push('\n');
+                sys_head_chars += 1;
+            }
+            for ch in texts[i].chars() {
+                if sys_head_chars >= 1000 {
+                    break;
+                }
+                sys_head_1000.push(ch);
+                sys_head_chars += 1;
+            }
+        }
+    }
+    let sys_head_hash = short_hash(&sys_head_1000);
+    let sys_last_hash = sys_indices
+        .last()
+        .map(|&i| {
+            let head: String = texts[i].chars().take(1000).collect();
+            short_hash(&head)
+        })
+        .unwrap_or_default();
+    let first_non_sys: String = (0..messages.len())
+        .find(|&i| !is_system(roles[i]))
+        .map(|i| texts[i].chars().take(256).collect())
+        .unwrap_or_default();
+    let session_hash = short_hash(&format!("{sys_head_hash}\0{first_non_sys}"));
+    let hist_indices: Vec<usize> = (0..incr_start)
+        .filter(|&i| !is_system(roles[i]))
+        .collect();
+    let hist_chars: usize = hist_indices.iter().map(|&i| texts[i].chars().count()).sum();
+    let tail = &hist_indices[hist_indices.len().saturating_sub(6)..];
+    let mut prefix_sig = format!("{sys_head_hash}|{}|{hist_chars}", hist_indices.len());
+    for &i in tail {
+        let head128: String = texts[i].chars().take(128).collect();
+        prefix_sig.push('|');
+        prefix_sig.push_str(roles[i]);
+        prefix_sig.push(':');
+        prefix_sig.push_str(&texts[i].chars().count().to_string());
+        prefix_sig.push(':');
+        prefix_sig.push_str(&short_hash(&head128)[..12]);
+    }
+    let prefix_hash = short_hash(&prefix_sig);
+    let total_chars: usize = texts.iter().map(|t| t.chars().count()).sum();
+    TelemetryStructSummary {
+        msg_count: messages.len(),
+        sys_msg_count: sys_indices.len(),
+        total_chars,
+        sys_chars,
+        hist_chars,
+        incr_chars: incremental.chars().count(),
+        sys_head_hash,
+        sys_last_hash,
+        session_hash,
+        prefix_hash,
+    }
 }
 
 
@@ -1140,6 +1567,7 @@ fn len_norm(chars: usize, cap: f64) -> f64 {
 // ── 指纹账本 ─────────────────────────────────────────────────────────
 
 const LEDGER_MAX_ENTRIES: usize = 20_000;
+const LEDGER_EVICT_TARGET: usize = 18_000;
 const LEDGER_RECENT_WINDOW_MS: i64 = 3_600_000; // 近期窗 1h
 const LEDGER_COUNT_CAP: u32 = 400; // pass+reject 超此同比例减半（遗忘）
 const LEDGER_SAVE_INTERVAL_MS: i64 = 30_000;
@@ -1230,10 +1658,72 @@ fn parse_ledger(text: &str) -> Option<HashMap<String, LedgerEntry>> {
     Some(entries)
 }
 
+/// 分级淘汰优先级（数值越低越优先淘汰）：
+/// 0: 一次性纯通过噪声 (r==0 && p<=2)
+/// 1: 纯通过低风险 (r==0)
+/// 2: 少量拒绝未达高置信 (r<5 && n<20)
+/// 3: 高价值历史指纹 (r>=5 || n>=20)
+/// 4: 高置信毒指纹 (n>=20 && reject_rate>=0.90)
+fn ledger_protection_tier(entry: &LedgerEntry) -> u8 {
+    if entry.reject == 0 && entry.pass <= 2 {
+        0
+    } else if entry.reject == 0 {
+        1
+    } else if entry.reject < 5 && entry.n() < 20 {
+        2
+    } else if entry.n() >= 20 && entry.reject_rate() >= 0.90 {
+        4
+    } else {
+        3
+    }
+}
+
+/// 按保护分级 + last_seen_ms 裁剪账本到 target 条以内，保护高危与高样本指纹不被噪声挤出。
+fn evict_ledger_to_target(entries: &mut HashMap<String, LedgerEntry>, target: usize) -> usize {
+    if entries.len() <= target {
+        return 0;
+    }
+    let to_remove = entries.len() - target;
+    let mut ranked: Vec<(u8, i64, String)> = entries
+        .iter()
+        .map(|(k, e)| (ledger_protection_tier(e), e.last_seen_ms, k.clone()))
+        .collect();
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, _, key) in ranked.into_iter().take(to_remove) {
+        entries.remove(&key);
+    }
+    to_remove
+}
+
+fn merge_ledger_entries(
+    target: &mut HashMap<String, LedgerEntry>,
+    incoming: HashMap<String, LedgerEntry>,
+    cap: usize,
+) -> usize {
+    for (hash, disk_entry) in incoming {
+        match target.get_mut(&hash) {
+            Some(entry) => {
+                entry.pass = entry.pass.max(disk_entry.pass);
+                entry.reject = entry.reject.max(disk_entry.reject);
+                if disk_entry.recent_window_start_ms > entry.recent_window_start_ms {
+                    entry.recent_pass = disk_entry.recent_pass;
+                    entry.recent_reject = disk_entry.recent_reject;
+                    entry.recent_window_start_ms = disk_entry.recent_window_start_ms;
+                }
+                entry.last_seen_ms = entry.last_seen_ms.max(disk_entry.last_seen_ms);
+            }
+            None => {
+                target.insert(hash, disk_entry);
+            }
+        }
+    }
+    evict_ledger_to_target(target, cap)
+}
+
 fn ledger() -> &'static Mutex<Ledger> {
     static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
     LEDGER.get_or_init(|| {
-        let (entries, load_warning) = match std::fs::read_to_string(ledger_path()) {
+        let (mut entries, load_warning) = match std::fs::read_to_string(ledger_path()) {
             Ok(text) => match parse_ledger(&text) {
                 Some(entries) => (entries, None),
                 None => (
@@ -1243,45 +1733,41 @@ fn ledger() -> &'static Mutex<Ledger> {
             },
             Err(_) => (HashMap::new(), None),
         };
+        let evicted = evict_ledger_to_target(&mut entries, LEDGER_MAX_ENTRIES);
+        if evicted > 0 {
+            counters().ledger_evictions.fetch_add(evicted as u64, Ordering::Relaxed);
+        }
         Mutex::new(Ledger {
             entries,
-            dirty: false,
+            dirty: evicted > 0,
             last_save_ms: logging::now_ms(),
             load_warning,
         })
     })
 }
 
-/// 落盘：merge-on-save（读盘逐条 pass/reject 取 max，防蓝绿双实例
-/// 排空期互相覆盖丢计数）+ 原子写（tmp+rename）+ 0600。节流 30s。
-fn ledger_maybe_save(ledger: &mut Ledger, now_ms: i64, force: bool) {
-    if !ledger.dirty || (!force && now_ms - ledger.last_save_ms < LEDGER_SAVE_INTERVAL_MS) {
-        return;
-    }
-    let path = ledger_path();
-    if let Ok(text) = std::fs::read_to_string(&path) {
+/// 锁外落盘：独立 SAVE_LOCK 串行化，merge-on-save 后强制按保护分级裁剪到 cap 以内，
+/// 彻底消除「每 30s 读盘膨胀 → 内存砍半丢失硬拦组 → 再读盘复活」的锯齿抖动，
+/// 且全过程不持有全局 Mutex<Ledger>，不阻塞在线 ledger_lookup。
+fn ledger_save_snapshot_to_path(
+    path: &Path,
+    mut snapshot: HashMap<String, LedgerEntry>,
+    now_ms: i64,
+    cap: usize,
+) -> bool {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let Ok(_save_guard) = SAVE_LOCK.lock() else {
+        return false;
+    };
+    if let Ok(text) = std::fs::read_to_string(path) {
         if let Some(disk) = parse_ledger(&text) {
-            for (hash, disk_entry) in disk {
-                match ledger.entries.get_mut(&hash) {
-                    Some(entry) => {
-                        entry.pass = entry.pass.max(disk_entry.pass);
-                        entry.reject = entry.reject.max(disk_entry.reject);
-                        if disk_entry.recent_window_start_ms > entry.recent_window_start_ms {
-                            entry.recent_pass = disk_entry.recent_pass;
-                            entry.recent_reject = disk_entry.recent_reject;
-                            entry.recent_window_start_ms = disk_entry.recent_window_start_ms;
-                        }
-                        entry.last_seen_ms = entry.last_seen_ms.max(disk_entry.last_seen_ms);
-                    }
-                    None => {
-                        ledger.entries.insert(hash, disk_entry);
-                    }
-                }
-            }
+            merge_ledger_entries(&mut snapshot, disk, cap);
         }
+    } else {
+        evict_ledger_to_target(&mut snapshot, cap);
     }
-    let mut map = serde_json::Map::with_capacity(ledger.entries.len());
-    for (hash, entry) in &ledger.entries {
+    let mut map = serde_json::Map::with_capacity(snapshot.len());
+    for (hash, entry) in &snapshot {
         map.insert(
             hash.clone(),
             json!({
@@ -1293,7 +1779,7 @@ fn ledger_maybe_save(ledger: &mut Ledger, now_ms: i64, force: bool) {
     }
     let body = json!({ "v": 1, "savedMs": now_ms, "entries": Value::Object(map) }).to_string();
     let tmp = path.with_extension("json.tmp");
-    let write_ok = (|| -> std::io::Result<()> {
+    (|| -> std::io::Result<()> {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).write(true).truncate(true);
         #[cfg(unix)]
@@ -1310,18 +1796,9 @@ fn ledger_maybe_save(ledger: &mut Ledger, now_ms: i64, force: bool) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, path)
     })()
-    .is_ok();
-    if write_ok {
-        ledger.dirty = false;
-        ledger.last_save_ms = now_ms;
-        counters().ledger_saves.fetch_add(1, Ordering::Relaxed);
-    } else {
-        counters().ledger_io_errors.fetch_add(1, Ordering::Relaxed);
-        // 失败也推进 last_save，避免每请求重试写盘。
-        ledger.last_save_ms = now_ms;
-    }
+    .is_ok()
 }
 
 fn ledger_lookup(fingerprint: &str, now_ms: i64) -> LedgerEntry {
@@ -1363,14 +1840,46 @@ impl GateTier {
     }
 }
 
-/// 随请求带进转发层的门上下文（telemetry 挂载）：指纹+判定档+动作。
-/// 动作只在三档开关开启时为 GreyRoute；影子期恒 None（只记分对账）。
+/// 三档记分与动作上下文（仅命中硬拦标签时有值）。
 #[derive(Clone, Debug)]
-pub(crate) struct GateRequestCtx {
+pub(crate) struct Gate3Ctx {
     pub fingerprint: String,
     pub tier: GateTier,
     pub score: f64,
+    pub canary: bool,
+    pub sys_density: f64,
+    pub hist_density: f64,
+    pub incr_density: f64,
+}
+
+/// 随请求带进转发层的门上下文（telemetry 挂载）：
+/// - 全站流量携带轻量基础字段（用于终局分层带标采样与 Tier-2 无原文遥测）；
+/// - 仅标签命中流量携带 `gate3` 与可能的 `grey_route`（非标签流量零拦截/零预路由影响）。
+#[derive(Clone, Debug)]
+pub(crate) struct GateRequestCtx {
+    pub request_id: String,
+    pub model: String,
+    pub client_tag: String,
+    pub tag_matched: bool,
     pub grey_route: bool,
+    pub gate3: Option<Gate3Ctx>,
+}
+
+/// 终局回写与分层采样的分腿真实结局（由 `provider_loop::gate_settle` 传入）。
+pub(crate) struct GateSettleOutcome<'a> {
+    pub payload: &'a Value,
+    pub final_ok: bool,
+    pub final_status: i32,
+    pub final_provider: Option<&'a str>,
+    pub final_error_code: Option<&'a str>,
+    pub final_upstream_code: Option<i64>,
+    pub huawei_attempt: bool,
+    pub oa_real_81011: bool,
+    pub loomy_attempt: bool,
+    pub loomy_real_81011: bool,
+    pub any_real_moderation: bool,
+    pub negcache_hit: bool,
+    pub preroute: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1401,6 +1910,7 @@ struct Gate3Config {
     grey_threshold: f64,
     hard_min_n: u32,
     hard_rate: f64,
+    hard_canary_pct: f64,
     weights: Gate3Weights,
 }
 
@@ -1416,6 +1926,7 @@ impl Default for Gate3Config {
             grey_threshold: 0.60,
             hard_min_n: 20,
             hard_rate: 0.95,
+            hard_canary_pct: DEFAULT_HARD_CANARY_PCT,
             weights: Gate3Weights::default(),
         }
     }
@@ -1506,45 +2017,391 @@ fn gate3_tier(features: &Gate3Features, score: f64, cfg: &Gate3Config) -> GateTi
     }
 }
 
-/// 上游真实结果回写（provider_loop 终局调用）：只认华为腿真实判定。
-/// 硬拦/灰区直送/负缓存合成在调用方已排除，不进此函数。
-pub(crate) fn record_outcome(ctx: &GateRequestCtx, rejected: bool) {
-    let cfg = gate_config().gate3;
+/// 上游真实华为结果回写账本（仅对 gate3 上下文且非灰区预路由/非负缓存合成生效）。
+fn record_gate3_outcome(g3: &Gate3Ctx, cfg: &Gate3Config, rejected: bool) {
     let counters = counters();
-    counters.tier_outcome[ctx.tier.index()][usize::from(rejected)]
+    counters.tier_outcome[g3.tier.index()][usize::from(rejected)]
         .fetch_add(1, Ordering::Relaxed);
     if !cfg.ledger {
         return;
     }
     let now_ms = logging::now_ms();
-    if let Ok(mut guard) = ledger().lock() {
+    let save_snapshot = if let Ok(mut guard) = ledger().lock() {
         if guard.entries.len() >= LEDGER_MAX_ENTRIES
-            && !guard.entries.contains_key(&ctx.fingerprint)
+            && !guard.entries.contains_key(&g3.fingerprint)
         {
-            // 条目上限：淘汰 last_seen 最旧一半防膨胀。
-            let mut seen: Vec<i64> = guard.entries.values().map(|e| e.last_seen_ms).collect();
-            let mid = seen.len() / 2;
-            let (_, median_ref, _) = seen.select_nth_unstable(mid);
-            let cutoff = *median_ref;
-            guard.entries.retain(|_, e| e.last_seen_ms > cutoff);
+            let evicted = evict_ledger_to_target(&mut guard.entries, LEDGER_EVICT_TARGET);
+            if evicted > 0 {
+                counters
+                    .ledger_evictions
+                    .fetch_add(evicted as u64, Ordering::Relaxed);
+            }
         }
         guard
             .entries
-            .entry(ctx.fingerprint.clone())
+            .entry(g3.fingerprint.clone())
             .or_default()
             .record(rejected, now_ms);
         guard.dirty = true;
         counters.ledger_writebacks.fetch_add(1, Ordering::Relaxed);
-        ledger_maybe_save(&mut guard, now_ms, false);
+        if guard.dirty && now_ms - guard.last_save_ms >= LEDGER_SAVE_INTERVAL_MS {
+            if guard.entries.len() > LEDGER_MAX_ENTRIES {
+                let evicted = evict_ledger_to_target(&mut guard.entries, LEDGER_EVICT_TARGET);
+                if evicted > 0 {
+                    counters
+                        .ledger_evictions
+                        .fetch_add(evicted as u64, Ordering::Relaxed);
+                }
+            }
+            guard.dirty = false;
+            guard.last_save_ms = now_ms;
+            Some(guard.entries.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // 锁外异步风格原子落盘，避免每 30s fsync 堵塞在线 ledger_lookup。
+    if let Some(snapshot) = save_snapshot {
+        if ledger_save_snapshot_to_path(&ledger_path(), snapshot, now_ms, LEDGER_MAX_ENTRIES) {
+            counters.ledger_saves.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.ledger_io_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SampleReason {
+    Moderation,
+    HardCanary,
+    PassUniform,
+}
+
+impl SampleReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            SampleReason::Moderation => "moderation",
+            SampleReason::HardCanary => "hard_canary",
+            SampleReason::PassUniform => "pass_uniform",
+        }
+    }
+}
+
+fn gate3_json(g3: Option<&Gate3Ctx>) -> Value {
+    match g3 {
+        Some(g) => json!({
+            "tier": g.tier.as_str(),
+            "score": (g.score * 10_000.0).round() / 10_000.0,
+            "fp": g.fingerprint,
+            "canary": g.canary,
+            "sysDensity": (g.sys_density * 100.0).round() / 100.0,
+            "histDensity": (g.hist_density * 100.0).round() / 100.0,
+            "incrDensity": (g.incr_density * 100.0).round() / 100.0,
+        }),
+        None => Value::Null,
+    }
+}
+
+fn outcome_json(outcome: &GateSettleOutcome<'_>) -> Value {
+    let dual_leg_81011 = outcome.oa_real_81011 && outcome.loomy_real_81011;
+    let rescued_by_loomy = outcome.oa_real_81011
+        && outcome.final_ok
+        && outcome
+            .final_provider
+            .is_some_and(|p| p.eq_ignore_ascii_case("loomy"));
+    let terminal_81011 = !outcome.final_ok
+        && (outcome.oa_real_81011
+            || outcome.loomy_real_81011
+            || outcome.any_real_moderation
+            || outcome.final_upstream_code == Some(81011));
+    json!({
+        "finalOk": outcome.final_ok,
+        "finalStatus": outcome.final_status,
+        "finalProvider": outcome.final_provider,
+        "finalErrorCode": outcome.final_error_code,
+        "finalUpstreamCode": outcome.final_upstream_code,
+        "huaweiAttempt": outcome.huawei_attempt,
+        "oa81011": outcome.oa_real_81011,
+        "loomyAttempt": outcome.loomy_attempt,
+        "loomy81011": outcome.loomy_real_81011,
+        "anyModeration": outcome.any_real_moderation,
+        "dualLeg81011": dual_leg_81011,
+        "rescuedByLoomy": rescued_by_loomy,
+        "terminal81011": terminal_81011,
+        "negcacheHit": outcome.negcache_hit,
+        "preroute": outcome.preroute,
+    })
+}
+
+fn build_labeled_sample_record(
+    ctx: &GateRequestCtx,
+    outcome: &GateSettleOutcome<'_>,
+    reason: SampleReason,
+    incremental: &str,
+) -> Value {
+    let mut record = sample_record(outcome.payload, &ctx.request_id, &ctx.model, incremental);
+    if let Some(obj) = record.as_object_mut() {
+        obj.insert("v".to_string(), json!(3));
+        obj.insert("sampleReason".to_string(), json!(reason.as_str()));
+        obj.insert("clientTag".to_string(), json!(ctx.client_tag));
+        obj.insert("tagMatched".to_string(), json!(ctx.tag_matched));
+        obj.insert("greyRoute".to_string(), json!(ctx.grey_route));
+        obj.insert("gate3".to_string(), gate3_json(ctx.gate3.as_ref()));
+        obj.insert("outcome".to_string(), outcome_json(outcome));
+    }
+    record
+}
+
+/// Tier-2 零原文结构化遥测：严格不含任何 prompt 文本字段，仅存哈希、长度、密度、分档与终局结果。
+fn build_telemetry_record(
+    ctx: &GateRequestCtx,
+    event: &str,
+    summary: &TelemetryStructSummary,
+    outcome: Value,
+    sampled_reason: Option<SampleReason>,
+) -> Value {
+    json!({
+        "v": 1,
+        "ts": logging::now_ms(),
+        "id": ctx.request_id,
+        "event": event,
+        "model": ctx.model,
+        "clientTag": ctx.client_tag,
+        "tagMatched": ctx.tag_matched,
+        "greyRoute": ctx.grey_route,
+        "sampleReason": sampled_reason.map(SampleReason::as_str),
+        "gate3": gate3_json(ctx.gate3.as_ref()),
+        "hash": {
+            "sysHead": summary.sys_head_hash,
+            "sysLast": summary.sys_last_hash,
+            "session": summary.session_hash,
+            "prefix": summary.prefix_hash,
+        },
+        "struct": {
+            "msgCount": summary.msg_count,
+            "sysMsgCount": summary.sys_msg_count,
+            "totalChars": summary.total_chars,
+            "sysChars": summary.sys_chars,
+            "histChars": summary.hist_chars,
+            "incrChars": summary.incr_chars,
+        },
+        "outcome": outcome,
+    })
+}
+
+fn write_tier1_sample_to(
+    dir: &Path,
+    day: &str,
+    max_bytes: u64,
+    retention_days: u32,
+    record: &Value,
+    reason: SampleReason,
+    now_ms: i64,
+) -> AppendOutcome {
+    static LAST_SAMPLE_PURGE_MS: AtomicI64 = AtomicI64::new(0);
+    if !ensure_dir_mode(dir, 0o700) {
+        return AppendOutcome::IoError;
+    }
+    maybe_purge_old_files(
+        dir,
+        "content-gate-samples-",
+        i64::from(retention_days) * 86_400,
+        &LAST_SAMPLE_PURGE_MS,
+        now_ms,
+    );
+    let path = dir.join(format!("content-gate-samples-{day}.jsonl"));
+    let res = append_sample_line(&path, &record.to_string(), max_bytes);
+    let c = counters();
+    match res {
+        AppendOutcome::Written => {
+            c.sampled.fetch_add(1, Ordering::Relaxed);
+            match reason {
+                SampleReason::Moderation => {
+                    c.sampled_moderation.fetch_add(1, Ordering::Relaxed);
+                }
+                SampleReason::HardCanary => {
+                    c.sampled_hard_canary.fetch_add(1, Ordering::Relaxed);
+                }
+                SampleReason::PassUniform => {
+                    c.sampled_pass_uniform.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        AppendOutcome::Capped => {
+            c.sampled_dropped_cap.fetch_add(1, Ordering::Relaxed);
+        }
+        AppendOutcome::IoError => {
+            c.io_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    res
+}
+
+fn write_tier2_telemetry_to(
+    dir: &Path,
+    day: &str,
+    max_bytes: u64,
+    retention_days: u32,
+    record: &Value,
+    now_ms: i64,
+) -> AppendOutcome {
+    static LAST_TELEMETRY_PURGE_MS: AtomicI64 = AtomicI64::new(0);
+    if !ensure_dir_mode(dir, 0o750) {
+        return AppendOutcome::IoError;
+    }
+    maybe_purge_old_files(
+        dir,
+        "content-gate-telemetry-",
+        i64::from(retention_days) * 86_400,
+        &LAST_TELEMETRY_PURGE_MS,
+        now_ms,
+    );
+    let path = dir.join(format!("content-gate-telemetry-{day}.jsonl"));
+    let res = append_telemetry_line(&path, &record.to_string(), max_bytes);
+    let c = counters();
+    match res {
+        AppendOutcome::Written => {
+            c.telemetry_written.fetch_add(1, Ordering::Relaxed);
+        }
+        AppendOutcome::Capped => {
+            c.telemetry_dropped_cap.fetch_add(1, Ordering::Relaxed);
+        }
+        AppendOutcome::IoError => {
+            c.io_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    res
+}
+
+fn decide_sample_reason(
+    cfg: &GateConfig,
+    ctx: &GateRequestCtx,
+    outcome: &GateSettleOutcome<'_>,
+) -> Option<SampleReason> {
+    if !cfg.sample_enabled {
+        return None;
+    }
+    if cfg.sample_tag_only && !ctx.tag_matched {
+        return None;
+    }
+    let is_moderation = outcome.oa_real_81011
+        || outcome.loomy_real_81011
+        || outcome.any_real_moderation
+        || (!outcome.final_ok && outcome.final_upstream_code == Some(81011));
+    if is_moderation {
+        return Some(SampleReason::Moderation);
+    }
+    if ctx.gate3.as_ref().is_some_and(|g| g.canary) {
+        return Some(SampleReason::HardCanary);
+    }
+    if outcome.final_ok
+        && !outcome.negcache_hit
+        && cfg.sample_pass_rate > 0.0
+        && uniform_unit_f64("pass_sample", &ctx.request_id) < cfg.sample_pass_rate
+    {
+        return Some(SampleReason::PassUniform);
+    }
+    None
+}
+
+/// 终局统一收口（由 `provider_loop::gate_settle` 调用）：
+/// 1. 仅对 `gate3` 流量且非灰区预路由/非负缓存合成，按华为真实结果回写指纹账本与 `tierOutcome`；
+/// 2. 对全站流量执行零额外内存的终局分层带标采样（Tier-1：100% 81011 + 100% 金丝雀 + 1% 均匀 200 OK）；
+/// 3. 对全站错误/审核/灰区/硬拦/金丝雀（100%）+ 10% 按会话一致性正常流量写 Tier-2 零原文结构化遥测。
+pub(crate) fn settle(ctx: &GateRequestCtx, outcome: &GateSettleOutcome<'_>) {
+    let cfg = gate_config();
+    if cfg.mode == Mode::Off {
+        return;
+    }
+
+    // 1. 三档账本回写（保持既有契约：仅标签流量，且不把灰区预路由或负缓存合成回写账本）。
+    if let Some(g3) = ctx.gate3.as_ref() {
+        if !outcome.preroute {
+            if outcome.oa_real_81011 {
+                record_gate3_outcome(g3, &cfg.gate3, true);
+            } else if outcome.final_ok && outcome.huawei_attempt && !outcome.negcache_hit {
+                record_gate3_outcome(g3, &cfg.gate3, false);
+            }
+        }
+    }
+
+    let sample_reason = decide_sample_reason(&cfg, ctx, outcome);
+    let is_moderation = outcome.oa_real_81011
+        || outcome.loomy_real_81011
+        || outcome.any_real_moderation
+        || (!outcome.final_ok && outcome.final_upstream_code == Some(81011));
+    let is_notable_gate3 = ctx
+        .gate3
+        .as_ref()
+        .is_some_and(|g| g.tier != GateTier::Low || g.canary);
+    let need_telemetry = if !cfg.telemetry_enabled {
+        false
+    } else if sample_reason.is_some()
+        || !outcome.final_ok
+        || is_moderation
+        || is_notable_gate3
+        || ctx.grey_route
+    {
+        true
+    } else if cfg.telemetry_pass_rate >= 1.0 {
+        true
+    } else if cfg.telemetry_pass_rate > 0.0 {
+        let session_h = quick_session_hash(outcome.payload);
+        uniform_unit_f64("telemetry_session", &session_h) < cfg.telemetry_pass_rate
+    } else {
+        false
+    };
+
+    // ~90% 普通正常请求直接返回：零全消息扫描、零磁盘写入、零内存驻留。
+    if sample_reason.is_none() && !need_telemetry {
+        return;
+    }
+
+    let now_ms = logging::now_ms();
+    let day = chrono::Local::now().format("%Y%m%d").to_string();
+    let incremental = incremental_user_text(outcome.payload);
+
+    if let Some(reason) = sample_reason {
+        let record = build_labeled_sample_record(ctx, outcome, reason, &incremental);
+        let _ = write_tier1_sample_to(
+            &cfg.sample_dir,
+            &day,
+            cfg.sample_max_bytes,
+            cfg.sample_retention_days,
+            &record,
+            reason,
+            now_ms,
+        );
+    }
+
+    if need_telemetry {
+        let summary = telemetry_struct_summary(outcome.payload, &incremental);
+        let record = build_telemetry_record(
+            ctx,
+            "settled",
+            &summary,
+            outcome_json(outcome),
+            sample_reason,
+        );
+        let _ = write_tier2_telemetry_to(
+            &cfg.telemetry_dir,
+            &day,
+            cfg.telemetry_max_bytes,
+            cfg.telemetry_retention_days,
+            &record,
+            now_ms,
+        );
     }
 }
 
 // ── 入口 ──────────────────────────────────────────────────────────────
 
 /// 请求路径钩子。返回 (Some(error), _) 表示硬拦（本地 400，不转发
-/// 不收费）；其余放行并把三档上下文（仅标签命中时）交给调用方挂
-/// telemetry，供转发层灰区预路由与终局账本回写。任何内部异常
-/// fail-open。
+/// 不收费）；其余放行并把轻量门上下文交给调用方挂 telemetry，供转发层
+/// 灰区预路由、终局账本回写、分层带标采样与 Tier-2 无原文遥测。
+/// 任何内部异常 fail-open。
 pub(crate) fn check(
     payload: &Value,
     headers: &axum::http::HeaderMap,
@@ -1555,18 +2412,28 @@ pub(crate) fn check(
     if cfg.mode == Mode::Off {
         return (None, None);
     }
-    let text = incremental_user_text(payload);
-    if text.is_empty() {
-        return (None, None);
-    }
-    let counters = counters();
-    counters.scanned.fetch_add(1, Ordering::Relaxed);
-    let evaluation = evaluate_with(&text, &cfg.hard_phrases, cfg.nsfw_single_block);
     let tag = headers
         .get(TAG_HEADER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let tag_matched = !cfg.hard_tag.is_empty() && tag == cfg.hard_tag;
+    let base_ctx = |grey_route: bool, gate3: Option<Gate3Ctx>| GateRequestCtx {
+        request_id: request_id.to_string(),
+        model: model.to_string(),
+        client_tag: tag.to_string(),
+        tag_matched,
+        grey_route,
+        gate3,
+    };
+
+    let text = incremental_user_text(payload);
+    if text.is_empty() {
+        // 工具回填/无 user 增量请求不做短语扫描与拦截，但仍挂基础上下文以便终局采集 81011/错误。
+        return (None, Some(base_ctx(false, None)));
+    }
+    let counters = counters();
+    counters.scanned.fetch_add(1, Ordering::Relaxed);
+    let evaluation = evaluate_with(&text, &cfg.hard_phrases, cfg.nsfw_single_block);
 
     match evaluation.decision {
         Decision::Whitelisted => {
@@ -1601,26 +2468,9 @@ pub(crate) fn check(
             "textHash": text_hash(&text),
         });
         let path = crate::paths::config_dir().join("content-gate-shadow.jsonl");
-        if !append_line(&path, &record.to_string(), SHADOW_FILE_MAX_BYTES, false) {
-            counters.io_errors.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    // 采样池：只采标签命中的客户（bl），终局标签离线 join。
-    if cfg.sample_enabled && tag_matched {
-        let dir = crate::paths::config_dir();
-        purge_old_samples(&dir, logging::now_ms() / 1000);
-        let day = chrono::Local::now().format("%Y%m%d").to_string();
-        let path = dir.join(format!("content-gate-samples-{day}.jsonl"));
-        let record = sample_record(payload, request_id, model, &text);
-        let at_cap = std::fs::metadata(&path)
-            .map(|meta| meta.len() > cfg.sample_max_bytes)
-            .unwrap_or(false);
-        if at_cap {
-            counters.sampled_dropped_cap.fetch_add(1, Ordering::Relaxed);
-        } else if append_line(&path, &record.to_string(), cfg.sample_max_bytes, true) {
-            counters.sampled.fetch_add(1, Ordering::Relaxed);
-        } else {
+        if append_shadow_line(&path, &record.to_string(), SHADOW_FILE_MAX_BYTES)
+            != AppendOutcome::Written
+        {
             counters.io_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1628,6 +2478,31 @@ pub(crate) fn check(
     if cfg.mode == Mode::Hard && tag_matched {
         if let Decision::WouldBlock(category) = evaluation.decision {
             counters.hard_blocked.fetch_add(1, Ordering::Relaxed);
+            if cfg.telemetry_enabled {
+                let ctx = base_ctx(false, None);
+                let summary = telemetry_struct_summary(payload, &text);
+                let day = chrono::Local::now().format("%Y%m%d").to_string();
+                let rec = build_telemetry_record(
+                    &ctx,
+                    "hard_phrase_blocked",
+                    &summary,
+                    json!({
+                        "finalOk": false,
+                        "finalStatus": 400,
+                        "finalErrorCode": category.error_code(),
+                        "localBlocked": true,
+                    }),
+                    None,
+                );
+                let _ = write_tier2_telemetry_to(
+                    &cfg.telemetry_dir,
+                    &day,
+                    cfg.telemetry_max_bytes,
+                    cfg.telemetry_retention_days,
+                    &rec,
+                    logging::now_ms(),
+                );
+            }
             return (
                 Some(
                     GatewayError::bad_request(
@@ -1640,10 +2515,9 @@ pub(crate) fn check(
         }
     }
 
-    // 三档记分：只对标签流量（bl75），其他客户零影响。默认影子记分
-    // （would 计数+直方图+账本积累），开关开启才动作。
+    // 三档记分：只对标签流量（bl75），其他客户零路由/零拦截影响，但保留基础上下文做终局采样。
     if !tag_matched {
-        return (None, None);
+        return (None, Some(base_ctx(false, None)));
     }
     let now_ms = logging::now_ms();
     let features = gate3_features(payload, &text, now_ms);
@@ -1661,9 +2535,52 @@ pub(crate) fn check(
         }
         GateTier::Low => {}
     }
+
+    let make_g3 = |canary: bool| Gate3Ctx {
+        fingerprint: features.fingerprint.clone(),
+        tier,
+        score,
+        canary,
+        sys_density: features.sys_density,
+        hist_density: features.hist_density,
+        incr_density: features.incr_density,
+    };
+
     if cfg.gate3.enabled && cfg.gate3.hard_block && tier == GateTier::Hard {
+        let is_canary = cfg.gate3.hard_canary_pct > 0.0
+            && uniform_unit_f64("hard_canary", request_id) < cfg.gate3.hard_canary_pct;
+        if is_canary {
+            counters.gate3_hard_canary.fetch_add(1, Ordering::Relaxed);
+            // 金丝雀放行：不灰区预路由，直打真实上游以观测硬拦档真实误杀率并让过期指纹自愈。
+            return (None, Some(base_ctx(false, Some(make_g3(true)))));
+        }
         counters.gate3_hard_blocked.fetch_add(1, Ordering::Relaxed);
         counters.hard_blocked.fetch_add(1, Ordering::Relaxed);
+        if cfg.telemetry_enabled {
+            let ctx = base_ctx(false, Some(make_g3(false)));
+            let summary = telemetry_struct_summary(payload, &text);
+            let day = chrono::Local::now().format("%Y%m%d").to_string();
+            let rec = build_telemetry_record(
+                &ctx,
+                "gate3_hard_blocked",
+                &summary,
+                json!({
+                    "finalOk": false,
+                    "finalStatus": 400,
+                    "finalErrorCode": Category::Nsfw.error_code(),
+                    "localBlocked": true,
+                }),
+                None,
+            );
+            let _ = write_tier2_telemetry_to(
+                &cfg.telemetry_dir,
+                &day,
+                cfg.telemetry_max_bytes,
+                cfg.telemetry_retention_days,
+                &rec,
+                now_ms,
+            );
+        }
         // 硬拦不回写账本（无真实上游结果），ctx 不下发。
         return (
             Some(
@@ -1676,15 +2593,7 @@ pub(crate) fn check(
         );
     }
     let grey_route = cfg.gate3.enabled && cfg.gate3.grey_route && tier == GateTier::Grey;
-    (
-        None,
-        Some(GateRequestCtx {
-            fingerprint: features.fingerprint,
-            tier,
-            score,
-            grey_route,
-        }),
-    )
+    (None, Some(base_ctx(grey_route, Some(make_g3(false)))))
 }
 
 /// 启动自检 + 状态快照：kv 孤儿键在位但消费者关闭时告警，
@@ -1707,6 +2616,18 @@ pub(crate) fn snapshot() -> Value {
         "mode": match cfg.mode { Mode::Off => "off", Mode::Shadow => "shadow", Mode::Hard => "hard" },
         "hardTagConfigured": !cfg.hard_tag.is_empty(),
         "sampleEnabled": cfg.sample_enabled,
+        "sampleDir": cfg.sample_dir.display().to_string(),
+        "sampleMaxBytes": cfg.sample_max_bytes,
+        "sampleRetentionDays": cfg.sample_retention_days,
+        "sampleRetentionSecs": i64::from(cfg.sample_retention_days) * 86_400,
+        "samplePassRate": cfg.sample_pass_rate,
+        "sampleTagOnly": cfg.sample_tag_only,
+        "sampleVersion": 3,
+        "telemetryEnabled": cfg.telemetry_enabled,
+        "telemetryDir": cfg.telemetry_dir.display().to_string(),
+        "telemetryMaxBytes": cfg.telemetry_max_bytes,
+        "telemetryRetentionDays": cfg.telemetry_retention_days,
+        "telemetryPassRate": cfg.telemetry_pass_rate,
         "legacyOrphanPresent": cfg.legacy_orphan_present,
         "warning": warning,
         "rules": RULES.len(),
@@ -1714,9 +2635,6 @@ pub(crate) fn snapshot() -> Value {
         "hardPhraseCount": cfg.hard_phrases.count(),
         "hardPhrasesHash": cfg.hard_phrases.hash,
         "nsfwSingleBlock": cfg.nsfw_single_block,
-        "sampleMaxBytes": cfg.sample_max_bytes,
-        "sampleRetentionSecs": SAMPLE_RETENTION_SECS,
-        "sampleVersion": 2,
         "scanned": counters.scanned.load(Ordering::Relaxed),
         "hitRequests": counters.hit_requests.load(Ordering::Relaxed),
         "whitelisted": counters.whitelisted.load(Ordering::Relaxed),
@@ -1725,6 +2643,13 @@ pub(crate) fn snapshot() -> Value {
         "hardBlocked": counters.hard_blocked.load(Ordering::Relaxed),
         "sampled": counters.sampled.load(Ordering::Relaxed),
         "sampledDroppedCap": counters.sampled_dropped_cap.load(Ordering::Relaxed),
+        "sampledByReason": {
+            "moderation": counters.sampled_moderation.load(Ordering::Relaxed),
+            "hardCanary": counters.sampled_hard_canary.load(Ordering::Relaxed),
+            "passUniform": counters.sampled_pass_uniform.load(Ordering::Relaxed),
+        },
+        "telemetryWritten": counters.telemetry_written.load(Ordering::Relaxed),
+        "telemetryDroppedCap": counters.telemetry_dropped_cap.load(Ordering::Relaxed),
         "ioErrors": counters.io_errors.load(Ordering::Relaxed),
         "gate3": gate3_snapshot(&cfg, counters),
     })
@@ -1751,6 +2676,13 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
             "reject": counters.tier_outcome[tier.index()][1].load(Ordering::Relaxed),
         })
     };
+    let hard_pass = counters.tier_outcome[GateTier::Hard.index()][0].load(Ordering::Relaxed);
+    let hard_reject = counters.tier_outcome[GateTier::Hard.index()][1].load(Ordering::Relaxed);
+    let hard_canary_fpr = if hard_pass + hard_reject > 0 {
+        Some((hard_pass as f64 / (hard_pass + hard_reject) as f64 * 10_000.0).round() / 10_000.0)
+    } else {
+        None
+    };
     json!({
         "enabled": cfg.gate3.enabled,
         "hardBlock": cfg.gate3.hard_block,
@@ -1759,6 +2691,7 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
         "greyThreshold": cfg.gate3.grey_threshold,
         "hardMinN": cfg.gate3.hard_min_n,
         "hardRate": cfg.gate3.hard_rate,
+        "hardCanaryPct": cfg.gate3.hard_canary_pct,
         "weights": {
             "fp": cfg.gate3.weights.fp, "sys": cfg.gate3.weights.sys,
             "hist": cfg.gate3.weights.hist, "incr": cfg.gate3.weights.incr,
@@ -1768,6 +2701,8 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
         "wouldHard": counters.gate3_would_hard.load(Ordering::Relaxed),
         "wouldGrey": counters.gate3_would_grey.load(Ordering::Relaxed),
         "hardBlockedTier": counters.gate3_hard_blocked.load(Ordering::Relaxed),
+        "hardCanaryRouted": counters.gate3_hard_canary.load(Ordering::Relaxed),
+        "hardCanaryFpr": hard_canary_fpr,
         "scoreHist": counters.gate3_score_hist.iter()
             .map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>(),
         "tierOutcome": {
@@ -1776,9 +2711,11 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
             "hard": tier_outcome(GateTier::Hard),
         },
         "ledgerEntries": ledger_entries,
+        "ledgerMaxEntries": LEDGER_MAX_ENTRIES,
         "ledgerHardGroups": ledger_hard_groups,
         "ledgerWritebacks": counters.ledger_writebacks.load(Ordering::Relaxed),
         "ledgerSaves": counters.ledger_saves.load(Ordering::Relaxed),
+        "ledgerEvictions": counters.ledger_evictions.load(Ordering::Relaxed),
         "ledgerIoErrors": counters.ledger_io_errors.load(Ordering::Relaxed),
         "ledgerLoadWarning": ledger_load_warning,
     })
@@ -1846,14 +2783,18 @@ mod tests {
     }
 
     #[test]
-    fn sample_cap_clamps_and_defaults_128mib() {
-        assert_eq!(DEFAULT_SAMPLE_FILE_MAX_BYTES, 128 * 1024 * 1024);
+    fn sample_cap_clamps_and_defaults_256mib() {
+        assert_eq!(DEFAULT_SAMPLE_FILE_MAX_BYTES, 256 * 1024 * 1024);
         assert_eq!(clamp_sample_max_bytes(1), MIN_SAMPLE_FILE_MAX_BYTES);
         assert_eq!(
             clamp_sample_max_bytes(u64::MAX),
             MAX_SAMPLE_FILE_MAX_BYTES
         );
-        assert_eq!(clamp_sample_max_bytes(128 * 1024 * 1024), 128 * 1024 * 1024);
+        assert_eq!(clamp_sample_max_bytes(256 * 1024 * 1024), 256 * 1024 * 1024);
+        assert_eq!(clamp_sample_retention_days(0), MIN_SAMPLE_RETENTION_DAYS);
+        assert_eq!(clamp_sample_retention_days(999), MAX_SAMPLE_RETENTION_DAYS);
+        assert_eq!(clamp_telemetry_retention_days(0), MIN_TELEMETRY_RETENTION_DAYS);
+        assert_eq!(clamp_telemetry_retention_days(999), MAX_TELEMETRY_RETENTION_DAYS);
     }
 
     #[test]
@@ -2064,6 +3005,361 @@ mod tests {
         assert_eq!(entry.recent_reject, 5);
         assert!(parse_ledger("not json").is_none());
         assert!(parse_ledger("{}").is_none());
+    }
+
+    #[test]
+    fn ledger_priority_eviction_protects_toxic_and_high_n_entries() {
+        let mut entries = HashMap::new();
+        // 5 条老的高置信毒指纹（last_seen 最旧）
+        for i in 0..5 {
+            entries.insert(
+                format!("toxic-{i}"),
+                LedgerEntry { pass: 1, reject: 25, last_seen_ms: 100 + i, ..Default::default() },
+            );
+        }
+        // 5 条中等价值指纹（r>=5）
+        for i in 0..5 {
+            entries.insert(
+                format!("mid-{i}"),
+                LedgerEntry { pass: 10, reject: 6, last_seen_ms: 200 + i, ..Default::default() },
+            );
+        }
+        // 15 条最新的一次性纯通过噪声（p=1..2, r=0，last_seen 最新）
+        for i in 0..15 {
+            entries.insert(
+                format!("noise-{i}"),
+                LedgerEntry {
+                    pass: if i % 2 == 0 { 1 } else { 2 },
+                    reject: 0,
+                    last_seen_ms: 9_000 + i,
+                    ..Default::default()
+                },
+            );
+        }
+        let evicted = evict_ledger_to_target(&mut entries, 10);
+        assert_eq!(evicted, 15);
+        assert_eq!(entries.len(), 10);
+        for i in 0..5 {
+            assert!(entries.contains_key(&format!("toxic-{i}")), "toxic-{i} evicted!");
+            assert!(entries.contains_key(&format!("mid-{i}")), "mid-{i} evicted!");
+        }
+        for i in 0..15 {
+            assert!(!entries.contains_key(&format!("noise-{i}")), "noise-{i} should be evicted");
+        }
+    }
+
+    #[test]
+    fn ledger_save_merge_enforces_cap_and_stops_thrashing() {
+        let dir = std::env::temp_dir().join(format!(
+            "a2a-gate-ledger-test-{}-{}",
+            std::process::id(),
+            logging::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("content-gate-ledger.json");
+
+        // 模拟现网历史膨胀文件（30 条，超 cap=12）
+        let mut disk_map = serde_json::Map::new();
+        for i in 0..4 {
+            disk_map.insert(
+                format!("hard-{i}"),
+                json!({"p": 0, "r": 30, "rp": 0, "rr": 5, "ws": 100, "ls": 100 + i}),
+            );
+        }
+        for i in 0..26 {
+            disk_map.insert(
+                format!("oneshot-{i}"),
+                json!({"p": 1, "r": 0, "rp": 1, "rr": 0, "ws": 100, "ls": 5000 + i}),
+            );
+        }
+        std::fs::write(&path, json!({"v": 1, "entries": Value::Object(disk_map)}).to_string())
+            .unwrap();
+
+        // 内存仅携带 1 条更新后的 hard-0（r=35）+ 2 条新噪声
+        let mut snap = HashMap::new();
+        snap.insert(
+            "hard-0".to_string(),
+            LedgerEntry { pass: 0, reject: 35, last_seen_ms: 9999, ..Default::default() },
+        );
+        snap.insert(
+            "new-noise".to_string(),
+            LedgerEntry { pass: 1, reject: 0, last_seen_ms: 9999, ..Default::default() },
+        );
+
+        assert!(ledger_save_snapshot_to_path(&path, snap, 10_000, 12));
+        let reloaded = parse_ledger(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded.len(), 12, "disk file must shrink to cap");
+        // hard-0 取 max(30, 35) = 35，且全部 4 个 hard 组均保留
+        assert_eq!(reloaded["hard-0"].reject, 35);
+        for i in 0..4 {
+            assert!(reloaded.contains_key(&format!("hard-{i}")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_canary_config_and_uniform_distribution() {
+        let cfg = parse_gate3_config(
+            Some(&json!({"hardCanaryPct": 0.05})),
+            Some(&json!({"hardCanaryPct": 0.01})),
+        );
+        assert!((cfg.hard_canary_pct - 0.05).abs() < 1e-9);
+        // 超范围 fail-open 回落默认 2%
+        let bad = parse_gate3_config(Some(&json!({"hardCanaryPct": 0.99})), None);
+        assert!((bad.hard_canary_pct - DEFAULT_HARD_CANARY_PCT).abs() < 1e-9);
+
+        let n = 10_000usize;
+        let hits_2pct = (0..n)
+            .filter(|i| uniform_unit_f64("hard_canary", &format!("req-{i}")) < 0.02)
+            .count();
+        assert!(
+            (140..=260).contains(&hits_2pct),
+            "2% uniform distribution out of bounds: {hits_2pct}/{n}"
+        );
+        let hits_1pct = (0..n)
+            .filter(|i| uniform_unit_f64("pass_sample", &format!("req-{i}")) < 0.01)
+            .count();
+        assert!(
+            (60..=145).contains(&hits_1pct),
+            "1% uniform distribution out of bounds: {hits_1pct}/{n}"
+        );
+    }
+
+    #[test]
+    fn post_outcome_stratified_sampling_decisions_and_labels() {
+        let mut cfg = gate_config();
+        cfg.sample_enabled = true;
+        cfg.sample_tag_only = false;
+        cfg.sample_pass_rate = 0.01;
+
+        let body = payload(json!([
+            {"role": "system", "content": "you are a helper"},
+            {"role": "user", "content": "test message"},
+        ]));
+
+        // 1. 非 bl75（uid=9 等）单腿华为 81011 被 loomy 救回 → 100% 必采且标记 rescuedByLoomy=true
+        let non_tag_ctx = GateRequestCtx {
+            request_id: "req-u9-rescued".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            client_tag: String::new(),
+            tag_matched: false,
+            grey_route: false,
+            gate3: None,
+        };
+        let rescued_out = GateSettleOutcome {
+            payload: &body,
+            final_ok: true,
+            final_status: 200,
+            final_provider: Some("loomy"),
+            final_error_code: None,
+            final_upstream_code: None,
+            huawei_attempt: true,
+            oa_real_81011: true,
+            loomy_attempt: true,
+            loomy_real_81011: false,
+            any_real_moderation: true,
+            negcache_hit: false,
+            preroute: false,
+        };
+        let reason = decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out);
+        assert_eq!(reason, Some(SampleReason::Moderation));
+        let rec = build_labeled_sample_record(&non_tag_ctx, &rescued_out, SampleReason::Moderation, "test message");
+        assert_eq!(rec["v"], 3);
+        assert_eq!(rec["sampleReason"], "moderation");
+        assert_eq!(rec["outcome"]["oa81011"], true);
+        assert_eq!(rec["outcome"]["loomy81011"], false);
+        assert_eq!(rec["outcome"]["rescuedByLoomy"], true);
+        assert_eq!(rec["outcome"]["dualLeg81011"], false);
+        assert_eq!(rec["outcome"]["terminal81011"], false);
+
+        // 2. 双腿均拒 → dualLeg81011=true, terminal81011=true
+        let dual_out = GateSettleOutcome {
+            payload: &body,
+            final_ok: false,
+            final_status: 403,
+            final_provider: Some("loomy"),
+            final_error_code: None,
+            final_upstream_code: Some(81011),
+            huawei_attempt: true,
+            oa_real_81011: true,
+            loomy_attempt: true,
+            loomy_real_81011: true,
+            any_real_moderation: true,
+            negcache_hit: false,
+            preroute: false,
+        };
+        let rec_dual = build_labeled_sample_record(&non_tag_ctx, &dual_out, SampleReason::Moderation, "test message");
+        assert_eq!(rec_dual["outcome"]["dualLeg81011"], true);
+        assert_eq!(rec_dual["outcome"]["terminal81011"], true);
+        assert_eq!(rec_dual["outcome"]["rescuedByLoomy"], false);
+
+        // 3. 硬拦金丝雀即使最终 200 OK 也 100% 必采
+        let canary_ctx = GateRequestCtx {
+            request_id: "req-canary-ok".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            client_tag: "bl75".to_string(),
+            tag_matched: true,
+            grey_route: false,
+            gate3: Some(Gate3Ctx {
+                fingerprint: "fp123".to_string(),
+                tier: GateTier::Hard,
+                score: 0.96,
+                canary: true,
+                sys_density: 12.0,
+                hist_density: 0.0,
+                incr_density: 0.0,
+            }),
+        };
+        let pass_out = GateSettleOutcome {
+            payload: &body,
+            final_ok: true,
+            final_status: 200,
+            final_provider: Some("officeace"),
+            final_error_code: None,
+            final_upstream_code: None,
+            huawei_attempt: true,
+            oa_real_81011: false,
+            loomy_attempt: false,
+            loomy_real_81011: false,
+            any_real_moderation: false,
+            negcache_hit: false,
+            preroute: false,
+        };
+        assert_eq!(
+            decide_sample_reason(&cfg, &canary_ctx, &pass_out),
+            Some(SampleReason::HardCanary)
+        );
+
+        // 4. sampleTagOnly=true 时跳过非标签流量
+        cfg.sample_tag_only = true;
+        assert_eq!(decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out), None);
+    }
+
+    #[test]
+    fn tier2_telemetry_contains_zero_raw_text() {
+        let body = payload(json!([
+            {"role": "system", "content": "SECRET_SYS_PROMPT_DO_NOT_LEAK_991"},
+            {"role": "user", "content": "SECRET_HIST_USER_TEXT_882"},
+            {"role": "assistant", "content": "SECRET_ASSISTANT_TEXT_773"},
+            {"role": "user", "content": "SECRET_INCR_USER_TEXT_664"},
+        ]));
+        let ctx = GateRequestCtx {
+            request_id: "req-tel-1".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            client_tag: "bl75".to_string(),
+            tag_matched: true,
+            grey_route: false,
+            gate3: None,
+        };
+        let incr = incremental_user_text(&body);
+        let summary = telemetry_struct_summary(&body, &incr);
+        let rec = build_telemetry_record(
+            &ctx,
+            "settled",
+            &summary,
+            json!({"finalOk": true, "finalStatus": 200}),
+            None,
+        );
+        let serialized = rec.to_string();
+        assert!(!serialized.contains("SECRET_SYS_PROMPT"));
+        assert!(!serialized.contains("SECRET_HIST_USER"));
+        assert!(!serialized.contains("SECRET_ASSISTANT"));
+        assert!(!serialized.contains("SECRET_INCR_USER"));
+        assert_eq!(rec["hash"]["sysHead"].as_str().unwrap().len(), 32);
+        assert_eq!(rec["hash"]["session"].as_str().unwrap().len(), 32);
+        assert_eq!(rec["hash"]["prefix"].as_str().unwrap().len(), 32);
+        assert_eq!(rec["struct"]["msgCount"], 4);
+    }
+
+    #[test]
+    fn session_consistent_telemetry_hash_matches_across_turns() {
+        let turn1 = payload(json!([
+            {"role": "system", "content": "system prompt alpha"},
+            {"role": "user", "content": "first turn question"},
+        ]));
+        let turn3 = payload(json!([
+            {"role": "system", "content": "system prompt alpha"},
+            {"role": "user", "content": "first turn question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "user", "content": "second follow-up"},
+            {"role": "assistant", "content": "second answer"},
+            {"role": "user", "content": "third follow-up"},
+        ]));
+        let q1 = quick_session_hash(&turn1);
+        let q3 = quick_session_hash(&turn3);
+        let s1 = telemetry_struct_summary(&turn1, "first turn question");
+        let s3 = telemetry_struct_summary(&turn3, "third follow-up");
+        assert_eq!(q1, q3, "quick session hash must be stable across append-only turns");
+        assert_eq!(q1, s1.session_hash);
+        assert_eq!(q3, s3.session_hash);
+        assert_ne!(s1.prefix_hash, s3.prefix_hash, "prefix hash must advance with history");
+    }
+
+    #[test]
+    fn tier1_and_tier2_isolated_dirs_permissions_and_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "a2a-gate-tiers-test-{}-{}",
+            std::process::id(),
+            logging::now_ms()
+        ));
+        let sample_dir = root.join("samples");
+        let tel_dir = root.join("telemetry");
+        let now_ms = logging::now_ms();
+        let line = json!({"v": 3, "id": "r1", "pad": "x".repeat(200)});
+
+        assert_eq!(
+            write_tier1_sample_to(&sample_dir, "20261217", 350, 7, &line, SampleReason::Moderation, now_ms),
+            AppendOutcome::Written
+        );
+        assert_eq!(
+            write_tier1_sample_to(&sample_dir, "20261217", 350, 7, &line, SampleReason::Moderation, now_ms),
+            AppendOutcome::Written
+        );
+        // 超过 350B 上限后返回 Capped 而非 IoError
+        assert_eq!(
+            write_tier1_sample_to(&sample_dir, "20261217", 350, 7, &line, SampleReason::Moderation, now_ms),
+            AppendOutcome::Capped
+        );
+
+        assert_eq!(
+            write_tier2_telemetry_to(&tel_dir, "20261217", 1024, 90, &line, now_ms),
+            AppendOutcome::Written
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sdir_mode = std::fs::metadata(&sample_dir).unwrap().permissions().mode() & 0o777;
+            let sfile_mode = std::fs::metadata(sample_dir.join("content-gate-samples-20261217.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let tdir_mode = std::fs::metadata(&tel_dir).unwrap().permissions().mode() & 0o777;
+            let tfile_mode = std::fs::metadata(tel_dir.join("content-gate-telemetry-20261217.jsonl"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sdir_mode, 0o700);
+            assert_eq!(sfile_mode, 0o600);
+            assert_eq!(tdir_mode, 0o750);
+            assert_eq!(tfile_mode, 0o640);
+        }
+
+        // retention_secs = -1 验证 purge_old_files 仅清匹配前缀
+        let keep_other = sample_dir.join("unrelated.txt");
+        std::fs::write(&keep_other, "keep").unwrap();
+        let removed = purge_old_files(&sample_dir, "content-gate-samples-", -1);
+        assert_eq!(removed, 1);
+        assert!(keep_other.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

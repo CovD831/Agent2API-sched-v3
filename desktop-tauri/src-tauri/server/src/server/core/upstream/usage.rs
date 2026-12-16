@@ -528,7 +528,8 @@ pub struct RequestTelemetry {
     /// 转发层据此灰区预路由、终局回写指纹账本。仅标签流量有值。
     gate_ctx: Mutex<Option<crate::server::core::content_gate::GateRequestCtx>>,
     /// 三档过程标记位：1=负缓存合成命中 2=真实华为 81011
-    /// 4=灰区预路由已生效 8=真打过华为腿。
+    /// 4=灰区预路由已生效 8=真打过华为腿 16=真打过 loomy 腿
+    /// 32=真实 loomy 审核拒绝 64=任意腿真实输入审核拒绝。
     gate_flags: std::sync::atomic::AtomicU8,
 }
 
@@ -633,6 +634,31 @@ impl RequestTelemetry {
     }
     pub(crate) fn gate_huawei_attempt(&self) -> bool {
         self.gate_flag(8)
+    }
+    /// 本请求真打过 loomy 腿（用于分腿金标：双腿拒 vs 兜底救回）。
+    pub(crate) fn mark_gate_loomy_attempt(&self) {
+        self.mark_gate_flag(16);
+    }
+    pub(crate) fn gate_loomy_attempt(&self) -> bool {
+        self.gate_flag(16)
+    }
+    /// 真实 loomy 腿返回输入审核拒绝（400 敏感内容或 403 ModelArts.81011）。
+    pub(crate) fn mark_gate_loomy_81011(&self) {
+        self.mark_gate_flag(32);
+    }
+    pub(crate) fn gate_loomy_81011(&self) -> bool {
+        self.gate_flag(32)
+    }
+    /// 任意腿返回真实输入审核拒绝（全站分层采样 100% 必采判据）。
+    pub(crate) fn mark_gate_any_moderation(&self) {
+        self.mark_gate_flag(64);
+    }
+    pub(crate) fn gate_any_moderation(&self) -> bool {
+        self.gate_flag(64)
+    }
+    /// 轻量读取最终承载 provider id（避免终局克隆完整 TelemetrySnapshot）。
+    pub(crate) fn provider(&self) -> Option<String> {
+        self.lock().provider.clone()
     }
 
     pub(crate) fn mark_payload_size_fallback(&self) {
