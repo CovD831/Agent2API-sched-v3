@@ -584,7 +584,9 @@ fn gate_settle(ctx: &ProviderContext<'_>, result: &Result<ForwardOutcome, Gatewa
     crate::server::core::content_gate::settle(&gate_ctx, &outcome);
 }
 
-/// 账号队列循环入口：终局统一做三档账本回写与分层采样收口后透传结果。
+/// 账号队列循环入口：
+/// 1. 拿到实际解析后的 `provider_ids` 后，执行 Gate3 Hard 档判定（默认仅对主池为华为系的模型生效，避免跨模型误拦）；
+/// 2. 终局统一做三档账本回写与分层采样收口后透传结果。
 async fn attempt_queue<'a>(
     service: &UpstreamService,
     ctx: &ProviderContext<'a>,
@@ -592,6 +594,21 @@ async fn attempt_queue<'a>(
     slot: &mut Option<InFlightGuard>,
     connections: &mut ConnectionGuard,
 ) -> Result<ForwardOutcome, GatewayError> {
+    if let Some(mut gate_ctx) = ctx.telemetry.gate_ctx() {
+        match crate::server::core::content_gate::evaluate_route_hard_block(
+            &mut gate_ctx,
+            ctx.body,
+            provider_ids,
+        ) {
+            crate::server::core::content_gate::RouteHardAction::Block(err) => {
+                return Err(err);
+            }
+            crate::server::core::content_gate::RouteHardAction::Canary => {
+                ctx.telemetry.set_gate_ctx(gate_ctx);
+            }
+            crate::server::core::content_gate::RouteHardAction::Pass => {}
+        }
+    }
     let result = attempt_queue_inner(service, ctx, provider_ids, slot, connections).await;
     gate_settle(ctx, &result);
     result

@@ -79,6 +79,10 @@ const DEFAULT_TELEMETRY_RETENTION_DAYS: u32 = 90;
 const MIN_TELEMETRY_RETENTION_DAYS: u32 = 1;
 const MAX_TELEMETRY_RETENTION_DAYS: u32 = 365;
 const DEFAULT_SAMPLE_PASS_RATE: f64 = 0.01;
+const DEFAULT_SAMPLE_MOD_PER_FP_CAP: u32 = 15;
+const MAX_SAMPLE_MOD_PER_FP_CAP: u32 = 100_000;
+const DEFAULT_SAMPLE_MOD_TAIL_RATE: f64 = 0.02;
+const MOD_QUOTA_MAX_KEYS: usize = 50_000;
 const DEFAULT_TELEMETRY_PASS_RATE: f64 = 0.10;
 const DEFAULT_HARD_CANARY_PCT: f64 = 0.02;
 const MAX_HARD_CANARY_PCT: f64 = 0.50;
@@ -339,6 +343,8 @@ struct GateConfig {
     sample_max_bytes: u64,
     sample_retention_days: u32,
     sample_pass_rate: f64,
+    sample_mod_per_fp_cap: u32,
+    sample_mod_tail_rate: f64,
     sample_tag_only: bool,
     telemetry_enabled: bool,
     telemetry_dir: PathBuf,
@@ -549,6 +555,12 @@ fn parse_gate3_config(runtime: Option<&Value>, kv: Option<&Value>) -> Gate3Confi
                 cfg.hard_canary_pct = v;
             }
         }
+        if let Some(v) = obj.get("hardHuaweiOnly").and_then(Value::as_bool) {
+            cfg.hard_huawei_only = v;
+        }
+        if let Some(v) = obj.get("hardRequireZeroRecentPass").and_then(Value::as_bool) {
+            cfg.hard_require_zero_recent_pass = v;
+        }
         if let Some(weights) = obj.get("weights").and_then(Value::as_object) {
             let pick = |key: &str, slot: &mut f64| {
                 if let Some(v) = weights.get(key).and_then(Value::as_f64) {
@@ -581,6 +593,12 @@ fn gate_config() -> GateConfig {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok());
     let env_sample_pass_rate = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_PASS_RATE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok());
+    let env_sample_mod_per_fp_cap = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_MOD_PER_FP_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let env_sample_mod_tail_rate = std::env::var("AGENT2API_CONTENT_GATE_SAMPLE_MOD_TAIL_RATE")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok());
     let env_telemetry_enabled = std::env::var("AGENT2API_CONTENT_GATE_TELEMETRY")
@@ -689,6 +707,18 @@ fn gate_config() -> GateConfig {
         .or(kv_sample_pass_rate)
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
         .unwrap_or(DEFAULT_SAMPLE_PASS_RATE);
+    let sample_mod_per_fp_cap = rt
+        .and_then(|r| r.get("sampleModPerFpCap"))
+        .and_then(Value::as_u64)
+        .map(|v| v.min(u64::from(MAX_SAMPLE_MOD_PER_FP_CAP)) as u32)
+        .or(env_sample_mod_per_fp_cap.map(|v| v.min(MAX_SAMPLE_MOD_PER_FP_CAP)))
+        .unwrap_or(DEFAULT_SAMPLE_MOD_PER_FP_CAP);
+    let sample_mod_tail_rate = rt
+        .and_then(|r| r.get("sampleModTailRate"))
+        .and_then(Value::as_f64)
+        .or(env_sample_mod_tail_rate)
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        .unwrap_or(DEFAULT_SAMPLE_MOD_TAIL_RATE);
     let sample_tag_only = rt
         .and_then(|r| r.get("sampleTagOnly"))
         .and_then(Value::as_bool)
@@ -761,6 +791,8 @@ fn gate_config() -> GateConfig {
         sample_max_bytes,
         sample_retention_days,
         sample_pass_rate,
+        sample_mod_per_fp_cap,
+        sample_mod_tail_rate,
         sample_tag_only,
         telemetry_enabled,
         telemetry_dir,
@@ -799,6 +831,25 @@ fn message_text(message: &Value) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// 统计单条消息携带的图片部件数（覆盖 OpenAI image_url / Responses input_image / Anthropic image / Ollama images）。
+fn message_image_count(message: &Value) -> usize {
+    let mut count = 0usize;
+    if let Some(parts) = message.get("content").and_then(Value::as_array) {
+        for part in parts {
+            let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "image_url" | "input_image" | "image")
+                || part.get("image_url").is_some()
+            {
+                count += 1;
+            }
+        }
+    }
+    if let Some(images) = message.get("images").and_then(Value::as_array) {
+        count += images.len();
+    }
+    count
 }
 
 /// 增量 user 文本：最后一条 assistant 之后的全部 user 消息；
@@ -975,6 +1026,8 @@ fn sample_record(payload: &Value, request_id: &str, model: &str, incremental: &s
         }
     }
     let char_len = |s: &str| s.chars().count();
+    let image_count: usize = messages.iter().map(message_image_count).sum();
+    let last_role = roles.last().map(String::as_str).unwrap_or("");
     let last_meta: Vec<Value> = (messages.len().saturating_sub(12)..messages.len())
         .map(|i| {
             json!({
@@ -1016,6 +1069,9 @@ fn sample_record(payload: &Value, request_id: &str, model: &str, incremental: &s
             "histChars": hist_indices.iter().map(|&i| char_len(&texts[i])).sum::<usize>(),
             "histMsgCount": hist_indices.len(),
             "incrChars": char_len(incremental),
+            "hasImage": image_count > 0,
+            "imageCount": image_count,
+            "lastRole": last_role,
             "lastMeta": last_meta,
         },
     })
@@ -1149,17 +1205,20 @@ struct Counters {
     sampled: AtomicU64,
     sampled_dropped_cap: AtomicU64,
     sampled_moderation: AtomicU64,
+    sampled_moderation_throttled: AtomicU64,
     sampled_hard_canary: AtomicU64,
     sampled_pass_uniform: AtomicU64,
     telemetry_written: AtomicU64,
     telemetry_dropped_cap: AtomicU64,
     io_errors: AtomicU64,
-    // 三档（2026-12-15）：记分量/would 档量/实际硬拦/金丝雀放行/分档真实结果对账。
+    // 三档（2026-12-15）：记分量/would 档量/实际硬拦/金丝雀放行/非华为跳过/分档真实结果对账。
     gate3_scored: AtomicU64,
     gate3_would_hard: AtomicU64,
     gate3_would_grey: AtomicU64,
     gate3_hard_blocked: AtomicU64,
     gate3_hard_canary: AtomicU64,
+    gate3_hard_skipped_non_huawei: AtomicU64,
+    gate3_hard_canary_outcome: [AtomicU64; 2],
     gate3_score_hist: [AtomicU64; 20],
     tier_outcome: [[AtomicU64; 2]; 3],
     ledger_writebacks: AtomicU64,
@@ -1371,6 +1430,36 @@ fn quick_session_hash(payload: &Value) -> String {
     short_hash(&format!("{sys_head_h}\0{first_non_sys}"))
 }
 
+/// 极轻量系统提示头哈希（仅扫 system/developer 前 1000 字），供 Tier-1 审核样本按指纹限频。
+fn quick_sys_head_hash(payload: &Value) -> String {
+    let Some(messages) = payload.get("messages").and_then(Value::as_array) else {
+        return short_hash("");
+    };
+    let mut sys_head = String::new();
+    let mut sys_chars = 0usize;
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "system" || role == "developer" {
+            let txt = message_text(msg);
+            if !sys_head.is_empty() && !txt.is_empty() {
+                sys_head.push('\n');
+                sys_chars += 1;
+            }
+            for ch in txt.chars() {
+                if sys_chars >= 1000 {
+                    break;
+                }
+                sys_head.push(ch);
+                sys_chars += 1;
+            }
+            if sys_chars >= 1000 {
+                break;
+            }
+        }
+    }
+    short_hash(&sys_head)
+}
+
 /// Tier-2 无原文结构化摘要：只保留哈希与长度，严禁出现任何原始文本。
 struct TelemetryStructSummary {
     msg_count: usize,
@@ -1379,6 +1468,8 @@ struct TelemetryStructSummary {
     sys_chars: usize,
     hist_chars: usize,
     incr_chars: usize,
+    image_count: usize,
+    last_role: String,
     sys_head_hash: String,
     sys_last_hash: String,
     session_hash: String,
@@ -1393,10 +1484,13 @@ fn telemetry_struct_summary(payload: &Value, incremental: &str) -> TelemetryStru
         .unwrap_or(&empty);
     let mut roles: Vec<&str> = Vec::with_capacity(messages.len());
     let mut texts: Vec<String> = Vec::with_capacity(messages.len());
+    let mut image_count = 0usize;
     for message in messages {
         roles.push(message.get("role").and_then(Value::as_str).unwrap_or(""));
         texts.push(message_text(message));
+        image_count += message_image_count(message);
     }
+    let last_role = roles.last().copied().unwrap_or("").to_string();
     let is_system = |role: &str| role == "system" || role == "developer";
     let incr_start = match roles.iter().rposition(|r| *r == "assistant") {
         Some(idx) => idx + 1,
@@ -1465,6 +1559,8 @@ fn telemetry_struct_summary(payload: &Value, incremental: &str) -> TelemetryStru
         sys_chars,
         hist_chars,
         incr_chars: incremental.chars().count(),
+        image_count,
+        last_role,
         sys_head_hash,
         sys_last_hash,
         session_hash,
@@ -1911,6 +2007,8 @@ struct Gate3Config {
     hard_min_n: u32,
     hard_rate: f64,
     hard_canary_pct: f64,
+    hard_huawei_only: bool,
+    hard_require_zero_recent_pass: bool,
     weights: Gate3Weights,
 }
 
@@ -1927,6 +2025,8 @@ impl Default for Gate3Config {
             hard_min_n: 20,
             hard_rate: 0.95,
             hard_canary_pct: DEFAULT_HARD_CANARY_PCT,
+            hard_huawei_only: true,
+            hard_require_zero_recent_pass: true,
             weights: Gate3Weights::default(),
         }
     }
@@ -2007,8 +2107,24 @@ fn gate3_score(features: &Gate3Features, weights: &Gate3Weights) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+fn entry_meets_hard(entry: &LedgerEntry, cfg: &Gate3Config, now_ms: Option<i64>) -> bool {
+    if entry.n() < cfg.hard_min_n || entry.reject_rate() < cfg.hard_rate {
+        return false;
+    }
+    if cfg.hard_require_zero_recent_pass {
+        let effective_recent_pass = match now_ms {
+            Some(now) if now - entry.recent_window_start_ms >= LEDGER_RECENT_WINDOW_MS => 0,
+            _ => entry.recent_pass,
+        };
+        if effective_recent_pass > 0 {
+            return false;
+        }
+    }
+    true
+}
+
 fn gate3_tier(features: &Gate3Features, score: f64, cfg: &Gate3Config) -> GateTier {
-    if features.entry.n() >= cfg.hard_min_n && features.entry.reject_rate() >= cfg.hard_rate {
+    if entry_meets_hard(&features.entry, cfg, None) {
         GateTier::Hard
     } else if score >= cfg.grey_threshold {
         GateTier::Grey
@@ -2017,11 +2133,32 @@ fn gate3_tier(features: &Gate3Features, score: f64, cfg: &Gate3Config) -> GateTi
     }
 }
 
+fn is_huawei_provider(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case("officeace") || provider.eq_ignore_ascii_case("codearts")
+}
+
+/// 路由候选链的首选主通道是否为华为系（officeace / codearts）。
+/// 非华为优先模型（如 glm-5.3-flash 主走 loomy/trae）不应被华为 81011 账本跨模型硬拦。
+fn is_huawei_primary(provider_ids: &[&str]) -> bool {
+    provider_ids.first().is_some_and(|p| is_huawei_provider(p))
+}
+
+/// 路由期硬拦判定结果（在 `provider_loop::attempt_queue` 拿到实际 `provider_ids` 后执行）。
+pub(crate) enum RouteHardAction {
+    Pass,
+    Canary,
+    Block(GatewayError),
+}
+
 /// 上游真实华为结果回写账本（仅对 gate3 上下文且非灰区预路由/非负缓存合成生效）。
 fn record_gate3_outcome(g3: &Gate3Ctx, cfg: &Gate3Config, rejected: bool) {
     let counters = counters();
     counters.tier_outcome[g3.tier.index()][usize::from(rejected)]
         .fetch_add(1, Ordering::Relaxed);
+    if g3.tier == GateTier::Hard && g3.canary {
+        counters.gate3_hard_canary_outcome[usize::from(rejected)]
+            .fetch_add(1, Ordering::Relaxed);
+    }
     if !cfg.ledger {
         return;
     }
@@ -2186,6 +2323,9 @@ fn build_telemetry_record(
             "sysChars": summary.sys_chars,
             "histChars": summary.hist_chars,
             "incrChars": summary.incr_chars,
+            "hasImage": summary.image_count > 0,
+            "imageCount": summary.image_count,
+            "lastRole": summary.last_role,
         },
         "outcome": outcome,
     })
@@ -2275,10 +2415,64 @@ fn write_tier2_telemetry_to(
     res
 }
 
+/// Tier-1 审核样本按 `sysHead` 指纹日级限频状态（防少数高频 Agent/重试指纹打爆 256 MiB 上限）。
+#[derive(Default)]
+struct ModSampleQuota {
+    day: String,
+    counts: HashMap<String, u32>,
+}
+
+fn mod_sample_quota() -> &'static Mutex<ModSampleQuota> {
+    static QUOTA: OnceLock<Mutex<ModSampleQuota>> = OnceLock::new();
+    QUOTA.get_or_init(|| Mutex::new(ModSampleQuota::default()))
+}
+
+fn allow_moderation_sample_in(
+    quota: &mut ModSampleQuota,
+    day: &str,
+    fp: &str,
+    request_id: &str,
+    cap: u32,
+    tail_rate: f64,
+) -> bool {
+    if cap == 0 {
+        return true;
+    }
+    if quota.day != day {
+        quota.day.clear();
+        quota.day.push_str(day);
+        quota.counts.clear();
+    }
+    if !quota.counts.contains_key(fp) && quota.counts.len() >= MOD_QUOTA_MAX_KEYS {
+        return tail_rate > 0.0 && uniform_unit_f64("mod_tail", request_id) < tail_rate;
+    }
+    let entry = quota.counts.entry(fp.to_string()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    if *entry <= cap {
+        true
+    } else {
+        tail_rate > 0.0 && uniform_unit_f64("mod_tail", request_id) < tail_rate
+    }
+}
+
+fn allow_moderation_sample(
+    day: &str,
+    fp: &str,
+    request_id: &str,
+    cap: u32,
+    tail_rate: f64,
+) -> bool {
+    let Ok(mut guard) = mod_sample_quota().lock() else {
+        return true;
+    };
+    allow_moderation_sample_in(&mut guard, day, fp, request_id, cap, tail_rate)
+}
+
 fn decide_sample_reason(
     cfg: &GateConfig,
     ctx: &GateRequestCtx,
     outcome: &GateSettleOutcome<'_>,
+    day: &str,
 ) -> Option<SampleReason> {
     if !cfg.sample_enabled {
         return None;
@@ -2286,15 +2480,37 @@ fn decide_sample_reason(
     if cfg.sample_tag_only && !ctx.tag_matched {
         return None;
     }
+    // 1. 硬拦金丝雀最高优先级 100% 必采（不被 moderation 覆盖标签，也不受按指纹限频影响）。
+    if ctx.gate3.as_ref().is_some_and(|g| g.canary) {
+        return Some(SampleReason::HardCanary);
+    }
+    // 2. 真实审核拒单按 sysHead 指纹日级限频（每指纹前 cap 条 100%，超出按 tail_rate 尾采）。
     let is_moderation = outcome.oa_real_81011
         || outcome.loomy_real_81011
         || outcome.any_real_moderation
         || (!outcome.final_ok && outcome.final_upstream_code == Some(81011));
     if is_moderation {
-        return Some(SampleReason::Moderation);
-    }
-    if ctx.gate3.as_ref().is_some_and(|g| g.canary) {
-        return Some(SampleReason::HardCanary);
+        let fp_owned;
+        let fp = match ctx.gate3.as_ref() {
+            Some(g) => g.fingerprint.as_str(),
+            None => {
+                fp_owned = quick_sys_head_hash(outcome.payload);
+                fp_owned.as_str()
+            }
+        };
+        if allow_moderation_sample(
+            day,
+            fp,
+            &ctx.request_id,
+            cfg.sample_mod_per_fp_cap,
+            cfg.sample_mod_tail_rate,
+        ) {
+            return Some(SampleReason::Moderation);
+        }
+        counters()
+            .sampled_moderation_throttled
+            .fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     if outcome.final_ok
         && !outcome.negcache_hit
@@ -2308,7 +2524,7 @@ fn decide_sample_reason(
 
 /// 终局统一收口（由 `provider_loop::gate_settle` 调用）：
 /// 1. 仅对 `gate3` 流量且非灰区预路由/非负缓存合成，按华为真实结果回写指纹账本与 `tierOutcome`；
-/// 2. 对全站流量执行零额外内存的终局分层带标采样（Tier-1：100% 81011 + 100% 金丝雀 + 1% 均匀 200 OK）；
+/// 2. 对全站流量执行零额外内存的终局分层带标采样（Tier-1：100% 金丝雀 + 按指纹限频 81011 + 均匀 200 OK）；
 /// 3. 对全站错误/审核/灰区/硬拦/金丝雀（100%）+ 10% 按会话一致性正常流量写 Tier-2 零原文结构化遥测。
 pub(crate) fn settle(ctx: &GateRequestCtx, outcome: &GateSettleOutcome<'_>) {
     let cfg = gate_config();
@@ -2327,7 +2543,9 @@ pub(crate) fn settle(ctx: &GateRequestCtx, outcome: &GateSettleOutcome<'_>) {
         }
     }
 
-    let sample_reason = decide_sample_reason(&cfg, ctx, outcome);
+    let now_ms = logging::now_ms();
+    let day = chrono::Local::now().format("%Y%m%d").to_string();
+    let sample_reason = decide_sample_reason(&cfg, ctx, outcome, &day);
     let is_moderation = outcome.oa_real_81011
         || outcome.loomy_real_81011
         || outcome.any_real_moderation
@@ -2359,8 +2577,6 @@ pub(crate) fn settle(ctx: &GateRequestCtx, outcome: &GateSettleOutcome<'_>) {
         return;
     }
 
-    let now_ms = logging::now_ms();
-    let day = chrono::Local::now().format("%Y%m%d").to_string();
     let incremental = incremental_user_text(outcome.payload);
 
     if let Some(reason) = sample_reason {
@@ -2546,54 +2762,88 @@ pub(crate) fn check(
         incr_density: features.incr_density,
     };
 
-    if cfg.gate3.enabled && cfg.gate3.hard_block && tier == GateTier::Hard {
-        let is_canary = cfg.gate3.hard_canary_pct > 0.0
-            && uniform_unit_f64("hard_canary", request_id) < cfg.gate3.hard_canary_pct;
-        if is_canary {
-            counters.gate3_hard_canary.fetch_add(1, Ordering::Relaxed);
-            // 金丝雀放行：不灰区预路由，直打真实上游以观测硬拦档真实误杀率并让过期指纹自愈。
-            return (None, Some(base_ctx(false, Some(make_g3(true)))));
-        }
-        counters.gate3_hard_blocked.fetch_add(1, Ordering::Relaxed);
-        counters.hard_blocked.fetch_add(1, Ordering::Relaxed);
-        if cfg.telemetry_enabled {
-            let ctx = base_ctx(false, Some(make_g3(false)));
-            let summary = telemetry_struct_summary(payload, &text);
-            let day = chrono::Local::now().format("%Y%m%d").to_string();
-            let rec = build_telemetry_record(
-                &ctx,
-                "gate3_hard_blocked",
-                &summary,
-                json!({
-                    "finalOk": false,
-                    "finalStatus": 400,
-                    "finalErrorCode": Category::Nsfw.error_code(),
-                    "localBlocked": true,
-                }),
-                None,
-            );
-            let _ = write_tier2_telemetry_to(
-                &cfg.telemetry_dir,
-                &day,
-                cfg.telemetry_max_bytes,
-                cfg.telemetry_retention_days,
-                &rec,
-                now_ms,
-            );
-        }
-        // 硬拦不回写账本（无真实上游结果），ctx 不下发。
-        return (
-            Some(
-                GatewayError::bad_request(
-                    "Request blocked by content policy. Please revise the input and do not retry unchanged.",
-                )
-                .with_code(Category::Nsfw.error_code()),
-            ),
-            None,
-        );
-    }
+    // Gate3 Hard 档拦截后移至 `provider_loop::attempt_queue`（拿到实际 `provider_ids` 后），
+    // 确保只对主池为华为系（officeace/codearts）的路由生效，避免跨模型误拦 glm-5.3-flash 等非华为优先流量。
     let grey_route = cfg.gate3.enabled && cfg.gate3.grey_route && tier == GateTier::Grey;
     (None, Some(base_ctx(grey_route, Some(make_g3(false)))))
+}
+
+fn evaluate_route_hard_block_with(
+    cfg: &GateConfig,
+    ctx: &mut GateRequestCtx,
+    payload: &Value,
+    provider_ids: &[&str],
+    emit_telemetry: bool,
+) -> RouteHardAction {
+    if cfg.mode == Mode::Off || !cfg.gate3.enabled || !cfg.gate3.hard_block {
+        return RouteHardAction::Pass;
+    }
+    let Some(g3) = ctx.gate3.as_mut() else {
+        return RouteHardAction::Pass;
+    };
+    if g3.tier != GateTier::Hard {
+        return RouteHardAction::Pass;
+    }
+    let counters = counters();
+    if cfg.gate3.hard_huawei_only && !is_huawei_primary(provider_ids) {
+        counters
+            .gate3_hard_skipped_non_huawei
+            .fetch_add(1, Ordering::Relaxed);
+        return RouteHardAction::Pass;
+    }
+    let is_canary = cfg.gate3.hard_canary_pct > 0.0
+        && uniform_unit_f64("hard_canary", &ctx.request_id) < cfg.gate3.hard_canary_pct;
+    if is_canary {
+        g3.canary = true;
+        ctx.grey_route = false;
+        counters.gate3_hard_canary.fetch_add(1, Ordering::Relaxed);
+        return RouteHardAction::Canary;
+    }
+    counters.gate3_hard_blocked.fetch_add(1, Ordering::Relaxed);
+    counters.hard_blocked.fetch_add(1, Ordering::Relaxed);
+    if emit_telemetry && cfg.telemetry_enabled {
+        let now_ms = logging::now_ms();
+        let incremental = incremental_user_text(payload);
+        let summary = telemetry_struct_summary(payload, &incremental);
+        let day = chrono::Local::now().format("%Y%m%d").to_string();
+        let rec = build_telemetry_record(
+            ctx,
+            "gate3_hard_blocked",
+            &summary,
+            json!({
+                "finalOk": false,
+                "finalStatus": 400,
+                "finalErrorCode": Category::Nsfw.error_code(),
+                "localBlocked": true,
+            }),
+            None,
+        );
+        let _ = write_tier2_telemetry_to(
+            &cfg.telemetry_dir,
+            &day,
+            cfg.telemetry_max_bytes,
+            cfg.telemetry_retention_days,
+            &rec,
+            now_ms,
+        );
+    }
+    // 硬拦不回写账本（无真实上游结果）。
+    RouteHardAction::Block(
+        GatewayError::bad_request(
+            "Request blocked by content policy. Please revise the input and do not retry unchanged.",
+        )
+        .with_code(Category::Nsfw.error_code()),
+    )
+}
+
+/// 路由期 Gate3 Hard 档执行入口（由 `provider_loop::attempt_queue` 在发往上游前调用）。
+pub(crate) fn evaluate_route_hard_block(
+    ctx: &mut GateRequestCtx,
+    payload: &Value,
+    provider_ids: &[&str],
+) -> RouteHardAction {
+    let cfg = gate_config();
+    evaluate_route_hard_block_with(&cfg, ctx, payload, provider_ids, true)
 }
 
 /// 启动自检 + 状态快照：kv 孤儿键在位但消费者关闭时告警，
@@ -2621,6 +2871,8 @@ pub(crate) fn snapshot() -> Value {
         "sampleRetentionDays": cfg.sample_retention_days,
         "sampleRetentionSecs": i64::from(cfg.sample_retention_days) * 86_400,
         "samplePassRate": cfg.sample_pass_rate,
+        "sampleModPerFpCap": cfg.sample_mod_per_fp_cap,
+        "sampleModTailRate": cfg.sample_mod_tail_rate,
         "sampleTagOnly": cfg.sample_tag_only,
         "sampleVersion": 3,
         "telemetryEnabled": cfg.telemetry_enabled,
@@ -2645,6 +2897,7 @@ pub(crate) fn snapshot() -> Value {
         "sampledDroppedCap": counters.sampled_dropped_cap.load(Ordering::Relaxed),
         "sampledByReason": {
             "moderation": counters.sampled_moderation.load(Ordering::Relaxed),
+            "moderationThrottled": counters.sampled_moderation_throttled.load(Ordering::Relaxed),
             "hardCanary": counters.sampled_hard_canary.load(Ordering::Relaxed),
             "passUniform": counters.sampled_pass_uniform.load(Ordering::Relaxed),
         },
@@ -2656,15 +2909,14 @@ pub(crate) fn snapshot() -> Value {
 }
 
 fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
+    let now_ms = logging::now_ms();
     let (ledger_entries, ledger_hard_groups, ledger_load_warning) =
         match ledger().lock() {
             Ok(guard) => {
                 let hard_groups = guard
                     .entries
                     .values()
-                    .filter(|e| {
-                        e.n() >= cfg.gate3.hard_min_n && e.reject_rate() >= cfg.gate3.hard_rate
-                    })
+                    .filter(|e| entry_meets_hard(e, &cfg.gate3, Some(now_ms)))
                     .count();
                 (guard.entries.len(), hard_groups, guard.load_warning.clone())
             }
@@ -2676,10 +2928,14 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
             "reject": counters.tier_outcome[tier.index()][1].load(Ordering::Relaxed),
         })
     };
-    let hard_pass = counters.tier_outcome[GateTier::Hard.index()][0].load(Ordering::Relaxed);
-    let hard_reject = counters.tier_outcome[GateTier::Hard.index()][1].load(Ordering::Relaxed);
-    let hard_canary_fpr = if hard_pass + hard_reject > 0 {
-        Some((hard_pass as f64 / (hard_pass + hard_reject) as f64 * 10_000.0).round() / 10_000.0)
+    let hard_canary_pass = counters.gate3_hard_canary_outcome[0].load(Ordering::Relaxed);
+    let hard_canary_reject = counters.gate3_hard_canary_outcome[1].load(Ordering::Relaxed);
+    let hard_canary_fpr = if hard_canary_pass + hard_canary_reject > 0 {
+        Some(
+            (hard_canary_pass as f64 / (hard_canary_pass + hard_canary_reject) as f64 * 10_000.0)
+                .round()
+                / 10_000.0,
+        )
     } else {
         None
     };
@@ -2692,6 +2948,8 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
         "hardMinN": cfg.gate3.hard_min_n,
         "hardRate": cfg.gate3.hard_rate,
         "hardCanaryPct": cfg.gate3.hard_canary_pct,
+        "hardHuaweiOnly": cfg.gate3.hard_huawei_only,
+        "hardRequireZeroRecentPass": cfg.gate3.hard_require_zero_recent_pass,
         "weights": {
             "fp": cfg.gate3.weights.fp, "sys": cfg.gate3.weights.sys,
             "hist": cfg.gate3.weights.hist, "incr": cfg.gate3.weights.incr,
@@ -2701,7 +2959,12 @@ fn gate3_snapshot(cfg: &GateConfig, counters: &Counters) -> Value {
         "wouldHard": counters.gate3_would_hard.load(Ordering::Relaxed),
         "wouldGrey": counters.gate3_would_grey.load(Ordering::Relaxed),
         "hardBlockedTier": counters.gate3_hard_blocked.load(Ordering::Relaxed),
+        "hardSkippedNonHuawei": counters.gate3_hard_skipped_non_huawei.load(Ordering::Relaxed),
         "hardCanaryRouted": counters.gate3_hard_canary.load(Ordering::Relaxed),
+        "hardCanaryOutcome": {
+            "pass": hard_canary_pass,
+            "reject": hard_canary_reject,
+        },
         "hardCanaryFpr": hard_canary_fpr,
         "scoreHist": counters.gate3_score_hist.iter()
             .map(|c| c.load(Ordering::Relaxed)).collect::<Vec<_>>(),
@@ -3137,6 +3400,7 @@ mod tests {
         cfg.sample_enabled = true;
         cfg.sample_tag_only = false;
         cfg.sample_pass_rate = 0.01;
+        cfg.sample_mod_per_fp_cap = 0; // 不限频，测基础分层语义
 
         let body = payload(json!([
             {"role": "system", "content": "you are a helper"},
@@ -3167,7 +3431,7 @@ mod tests {
             negcache_hit: false,
             preroute: false,
         };
-        let reason = decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out);
+        let reason = decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out, "20261217");
         assert_eq!(reason, Some(SampleReason::Moderation));
         let rec = build_labeled_sample_record(&non_tag_ctx, &rescued_out, SampleReason::Moderation, "test message");
         assert_eq!(rec["v"], 3);
@@ -3232,13 +3496,22 @@ mod tests {
             preroute: false,
         };
         assert_eq!(
-            decide_sample_reason(&cfg, &canary_ctx, &pass_out),
+            decide_sample_reason(&cfg, &canary_ctx, &pass_out, "20261217"),
             Some(SampleReason::HardCanary)
         );
 
+        // 3b. 硬拦金丝雀即使命中 81011 也优先归类为 HardCanary（不被 Moderation 覆盖标签或限频）
+        cfg.sample_mod_per_fp_cap = 1;
+        cfg.sample_mod_tail_rate = 0.0;
+        assert_eq!(
+            decide_sample_reason(&cfg, &canary_ctx, &rescued_out, "20261217"),
+            Some(SampleReason::HardCanary)
+        );
+        cfg.sample_mod_per_fp_cap = 0;
+
         // 4. sampleTagOnly=true 时跳过非标签流量
         cfg.sample_tag_only = true;
-        assert_eq!(decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out), None);
+        assert_eq!(decide_sample_reason(&cfg, &non_tag_ctx, &rescued_out, "20261217"), None);
     }
 
     #[test]
@@ -3275,6 +3548,186 @@ mod tests {
         assert_eq!(rec["hash"]["session"].as_str().unwrap().len(), 32);
         assert_eq!(rec["hash"]["prefix"].as_str().unwrap().len(), 32);
         assert_eq!(rec["struct"]["msgCount"], 4);
+        assert_eq!(rec["struct"]["hasImage"], false);
+        assert_eq!(rec["struct"]["imageCount"], 0);
+        assert_eq!(rec["struct"]["lastRole"], "user");
+    }
+
+    #[test]
+    fn route_hard_block_skips_non_huawei_primary_and_blocks_huawei_primary() {
+        let mut cfg = gate_config();
+        cfg.mode = Mode::Shadow;
+        cfg.gate3.enabled = true;
+        cfg.gate3.hard_block = true;
+        cfg.gate3.hard_huawei_only = true;
+        cfg.gate3.hard_canary_pct = 0.0;
+
+        let body = payload(json!([
+            {"role": "system", "content": "toxic sys"},
+            {"role": "user", "content": "hi"},
+        ]));
+        let make_ctx = |model: &str| GateRequestCtx {
+            request_id: "req-hard-1".to_string(),
+            model: model.to_string(),
+            client_tag: "bl75".to_string(),
+            tag_matched: true,
+            grey_route: false,
+            gate3: Some(Gate3Ctx {
+                fingerprint: "fp-toxic".to_string(),
+                tier: GateTier::Hard,
+                score: 0.96,
+                canary: false,
+                sys_density: 10.0,
+                hist_density: 0.0,
+                incr_density: 0.0,
+            }),
+        };
+
+        // 1. glm-5.3-flash 主池为 loomy/trae（非华为优先）→ 放行，避免跨模型误杀
+        let mut glm_ctx = make_ctx("glm-5.3-flash");
+        assert!(matches!(
+            evaluate_route_hard_block_with(&cfg, &mut glm_ctx, &body, &["loomy", "trae", "officeace"], false),
+            RouteHardAction::Pass
+        ));
+        assert!(!glm_ctx.gate3.as_ref().unwrap().canary);
+
+        // 2. deepseek-v4.1-flash 主池为 officeace（华为优先）→ 硬拦 400
+        let mut ds_ctx = make_ctx("deepseek-v4.1-flash");
+        match evaluate_route_hard_block_with(&cfg, &mut ds_ctx, &body, &["officeace", "loomy"], false) {
+            RouteHardAction::Block(err) => {
+                assert_eq!(err.status_code, 400);
+                assert_eq!(err.code.as_deref(), Some("content_filter_nsfw"));
+            }
+            _ => panic!("expected hard block for officeace-primary model"),
+        }
+
+        // 3. hardCanaryPct=1.0（强制金丝雀）→ Canary 且关闭 grey_route 直打真实华为
+        cfg.gate3.hard_canary_pct = 1.0;
+        let mut can_ctx = make_ctx("deepseek-v4.1-flash");
+        can_ctx.grey_route = true;
+        assert!(matches!(
+            evaluate_route_hard_block_with(&cfg, &mut can_ctx, &body, &["officeace", "loomy"], false),
+            RouteHardAction::Canary
+        ));
+        assert!(can_ctx.gate3.as_ref().unwrap().canary);
+        assert!(!can_ctx.grey_route);
+
+        // 4. hardHuaweiOnly=false → 即使非华为优先也按旧口径硬拦
+        cfg.gate3.hard_huawei_only = false;
+        cfg.gate3.hard_canary_pct = 0.0;
+        let mut glm_legacy = make_ctx("glm-5.3-flash");
+        assert!(matches!(
+            evaluate_route_hard_block_with(&cfg, &mut glm_legacy, &body, &["loomy", "trae"], false),
+            RouteHardAction::Block(_)
+        ));
+    }
+
+    #[test]
+    fn hard_tier_self_heals_immediately_on_recent_pass_and_recovers_after_window() {
+        let mut cfg = Gate3Config::default();
+        cfg.hard_min_n = 20;
+        cfg.hard_rate = 0.97;
+        cfg.grey_threshold = 0.48;
+        cfg.hard_require_zero_recent_pass = true;
+
+        // 45 次拒 + 1 次通过（97.8% >= 97%），但 1h 近期窗有 1 次通过 → 立即降级出 Hard
+        let entry_recent_pass = LedgerEntry {
+            pass: 1,
+            reject: 45,
+            recent_pass: 1,
+            recent_reject: 5,
+            recent_window_start_ms: 10_000,
+            last_seen_ms: 20_000,
+        };
+        let feat = Gate3Features {
+            fingerprint: "fp-heal".to_string(),
+            entry: entry_recent_pass,
+            sys_density: 5.0,
+            hist_density: 0.0,
+            incr_density: 0.0,
+            total_chars: 1000,
+            hist_chars: 500,
+        };
+        assert_eq!(gate3_tier(&feat, 0.70, &cfg), GateTier::Grey);
+        assert!(!entry_meets_hard(&entry_recent_pass, &cfg, Some(20_000)));
+        // 超过 1h 窗后 recent_pass 滚动清零 → 重新满足 Hard
+        assert!(entry_meets_hard(
+            &entry_recent_pass,
+            &cfg,
+            Some(10_000 + LEDGER_RECENT_WINDOW_MS + 1)
+        ));
+
+        // 关闭开关时恢复仅看累计拒绝率
+        cfg.hard_require_zero_recent_pass = false;
+        assert_eq!(gate3_tier(&feat, 0.70, &cfg), GateTier::Hard);
+    }
+
+    #[test]
+    fn moderation_sample_per_fp_quota_caps_bursts_and_resets_daily() {
+        let mut quota = ModSampleQuota::default();
+        let mut kept_first_15 = 0;
+        for i in 0..15 {
+            if allow_moderation_sample_in(&mut quota, "20261217", "fp-agent-1", &format!("r-{i}"), 15, 0.0) {
+                kept_first_15 += 1;
+            }
+        }
+        assert_eq!(kept_first_15, 15, "first 15 hits must be 100% sampled");
+        // 第 16~25 条在 tail_rate=0 时全部限频跳过
+        for i in 15..25 {
+            assert!(!allow_moderation_sample_in(&mut quota, "20261217", "fp-agent-1", &format!("r-{i}"), 15, 0.0));
+        }
+        // 不同指纹互不影响
+        assert!(allow_moderation_sample_in(&mut quota, "20261217", "fp-agent-2", "r-other", 15, 0.0));
+        // 跨日后配额清零
+        assert!(allow_moderation_sample_in(&mut quota, "20261218", "fp-agent-1", "r-nextday", 15, 0.0));
+        // 尾采比例（2%）在大样本下接近期望
+        let mut q2 = ModSampleQuota::default();
+        for i in 0..15 {
+            assert!(allow_moderation_sample_in(&mut q2, "20261217", "fp-tail", &format!("warm-{i}"), 15, 0.02));
+        }
+        let tail_hits = (0..5000)
+            .filter(|i| allow_moderation_sample_in(&mut q2, "20261217", "fp-tail", &format!("tail-{i}"), 15, 0.02))
+            .count();
+        assert!((60..=145).contains(&tail_hits), "2% tail rate out of bounds: {tail_hits}/5000");
+    }
+
+    #[test]
+    fn telemetry_and_sample_capture_image_count_and_last_role_without_raw_text() {
+        let body = payload(json!([
+            {"role": "system", "content": "SECRET_SYSTEM_888"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "check these images"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_IMG_B64"}},
+                {"type": "input_image", "image_url": "https://example.invalid/2.png"},
+            ]},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "content": "SECRET_TOOL_RESULT_999"},
+        ]));
+        let incr = incremental_user_text(&body);
+        assert!(incr.is_empty());
+        let summary = telemetry_struct_summary(&body, &incr);
+        assert_eq!(summary.image_count, 2);
+        assert_eq!(summary.last_role, "tool");
+
+        let ctx = GateRequestCtx {
+            request_id: "req-img-tool".to_string(),
+            model: "deepseek-v4.1-flash".to_string(),
+            client_tag: String::new(),
+            tag_matched: false,
+            grey_route: false,
+            gate3: None,
+        };
+        let tel = build_telemetry_record(&ctx, "settled", &summary, json!({"finalOk": false}), None);
+        assert_eq!(tel["struct"]["hasImage"], true);
+        assert_eq!(tel["struct"]["imageCount"], 2);
+        assert_eq!(tel["struct"]["lastRole"], "tool");
+        assert!(!tel.to_string().contains("SECRET_IMG_B64"));
+        assert!(!tel.to_string().contains("SECRET_TOOL_RESULT_999"));
+
+        let samp = sample_record(&body, "req-img-tool", "deepseek-v4.1-flash", &incr);
+        assert_eq!(samp["struct"]["hasImage"], true);
+        assert_eq!(samp["struct"]["imageCount"], 2);
+        assert_eq!(samp["struct"]["lastRole"], "tool");
     }
 
     #[test]
