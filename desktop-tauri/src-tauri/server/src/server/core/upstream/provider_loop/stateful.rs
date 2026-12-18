@@ -202,9 +202,9 @@ pub(super) async fn run_stateful_attempt<'a>(
     .await
     {
         Ok(outcome) => {
-            if state.content_fallback_used || failed_target.pool_overflow {
+            if state.content_fallback_provider.is_some() || failed_target.pool_overflow {
                 // 跨源内容审核兜底或同渠道子池溢出成功：绝不写粘性绑定，避免后续正常对话轮次长期锁死在兜底/标准池。
-                if state.content_fallback_used {
+                if state.content_fallback_provider.take().is_some() {
                     if ctx.telemetry.gate_preroute() {
                         super::super::content_block_cache::record_preroute_succeeded();
                     } else {
@@ -276,22 +276,41 @@ pub(super) async fn run_stateful_attempt<'a>(
                 failed_target.attempt_deadline_ms,
                 &error,
             );
-            if state.content_fallback_used {
+            if let Some(failed_prov) = state.content_fallback_provider.take() {
                 if ctx.telemetry.gate_preroute() {
                     super::super::content_block_cache::record_preroute_failed();
+                    if super::can_fail_open_preroute_error(
+                        provider_ids,
+                        &failed_prov,
+                        ctx.telemetry.response_started(),
+                        error.status_code,
+                        &error.message,
+                    ) {
+                        if stateful_account_id.is_some()
+                            && !state.tried_ids.iter().any(|id| id == attempt_key)
+                        {
+                            state.tried_ids.push(attempt_key.to_string());
+                        }
+                        state.preroute_excluded_provider = Some(failed_prov);
+                        ctx.telemetry
+                            .note_attempt_notice("内容门灰区预路由兜底渠道失败，已自动回落常规路由");
+                        return Ok(None);
+                    }
+                    return Err(error);
                 } else {
                     super::super::content_block_cache::record_fallback_failed();
-                }
-                if !ctx.telemetry.response_started() {
-                    if let Some(orig) = state.last_error.take() {
-                        return Err(orig);
+                    if !ctx.telemetry.response_started() {
+                        if let Some(orig) = state.last_error.take() {
+                            return Err(orig);
+                        }
                     }
+                    return Err(error);
                 }
-                return Err(error);
             }
             if !ctx.telemetry.response_started()
                 && ctx.pinned_account.is_none()
                 && ctx.images.is_none()
+                && !state.content_fallback_used
                 && super::super::content_block_cache::is_modelarts_input_moderation(
                     error.status_code,
                     &error.message,

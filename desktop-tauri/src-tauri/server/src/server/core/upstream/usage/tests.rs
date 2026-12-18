@@ -314,4 +314,82 @@ mod account_health_wiring {
             "已收到首帧的中断 attempt 不应计作 no_response 触发无首响冷却"
         );
     }
+
+    #[test]
+    fn http_429_does_not_mark_no_response_or_trigger_slow_cooldown() {
+        let gov = Arc::new(GovernanceEngine::new(None));
+        let account = "acct-health-429-prompt";
+        let now = logging::now_ms();
+        for i in 0..10 {
+            gov.account_health
+                .record_attempt(account, now - (20 - i) * 1000, Some(500), false);
+        }
+        for _ in 0..10 {
+            let telemetry = telemetry_for(account, "loomy", &gov);
+            telemetry.finish_last_attempt(Some(429), Some("上游返回 429: 模型服务当前繁忙，请稍候"));
+        }
+        let drained = gov.drain_ready_cooldowns(|_| true);
+        assert!(
+            drained.iter().all(|(id, _)| id != account),
+            "HTTP 429 是明确的即时业务限流响应，不应计作 no_response 触发长尾/无首响冷却"
+        );
+        let acc_val = serde_json::json!({ "id": account, "provider": "loomy", "enabled": true });
+        assert!(
+            !gov.is_rate_capped(&acc_val, now),
+            "10 次 200 + 10 次 429 合计 20 次未满 30 次上限"
+        );
+        for _ in 0..10 {
+            gov.account_health.record_attempt(account, now, Some(10), false);
+        }
+        assert!(
+            gov.is_rate_capped(&acc_val, now),
+            "429 尝试仍应计入每分钟 rate_stamps 速率窗（20 + 10 = 30 触发限频）"
+        );
+    }
+
+    #[test]
+    fn http_403_moderation_does_not_mark_no_response() {
+        let gov = Arc::new(GovernanceEngine::new(None));
+        let account = "acct-health-403-mod";
+        let now = logging::now_ms();
+        for i in 0..14 {
+            gov.account_health
+                .record_attempt(account, now - (20 - i) * 1000, Some(500), false);
+        }
+        for _ in 0..8 {
+            let telemetry = telemetry_for(account, "loomy", &gov);
+            telemetry.finish_last_attempt(Some(403), Some("Input text may contain sensitive information."));
+        }
+        let drained = gov.drain_ready_cooldowns(|_| true);
+        assert!(
+            drained.iter().all(|(id, _)| id != account),
+            "HTTP 403 内容审核拒绝不应计作 no_response"
+        );
+    }
+
+    #[test]
+    fn http_504_and_network_error_still_mark_no_response() {
+        let gov = Arc::new(GovernanceEngine::new(None));
+        let account = "acct-health-504-net";
+        let now = logging::now_ms();
+        for i in 0..14 {
+            gov.account_health
+                .record_attempt(account, now - (20 - i) * 1000, Some(500), false);
+        }
+        for (status, err) in [
+            (Some(504), Some("gateway timeout")),
+            (Some(504), Some("ttft deadline exceeded")),
+            (Some(408), Some("request timeout")),
+            (Some(408), Some("request timeout")),
+            (None, Some("connection reset by peer")),
+            (None, Some("tls handshake eof")),
+        ] {
+            let telemetry = telemetry_for(account, "loomy", &gov);
+            telemetry.finish_last_attempt(status, err);
+        }
+        let drained = gov.drain_ready_cooldowns(|_| true);
+        let mine: Vec<_> = drained.iter().filter(|(id, _)| id == account).collect();
+        assert_eq!(mine.len(), 1, "504/408/传输层无状态错误达 30% 时仍应触发 no_response 冷却");
+        assert_eq!(mine[0].1.no_response, 6);
+    }
 }

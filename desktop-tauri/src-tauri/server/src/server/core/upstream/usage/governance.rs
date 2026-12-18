@@ -160,7 +160,13 @@ impl RequestTelemetry {
             (Some(started), Some(response)) => Some(response.saturating_sub(started).max(0)),
             _ => None,
         };
-        let no_response = response_at.is_none() && (has_error || status == Some(408));
+        let no_response = response_at.is_none()
+            && match status {
+                None => has_error,
+                Some(408) => true,
+                Some(code) if code >= 500 => has_error,
+                Some(_) => false,
+            };
         let now = logging::now_ms();
         if let Some(decision) =
             gov.observe_health_attempt(provider, account_id, now, frt_ms, no_response)

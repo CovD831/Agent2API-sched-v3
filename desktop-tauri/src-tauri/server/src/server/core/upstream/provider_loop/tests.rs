@@ -547,3 +547,59 @@ fn cooldown_cap_recovery_events_name_the_scope_that_was_cleared() {
     // 什么都没解除：不发事件
     assert!(events(cleared(false, false, false), false).is_empty());
 }
+
+#[test]
+fn grey_preroute_selection_is_non_destructive_and_fails_open_without_synthetic_81011() {
+    let mut effective = vec!["officeace", "codearts", "loomy"];
+    let picked = select_attempt_providers(&effective, Some("loomy"));
+    assert_eq!(picked, vec!["loomy"]);
+    assert_eq!(effective, vec!["officeace", "codearts", "loomy"]);
+
+    assert!(fail_open_preroute_providers(&mut effective, "loomy", false));
+    assert_eq!(effective, vec!["officeace", "codearts"]);
+    assert_eq!(select_attempt_providers(&effective, None), vec!["officeace", "codearts"]);
+
+    let mut only_rescue = vec!["loomy"];
+    assert!(!fail_open_preroute_providers(&mut only_rescue, "loomy", false));
+    assert!(only_rescue.is_empty());
+}
+
+#[test]
+fn grey_preroute_error_fail_open_excludes_real_moderation() {
+    let chain = ["officeace", "loomy"];
+    assert!(can_fail_open_preroute_error(
+        &chain,
+        "loomy",
+        false,
+        429,
+        "上游返回 429: 模型服务当前繁忙，请稍候",
+    ));
+    assert!(can_fail_open_preroute_error(
+        &chain,
+        "loomy",
+        false,
+        503,
+        "account_busy",
+    ));
+    assert!(!can_fail_open_preroute_error(
+        &chain,
+        "loomy",
+        false,
+        400,
+        "内容可能包含敏感信息",
+    ));
+    assert!(!can_fail_open_preroute_error(
+        &chain,
+        "loomy",
+        true,
+        502,
+        "midstream reset",
+    ));
+    assert!(!can_fail_open_preroute_error(
+        &["loomy"],
+        "loomy",
+        false,
+        429,
+        "busy",
+    ));
+}

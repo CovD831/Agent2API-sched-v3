@@ -53,6 +53,42 @@ struct QueueState<'a> {
     last_error: Option<GatewayError>,
     content_fallback_provider: Option<String>,
     content_fallback_used: bool,
+    preroute_excluded_provider: Option<String>,
+}
+
+pub(super) fn select_attempt_providers<'a>(
+    effective_providers: &[&'a str],
+    fallback_provider: Option<&str>,
+) -> Vec<&'a str> {
+    match fallback_provider {
+        Some(fallback_prov) => effective_providers
+            .iter()
+            .copied()
+            .filter(|p| p.eq_ignore_ascii_case(fallback_prov))
+            .collect(),
+        None => effective_providers.to_vec(),
+    }
+}
+
+pub(super) fn fail_open_preroute_providers(
+    effective_providers: &mut Vec<&str>,
+    failed_prov: &str,
+    response_started: bool,
+) -> bool {
+    effective_providers.retain(|p| !p.eq_ignore_ascii_case(failed_prov));
+    !effective_providers.is_empty() && !response_started
+}
+
+pub(super) fn can_fail_open_preroute_error(
+    provider_ids: &[&str],
+    failed_prov: &str,
+    response_started: bool,
+    status_code: i32,
+    message: &str,
+) -> bool {
+    !response_started
+        && !super::content_block_cache::is_cacheable_input_moderation(status_code, message)
+        && provider_ids.iter().any(|p| !p.eq_ignore_ascii_case(failed_prov))
 }
 
 /// 上游一次请求的失败（已分类 + 已构好给客户端的错误）。
@@ -701,12 +737,12 @@ async fn attempt_queue_inner<'a>(
         last_error: None,
         content_fallback_provider: None,
         content_fallback_used: false,
+        preroute_excluded_provider: None,
     };
 
     // 内容门灰区预路由（2026-12-15 三档）：判定灰区且开关开启时，
-    // 跳过华为腿直送救援——复用负缓存直送语义（content_fallback
-    // 状态机：救援成功不写粘性、失败回合成 81011 错误）。救援容量/
-    // 成功率守卫不过或候选链无救援腿时 fail-open 正常路由。
+    // 跳过华为腿直送救援（救援成功不写粘性；救援不可用/失败时不伪造 81011，
+    // 除救援腿自身明确返回内容审核外，一律 fail-open 回落常规路由）。
     if let Some(gate_ctx) = ctx.telemetry.gate_ctx() {
         if gate_ctx.grey_route
             && ctx.pinned_account.is_none()
@@ -718,23 +754,7 @@ async fn attempt_queue_inner<'a>(
             {
                 state.content_fallback_used = true;
                 state.content_fallback_provider = Some(rescue_prov.to_string());
-                let mut synthetic = GatewayError::with_status(
-                    403,
-                    "上游返回 403：{\"error\":{\"code\":\"ModelArts.81011\",\"message\":\"Input text may contain sensitive information.\"}}",
-                );
-                synthetic.upstream_code = Some(81011);
-                state.last_error = Some(synthetic);
                 ctx.telemetry.mark_gate_preroute();
-                ctx.telemetry.set_scheduler_settle(std::sync::Arc::new(
-                    super::scheduler_bridge::SchedulerSettleContext {
-                        scheduler: service.scheduler.clone(),
-                        request_model: state.model.clone(),
-                        sticky_key: String::new(),
-                        sticky_ttl_ms: 0,
-                        request_body_bytes: ctx.routing.request_body_bytes,
-                        skip_sticky_bind: std::sync::atomic::AtomicBool::new(true),
-                    },
-                ));
                 ctx.telemetry.note_attempt_notice(&format!(
                     "内容门灰区预路由，跳过华为腿直送兜底渠道 {rescue_prov}"
                 ));
@@ -754,6 +774,9 @@ async fn attempt_queue_inner<'a>(
         }
         if ctx.telemetry.is_cancelled() {
             return Err(cancellation::cancelled_error());
+        }
+        if let Some(excl) = state.preroute_excluded_provider.take() {
+            effective_providers.retain(|p| !p.eq_ignore_ascii_case(&excl));
         }
         if !state.tried_ids.is_empty()
             && (ctx.telemetry.payload_size_fallback()
@@ -781,22 +804,36 @@ async fn attempt_queue_inner<'a>(
                 }
             }
         }
-        if let Some(fallback_prov) = state.content_fallback_provider.as_deref() {
-            effective_providers.retain(|p| p.eq_ignore_ascii_case(fallback_prov));
-            if effective_providers.is_empty() {
+        let select_providers = select_attempt_providers(
+            &effective_providers,
+            state.content_fallback_provider.as_deref(),
+        );
+        if select_providers.is_empty() {
+            if let Some(failed_prov) = state.content_fallback_provider.take() {
                 if ctx.telemetry.gate_preroute() {
                     super::content_block_cache::record_preroute_failed();
+                    if fail_open_preroute_providers(
+                        &mut effective_providers,
+                        &failed_prov,
+                        ctx.telemetry.response_started(),
+                    ) {
+                        ctx.telemetry.note_attempt_notice(
+                            "内容门灰区预路由兜底渠道不可用，已自动回落常规路由",
+                        );
+                        continue 'accounts;
+                    }
                 } else {
                     super::content_block_cache::record_fallback_failed();
                 }
-                if let Some(prev) = state.last_error.take() {
-                    return Err(prev);
-                }
             }
+            if let Some(prev) = state.last_error.take() {
+                return Err(prev);
+            }
+            return Err(GatewayError::with_status(503, "当前没有可用的上游账号"));
         }
         let mut target = match super::account_admission::select(
             service,
-            &effective_providers,
+            &select_providers,
             &cooldown_keys,
             &state.tried_ids,
             ctx.pinned_account,
@@ -809,14 +846,25 @@ async fn attempt_queue_inner<'a>(
         {
             Ok(target) => target,
             Err(err) => {
-                if state.content_fallback_used {
+                if let Some(failed_prov) = state.content_fallback_provider.take() {
                     if ctx.telemetry.gate_preroute() {
                         super::content_block_cache::record_preroute_failed();
+                        if fail_open_preroute_providers(
+                            &mut effective_providers,
+                            &failed_prov,
+                            ctx.telemetry.response_started(),
+                        ) {
+                            ctx.telemetry.note_attempt_notice(
+                                "内容门灰区预路由兜底渠道暂忙，已自动回落常规路由",
+                            );
+                            continue 'accounts;
+                        }
+                        return Err(err);
                     } else {
                         super::content_block_cache::record_fallback_failed();
-                    }
-                    if let Some(prev) = state.last_error.take() {
-                        return Err(prev);
+                        if let Some(prev) = state.last_error.take() {
+                            return Err(prev);
+                        }
                     }
                 }
                 if let Some(prev) = state.last_error.take() {
@@ -841,7 +889,7 @@ async fn attempt_queue_inner<'a>(
             ctx.telemetry.mark_gate_loomy_attempt();
         }
         settle_ctx.skip_sticky_bind.store(
-            target.pool_overflow || state.content_fallback_used,
+            target.pool_overflow || state.content_fallback_provider.is_some(),
             std::sync::atomic::Ordering::Release,
         );
         if target.pool_overflow {

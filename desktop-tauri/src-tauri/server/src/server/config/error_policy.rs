@@ -20,7 +20,17 @@ impl Default for ErrorPolicySnapshot {
 
 pub(crate) fn from_raw(raw: &Map<String, Value>) -> Arc<ErrorPolicySnapshot> {
     if let Some(value) = raw.get(KEY_ERROR_POLICY) {
-        if let Ok(settings) = serde_json::from_value::<ErrorSettings>(value.clone()) {
+        if let Ok(mut settings) = serde_json::from_value::<ErrorSettings>(value.clone()) {
+            if settings.validate().is_ok() { return Arc::new(ErrorPolicySnapshot { settings, configured: true, legacy: false }); }
+            // One invalid override must not silently discard the whole policy
+            // and fall back to legacy defaults (2026-12-18: a content-kind
+            // switch_provider override invalidated the config, so the engine
+            // ran legacy rate_limit 600s exponential cap 1800s for weeks).
+            // Drop only the offending overrides and retry validation.
+            settings.overrides.retain(|rule| {
+                !(matches!(rule.kind, ErrorKind::BadRequest | ErrorKind::Content)
+                    && (rule.action != ErrorAction::ReturnError || rule.cooldown != CooldownMode::None))
+            });
             if settings.validate().is_ok() { return Arc::new(ErrorPolicySnapshot { settings, configured: true, legacy: false }); }
         }
     }
@@ -128,5 +138,44 @@ fn legacy_kind(status: u16) -> ErrorKind {
         429 => ErrorKind::RateLimit, 401 => ErrorKind::Auth, 402 => ErrorKind::Balance,
         501 => ErrorKind::Unsupported, 400 | 413 | 422 => ErrorKind::BadRequest,
         408 | 500 | 502 | 503 | 504 => ErrorKind::Transient, _ => ErrorKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_raw_drops_invalid_content_override_without_falling_back_to_legacy() {
+        let mut settings = ErrorSettings::default();
+        if let Some(rule) = settings.rules.iter_mut().find(|r| r.kind == ErrorKind::RateLimit) {
+            rule.fallback_seconds = 120;
+        }
+        settings.overrides.push(ErrorRule {
+            id: "bad-content-switch".into(),
+            name: "非法内容换路例外".into(),
+            kind: ErrorKind::Content,
+            statuses: vec![403],
+            code: String::new(),
+            provider: "*".into(),
+            model: String::new(),
+            enabled: true,
+            action: ErrorAction::SwitchProvider,
+            cooldown: CooldownMode::None,
+            fallback_seconds: 60,
+            exponential: false,
+            fallback_cap_seconds: 1800,
+            scope: CooldownScope::Model,
+        });
+        let mut raw = Map::new();
+        raw.insert(KEY_ERROR_POLICY.into(), serde_json::to_value(&settings).unwrap());
+        raw.insert(crate::server::config::KEY_RETRY_COUNT.into(), json!(1));
+
+        let snap = from_raw(&raw);
+        assert!(snap.configured);
+        assert!(!snap.legacy);
+        assert!(snap.settings.overrides.is_empty());
+        let rate_limit = snap.settings.rules.iter().find(|r| r.kind == ErrorKind::RateLimit).unwrap();
+        assert_eq!(rate_limit.fallback_seconds, 120);
     }
 }
