@@ -1723,7 +1723,7 @@ fn isolated_governance_engines_do_not_leak_state() {
     );
 
     for i in 0..20 {
-        g1.observe_health_attempt("loomy", "acc-iso-hl", now + i * 100, Some(45_000), false);
+        g1.observe_health_attempt("loomy", "acc-iso-hl", now + i * 100, Some(70_000), false);
     }
     let lm_acc = json!({"id": "acc-iso-hl", "provider": "loomy", "enabled": true});
     assert!(g1.is_rate_capped(&lm_acc, now + 2_000));
@@ -1932,7 +1932,7 @@ fn governance_single_authority_delegates_rate_rhythm_and_share_without_double_ga
             );
             // Pending FRT cooldown still blocks even when rate window is delegated!
             for i in 0..20 {
-                gov.observe_health_attempt("loomy", "loomy-1", now + 5_000 + i * 100, Some(45_000), false);
+                gov.observe_health_attempt("loomy", "loomy-1", now + 5_000 + i * 100, Some(70_000), false);
             }
             assert!(
                 gov.is_rate_capped(&loomy_acc, now + 8_000),

@@ -271,6 +271,12 @@ fn apply_model_gate_quarantines(service: &UpstreamService) {
 }
 
 /// 健康冷却决定的统一落盘点。
+enum HealthCooldownApply {
+    Applied,
+    SkippedLifecycle,
+    VetoedFloor,
+}
+
 fn apply_account_health_cooldowns(service: &UpstreamService) {
     for (account_id, decision) in service
         .governance
@@ -278,13 +284,27 @@ fn apply_account_health_cooldowns(service: &UpstreamService) {
     {
         let now = logging::now_ms();
         let applied = crate::server::core::blocking::in_place(|| {
-            let Some(account) = service.store.route_account(&account_id) else {
+            let snapshot = service.store.routing_snapshot();
+            let Some(account) = snapshot.by_id.get(&account_id).cloned() else {
                 return Err(format!("账号不存在: {account_id}"));
             };
             if crate::server::core::account_lifecycle::state_of(&account).0
                 != crate::server::core::account_lifecycle::LifecycleState::Active
             {
-                return Ok(false);
+                return Ok(HealthCooldownApply::SkippedLifecycle);
+            }
+            let provider = crate::server::core::routing::provider_of(&account);
+            let provider_accounts = snapshot
+                .by_provider
+                .get(provider)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !crate::server::core::governance::account_health::allows_health_cooldown_for_cohort(
+                &account,
+                provider_accounts,
+                crate::server::core::governance::account_health::POOL_SURVIVAL_FLOOR_PCT,
+            ) {
+                return Ok(HealthCooldownApply::VetoedFloor);
             }
             let mut extra = serde_json::Map::new();
             extra.insert("enabled".to_string(), json!(false));
@@ -301,10 +321,10 @@ fn apply_account_health_cooldowns(service: &UpstreamService) {
                 now,
                 extra,
             )
-            .map(|_| true)
+            .map(|_| HealthCooldownApply::Applied)
         });
         match applied {
-            Ok(true) => {
+            Ok(HealthCooldownApply::Applied) => {
                 service.governance.forget_health(&account_id);
                 logging::log(
                     "[AccountHealth]",
@@ -315,10 +335,21 @@ fn apply_account_health_cooldowns(service: &UpstreamService) {
                     ),
                 );
             }
-            Ok(false) => {
+            Ok(HealthCooldownApply::SkippedLifecycle) => {
                 logging::log(
                     "[AccountHealth]",
                     &format!("账号 {account_id} 的冷却决定已丢弃：账号状态已由生命周期接管，不重复摘除"),
+                );
+            }
+            Ok(HealthCooldownApply::VetoedFloor) => {
+                service.governance.cancel_health_cooldown(&account_id);
+                logging::log(
+                    "[AccountHealth]",
+                    &format!(
+                        "账号 {account_id} 的冷却决定被号池保底拦截（保持在线，至少保留 {}% 同模型可用号）：{}",
+                        crate::server::core::governance::account_health::POOL_SURVIVAL_FLOOR_PCT,
+                        decision.reason_text()
+                    ),
                 );
             }
             Err(error) => {

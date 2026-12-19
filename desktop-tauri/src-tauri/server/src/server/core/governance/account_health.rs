@@ -7,10 +7,11 @@
 //!   scheduler feedback loops.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use crate::server::core::account_lifecycle::{self, LifecycleState, REASON_SLOW_RESPONSE};
 use crate::server::core::account_store::RoutingSnapshot;
 use crate::server::core::routing::{self, UrgencyRank};
 
@@ -24,11 +25,13 @@ pub const FRT_WINDOW_MAX_SAMPLES: usize = 50;
 /// Minimum total samples required before evaluating p95 / no-response breaches.
 pub const FRT_MIN_SAMPLES: usize = 20;
 /// Minimum responded samples required before evaluating p95 latency.
-pub const FRT_MIN_RESPONDED: usize = 10;
+pub const FRT_MIN_RESPONDED: usize = 20;
 /// p95 first-response latency threshold (ms).
-pub const FRT_P95_LIMIT_MS: i64 = 30_000;
+pub const FRT_P95_LIMIT_MS: i64 = 60_000;
 /// Maximum tolerable ratio of no-response attempts in window.
 pub const NO_RESPONSE_RATIO: f64 = 0.30;
+/// Minimum ratio (%) of eligible model-cohort accounts kept online by slow-response cooldowns.
+pub const POOL_SURVIVAL_FLOOR_PCT: usize = 60;
 
 /// Base cooldown duration on first offense (30 minutes).
 pub const COOLDOWN_BASE_MS: i64 = 30 * 60_000;
@@ -133,6 +136,13 @@ impl HealthTracker {
             }
         }
 
+        // Fast non-5xx rejections (e.g. HTTP 429/403) have neither FRT nor no-response;
+        // keep them in rate_stamps only so they do not shrink responded_frts into
+        // single-outlier p95 territory or evict genuine response samples.
+        if frt_ms.is_none() && !no_response {
+            return None;
+        }
+
         window.samples.push_back((now_ms, frt_ms, no_response));
         while let Some((ts, _, _)) = window.samples.front() {
             if now_ms.saturating_sub(*ts) > FRT_WINDOW_MS {
@@ -210,6 +220,19 @@ impl HealthTracker {
         if let Some(window) = guard.get_mut(account_id) {
             window.samples.clear();
             window.rate_stamps.clear();
+        }
+    }
+
+    /// Clear samples/rate stamps and roll back the latest offense when a cooldown is vetoed.
+    pub fn cancel_last_offense(&self, account_id: &str) {
+        let mut guard = self
+            .windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(window) = guard.get_mut(account_id) {
+            window.samples.clear();
+            window.rate_stamps.clear();
+            window.offenses.pop();
         }
     }
 }
@@ -336,6 +359,10 @@ impl AccountHealthController {
         self.tracker.forget(account_id);
     }
 
+    pub fn cancel_cooldown(&self, account_id: &str) {
+        self.tracker.cancel_last_offense(account_id);
+    }
+
     pub fn is_rate_capped(&self, account: &Value, now_ms: i64) -> bool {
         self.is_rate_capped_with_override(account, false, now_ms)
     }
@@ -430,6 +457,100 @@ impl AccountHealthController {
     }
 }
 
+fn is_eligible_for_health_pool(acc: &Value) -> bool {
+    if acc.get("hasCredentials").and_then(Value::as_bool) == Some(false)
+        || acc.get("needsRelogin").and_then(Value::as_bool) == Some(true)
+        || acc.get("banned").and_then(Value::as_bool) == Some(true)
+    {
+        return false;
+    }
+    let enabled = acc.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let (state, reason) = account_lifecycle::state_of(acc);
+    (matches!(state, LifecycleState::Active | LifecycleState::Reverify) && enabled)
+        || (state == LifecycleState::Cooled && reason.as_deref() == Some(REASON_SLOW_RESPONSE))
+}
+
+fn is_active_in_health_pool(acc: &Value) -> bool {
+    is_eligible_for_health_pool(acc)
+        && acc.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+}
+
+fn model_permissions(acc: &Value) -> Vec<&str> {
+    acc.pointer("/pluginModelPermissions/models")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|model| !model.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn cohort_allows(
+    target_id: Option<&str>,
+    target_active: bool,
+    members: &[&Value],
+    min_active_ratio_pct: usize,
+) -> bool {
+    let mut eligible = 0usize;
+    let mut active_now = 0usize;
+    let mut target_seen = false;
+    for &acc in members {
+        if target_id.is_some_and(|tid| routing::account_id(acc) == Some(tid)) {
+            target_seen = true;
+        }
+        if is_eligible_for_health_pool(acc) {
+            eligible += 1;
+            if is_active_in_health_pool(acc) {
+                active_now += 1;
+            }
+        }
+    }
+    if !target_seen {
+        eligible += 1;
+        if target_active {
+            active_now += 1;
+        }
+    }
+    if eligible == 0 {
+        return true;
+    }
+    if eligible == 1 {
+        return false;
+    }
+    let active_after = active_now.saturating_sub(usize::from(target_active));
+    active_after.saturating_mul(100) >= eligible.saturating_mul(min_active_ratio_pct)
+}
+
+/// Checks whether cooling `target` for slow responses keeps at least `min_active_ratio_pct`%
+/// of eligible accounts online for every model cohort `target` serves.
+pub fn allows_health_cooldown_for_cohort(
+    target: &Value,
+    provider_accounts: &[Arc<Value>],
+    min_active_ratio_pct: usize,
+) -> bool {
+    let target_id = routing::account_id(target);
+    let target_active = is_active_in_health_pool(target);
+    let target_models = model_permissions(target);
+    let all_refs: Vec<&Value> = provider_accounts.iter().map(Arc::as_ref).collect();
+    if target_models.is_empty() {
+        return cohort_allows(target_id, target_active, &all_refs, min_active_ratio_pct);
+    }
+    for model in target_models {
+        let members: Vec<&Value> = all_refs
+            .iter()
+            .copied()
+            .filter(|acc| model_permissions(acc).contains(&model))
+            .collect();
+        if !cohort_allows(target_id, target_active, &members, min_active_ratio_pct) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Pure expiry urgency calculation (`remaining / remaining_days` -> tier + score).
 ///
 /// Tiers: `<= 1 day` -> 2, `<= 3 days` -> 1; non-expiring / expired / empty accounts return `None`.
@@ -494,19 +615,19 @@ mod tests {
         let tracker = HealthTracker::new();
         for i in 0..19 {
             assert!(tracker
-                .record_attempt("a", T0 + i * 1000, Some(40_000), false)
+                .record_attempt("a", T0 + i * 1000, Some(70_000), false)
                 .is_none());
         }
         let decision = tracker
-            .record_attempt("a", T0 + 19_000, Some(40_000), false)
+            .record_attempt("a", T0 + 19_000, Some(70_000), false)
             .expect("20th slow sample must trigger cooldown");
         assert_eq!(decision.samples, 20);
         assert_eq!(decision.responded, 20);
-        assert_eq!(decision.p95_ms, 40_000);
+        assert_eq!(decision.p95_ms, 70_000);
         assert_eq!(decision.duration_ms, COOLDOWN_BASE_MS);
         assert_eq!(decision.offense, 1);
         assert!(tracker
-            .record_attempt("a", T0 + 20_000, Some(40_000), false)
+            .record_attempt("a", T0 + 20_000, Some(70_000), false)
             .is_none());
     }
 
@@ -529,12 +650,12 @@ mod tests {
                 .is_none());
         }
         assert!(tracker
-            .record_attempt("a", T0 + 19_000, Some(60_000), false)
+            .record_attempt("a", T0 + 19_000, Some(70_000), false)
             .is_none());
         let decision = tracker
-            .record_attempt("a", T0 + 20_000, Some(60_000), false)
+            .record_attempt("a", T0 + 20_000, Some(70_000), false)
             .expect("crossing 5% slow ratio must trigger");
-        assert_eq!(decision.p95_ms, 60_000);
+        assert_eq!(decision.p95_ms, 70_000);
     }
 
     #[test]
@@ -575,11 +696,11 @@ mod tests {
     fn stale_samples_expire_out_of_window() {
         let tracker = HealthTracker::new();
         for i in 0..19 {
-            tracker.record_attempt("a", T0 + i * 1000, Some(40_000), false);
+            tracker.record_attempt("a", T0 + i * 1000, Some(70_000), false);
         }
         let later = T0 + FRT_WINDOW_MS + 60_000;
         assert!(tracker
-            .record_attempt("a", later, Some(40_000), false)
+            .record_attempt("a", later, Some(70_000), false)
             .is_none());
     }
 
@@ -591,7 +712,7 @@ mod tests {
         for _ in 0..4 {
             for i in 0..20 {
                 if let Some(decision) =
-                    tracker.record_attempt("a", now + i * 1000, Some(40_000), false)
+                    tracker.record_attempt("a", now + i * 1000, Some(70_000), false)
                 {
                     durations.push(decision.duration_ms);
                 }
@@ -613,12 +734,12 @@ mod tests {
     fn offense_memory_expires_after_24h() {
         let tracker = HealthTracker::new();
         for i in 0..20 {
-            tracker.record_attempt("a", T0 + i * 1000, Some(40_000), false);
+            tracker.record_attempt("a", T0 + i * 1000, Some(70_000), false);
         }
         let later = T0 + OFFENSE_WINDOW_MS + 60 * 60_000;
         let mut decision = None;
         for i in 0..20 {
-            decision = tracker.record_attempt("a", later + i * 1000, Some(40_000), false);
+            decision = tracker.record_attempt("a", later + i * 1000, Some(70_000), false);
         }
         let decision = decision.expect("must trigger again after 24h");
         assert_eq!(decision.offense, 1);
@@ -629,11 +750,11 @@ mod tests {
     fn accounts_are_independent() {
         let tracker = HealthTracker::new();
         for i in 0..20 {
-            tracker.record_attempt("a", T0 + i * 1000, Some(40_000), false);
+            tracker.record_attempt("a", T0 + i * 1000, Some(70_000), false);
         }
         assert_eq!(tracker.attempts_in_rate_window("b", T0), 0);
         assert!(tracker
-            .record_attempt("b", T0, Some(40_000), false)
+            .record_attempt("b", T0, Some(70_000), false)
             .is_none());
     }
 
@@ -749,5 +870,127 @@ mod tests {
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].0, busy_id);
         assert!(!ctrl.is_pending_cooldown(busy_id));
+    }
+
+    #[test]
+    fn fast_429_does_not_pollute_frt_window_or_trigger_single_outlier_p95() {
+        let tracker = HealthTracker::new();
+        for i in 0..15 {
+            assert!(tracker
+                .record_attempt("a", T0 + i * 100, Some(4_000), false)
+                .is_none());
+        }
+        assert!(tracker
+            .record_attempt("a", T0 + 2_000, Some(80_000), false)
+            .is_none());
+        for i in 0..15 {
+            assert!(tracker
+                .record_attempt("a", T0 + 3_000 + i * 100, None, false)
+                .is_none());
+        }
+        assert_eq!(tracker.attempts_in_rate_window("a", T0 + 5_000), 31);
+    }
+
+    #[test]
+    fn p95_below_60s_limit_does_not_trigger() {
+        let tracker = HealthTracker::new();
+        for i in 0..20 {
+            assert!(tracker
+                .record_attempt("a", T0 + i * 1000, Some(45_000), false)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn cohort_survival_floor_protects_model_subpool_from_spark_masking() {
+        let spark_only = |id: &str| {
+            Arc::new(json!({
+                "id": id,
+                "provider": "loomy",
+                "enabled": true,
+                "hasCredentials": true,
+                "lifecycleState": "active",
+                "pluginModelPermissions": { "models": ["spark-x2.6"] }
+            }))
+        };
+        let ds_active = |id: &str| {
+            Arc::new(json!({
+                "id": id,
+                "provider": "loomy",
+                "enabled": true,
+                "hasCredentials": true,
+                "lifecycleState": "active",
+                "pluginModelPermissions": { "models": ["deepseek-v4.1-flash-1214", "spark-x2.6"] }
+            }))
+        };
+        let ds_cooled = |id: &str| {
+            Arc::new(json!({
+                "id": id,
+                "provider": "loomy",
+                "enabled": false,
+                "hasCredentials": true,
+                "lifecycleState": "cooled",
+                "lifecycleReasonCode": REASON_SLOW_RESPONSE,
+                "pluginModelPermissions": { "models": ["deepseek-v4.1-flash-1214", "spark-x2.6"] }
+            }))
+        };
+
+        let mut pool_allow = vec![spark_only("s1"), spark_only("s2"), spark_only("s3"), spark_only("s4"), spark_only("s5")];
+        let target_allow = ds_active("d1");
+        pool_allow.extend([target_allow.clone(), ds_active("d2"), ds_active("d3"), ds_active("d4"), ds_cooled("d5")]);
+        assert!(allows_health_cooldown_for_cohort(&target_allow, &pool_allow, 60));
+
+        let mut pool_veto = vec![spark_only("s1"), spark_only("s2"), spark_only("s3"), spark_only("s4"), spark_only("s5")];
+        let target_veto = ds_active("d1");
+        pool_veto.extend([target_veto.clone(), ds_active("d2"), ds_active("d3"), ds_cooled("d4"), ds_cooled("d5")]);
+        assert!(!allows_health_cooldown_for_cohort(&target_veto, &pool_veto, 60));
+    }
+
+    #[test]
+    fn cohort_survival_floor_ignores_quarantined_relogin_and_manual_disabled() {
+        let mk = |id: &str, enabled: bool, lc: &str, rsn: Option<&str>, relogin: bool| {
+            Arc::new(json!({
+                "id": id,
+                "provider": "loomy",
+                "enabled": enabled,
+                "hasCredentials": true,
+                "needsRelogin": relogin,
+                "lifecycleState": lc,
+                "lifecycleReasonCode": rsn,
+                "pluginModelPermissions": { "models": ["deepseek-v4.1-flash-1214"] }
+            }))
+        };
+        let target = mk("d1", true, "active", None, false);
+        let pool = vec![
+            target.clone(),
+            mk("d2", true, "active", None, false),
+            mk("d3-quarantined", false, "quarantined", Some("spark_substitution"), false),
+            mk("d4-relogin", false, "disabled", Some("verify_failed"), true),
+            mk("d5-manual", false, "disabled", Some("legacy_unmanaged"), false),
+        ];
+        // Eligible cohort has only {d1, d2}; cooling d1 would leave 1/2 = 50% < 60%.
+        assert!(!allows_health_cooldown_for_cohort(&target, &pool, 60));
+    }
+
+    #[test]
+    fn cancel_cooldown_rolls_back_offense_escalation() {
+        let ctrl = AccountHealthController::new();
+        for i in 0..20 {
+            let _ = ctrl.observe_attempt_and_stash("loomy", "a-rollback", T0 + i * 1000, Some(70_000), false);
+        }
+        let drained = ctrl.drain_cooldowns();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1.offense, 1);
+        assert_eq!(drained[0].1.duration_ms, COOLDOWN_BASE_MS);
+
+        ctrl.cancel_cooldown("a-rollback");
+
+        let mut next = None;
+        for i in 0..20 {
+            next = ctrl.observe_attempt_and_stash("loomy", "a-rollback", T0 + 60_000 + i * 1000, Some(70_000), false);
+        }
+        let next = next.expect("must trigger again after rollback");
+        assert_eq!(next.offense, 1);
+        assert_eq!(next.duration_ms, COOLDOWN_BASE_MS);
     }
 }

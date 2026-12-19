@@ -661,6 +661,10 @@ impl GovernanceEngine {
         self.account_health.forget(account_id);
     }
 
+    pub fn cancel_health_cooldown(&self, account_id: &str) {
+        self.account_health.cancel_cooldown(account_id);
+    }
+
     pub fn is_rate_capped(&self, account: &Value, now_ms: i64) -> bool {
         let provider = crate::server::core::routing::provider_of(account);
         let delegated_to_rhythm = self

@@ -242,7 +242,7 @@ mod account_health_wiring {
             gov.account_health.record_attempt(
                 account,
                 now - (19 - i) * 1000,
-                Some(45_000),
+                Some(70_000),
                 false,
             );
         }
